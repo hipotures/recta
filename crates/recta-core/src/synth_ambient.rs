@@ -826,3 +826,124 @@ pub(crate) fn circuit_to_alt_sms(circ: &IntCircuit, m_rows: usize, d: usize) -> 
     }
     SmsMatrix { rows: m_rows, cols: d, kind: 'Q', data }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::algebra::RingKind;
+    use crate::format::verify_slp_text_opts;
+
+    fn verify_ambient_circ(circ: &IntCircuit, cob_rows: &[Vec32], targets: &[Vec32], d: usize, cols: usize) {
+        let mut basis: Vec<Vec<i64>> = cob_rows.iter().map(|r| r[..cols].to_vec()).collect();
+        for g in &circ.gates {
+            let row: Vec<i64> = (0..cols)
+                .map(|c| {
+                    if g.sign >= 0 {
+                        basis[g.a][c] + basis[g.b][c]
+                    } else {
+                        basis[g.a][c] - basis[g.b][c]
+                    }
+                })
+                .collect();
+            basis.push(row);
+        }
+        assert_eq!(circ.outputs.len(), targets.len());
+        for (r, &(sig, sgn)) in circ.outputs.iter().enumerate() {
+            for c in 0..cols {
+                assert_eq!(basis[sig][c] * (sgn as i64), targets[r][c], "mismatch at ({r},{c})");
+            }
+        }
+        let alt = circuit_to_alt_sms(circ, targets.len(), d);
+        let slp = circ.to_circuit(RingKind::Z).to_slp_string(true);
+        verify_slp_text_opts(&slp, &alt, RingKind::Z, true).unwrap();
+    }
+
+    #[test]
+    fn ambient_i16_16_and_32_match_32d_fallback() {
+        // 12-col instance (uses [i16; 16])
+        let mut cob16 = Vec::new();
+        for j in 0..8 {
+            let mut v = [0i64; 32];
+            v[j] = 1;
+            cob16.push(v);
+        }
+        let mut t16 = Vec::new();
+        for i in 0..6 {
+            let mut v = [0i64; 32];
+            v[i] = 1;
+            v[(i + 1) % 8] = 1;
+            v[(i + 3) % 8] = -1;
+            t16.push(v);
+        }
+        let mut pool = AmbientScratchPool::new(8, 6);
+        let c_fast = solve_once_ambient_with_pool(&cob16, &t16, 8, &mut Rng::from_seed(11), 2, false, 64, &mut pool).unwrap();
+        let c_ref = solve_once_ambient_32d(&cob16, &t16, &mut Rng::from_seed(11), 2, false, 64).unwrap();
+        verify_ambient_circ(&c_fast, &cob16, &t16, 8, 8);
+        verify_ambient_circ(&c_ref, &cob16, &t16, 8, 8);
+        assert_eq!(c_fast.gates.len(), c_ref.gates.len());
+
+        // 20-col instance (uses [i16; 32])
+        let mut cob32 = Vec::new();
+        for j in 0..20 {
+            let mut v = [0i64; 32];
+            v[j] = 1;
+            cob32.push(v);
+        }
+        let mut t32 = Vec::new();
+        for i in 0..6 {
+            let mut v = [0i64; 32];
+            v[i] = 1;
+            v[i + 10] = -1;
+            v[(i + 5) % 20] = 1;
+            t32.push(v);
+        }
+        let mut pool32 = AmbientScratchPool::new(20, 6);
+        let c32_fast = solve_once_ambient_with_pool(&cob32, &t32, 20, &mut Rng::from_seed(19), 2, false, 64, &mut pool32).unwrap();
+        let c32_ref = solve_once_ambient_32d(&cob32, &t32, &mut Rng::from_seed(19), 2, false, 64).unwrap();
+        verify_ambient_circ(&c32_fast, &cob32, &t32, 20, 20);
+        verify_ambient_circ(&c32_ref, &cob32, &t32, 20, 20);
+        assert_eq!(c32_fast.gates.len(), c32_ref.gates.len());
+    }
+
+    #[test]
+    fn ambient_overflow_falls_back_to_i64_32d() {
+        // Force overflow out of i16[16] (entries > 4096 and > 32767).
+        let mut cob = Vec::new();
+        for j in 0..4 {
+            let mut v = [0i64; 32];
+            v[j] = 5000;
+            cob.push(v);
+        }
+        let mut targets = Vec::new();
+        let mut t0 = [0i64; 32];
+        t0[0] = 5000;
+        t0[1] = 5000;
+        targets.push(t0);
+        let mut t1 = [0i64; 32];
+        t1[2] = 5000;
+        t1[3] = -5000;
+        targets.push(t1);
+        let mut t2 = [0i64; 32];
+        t2[0] = 10000;
+        t2[2] = 5000;
+        targets.push(t2);
+        let mut pool = AmbientScratchPool::new(4, 3);
+        let circ = solve_once_ambient_with_pool(&cob, &targets, 4, &mut Rng::from_seed(5), 2, false, 64, &mut pool).unwrap();
+        verify_ambient_circ(&circ, &cob, &targets, 4, 4);
+
+        // Even larger values > i16::MAX (32767)
+        let mut cob2 = Vec::new();
+        for j in 0..3 {
+            let mut v = [0i64; 32];
+            v[j] = 40000;
+            cob2.push(v);
+        }
+        let mut tg2 = vec![[0i64; 32]; 2];
+        tg2[0][0] = 40000;
+        tg2[0][1] = 40000;
+        tg2[1][0] = 40000;
+        tg2[1][2] = -40000;
+        let circ2 = solve_once_ambient_with_pool(&cob2, &tg2, 3, &mut Rng::from_seed(7), 1, false, 64, &mut pool).unwrap();
+        verify_ambient_circ(&circ2, &cob2, &tg2, 3, 3);
+    }
+}

@@ -12,6 +12,16 @@ pub fn set_force_portable(portable: bool) {
     FORCE_PORTABLE.store(portable, Ordering::Relaxed);
 }
 
+#[cfg(test)]
+pub(crate) fn with_backend_mode<T>(portable: bool, f: impl FnOnce() -> T) -> T {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let prev = FORCE_PORTABLE.swap(portable, Ordering::SeqCst);
+    let out = f();
+    FORCE_PORTABLE.store(prev, Ordering::SeqCst);
+    out
+}
+
 #[inline]
 pub fn use_avx512() -> bool {
     if FORCE_PORTABLE.load(Ordering::Relaxed) {

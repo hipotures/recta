@@ -2048,4 +2048,85 @@ mod tests {
         let mut rng = Rng::from_seed(17);
         let _ = solve_once_signed_bp(4, &rows, &scales, false, &mut rng, 1, usize::MAX);
     }
+
+    #[test]
+    fn signed_bp_i16_16_and_32_avx512_match_portable() {
+        if !simd::use_avx512() {
+            return;
+        }
+        // 12-col matrix (i16[16])
+        let rows16 = vec![
+            vec![1i64, -1, 2, 0, 1, 0, -1, 1, 0, 2, 0, -1],
+            vec![0, 1, -1, 1, 0, 2, 0, -1, 1, 0, -1, 1],
+            vec![2, 0, 1, -1, 1, -1, 0, 1, 0, -2, 1, 0],
+            vec![-1, 2, 0, 1, -1, 0, 2, 0, -1, 1, 0, 1],
+            vec![1, 1, -1, 0, 2, 1, -1, 0, 1, -1, 1, -1],
+        ];
+        let sc16 = vec![BigRat::one(); rows16.len()];
+        let c_port = simd::with_backend_mode(true, || {
+            let mut r = Rng::from_seed(101);
+            solve_once_signed_bp(12, &rows16, &sc16, false, &mut r, 3, 128).unwrap()
+        });
+        let c_avx = simd::with_backend_mode(false, || {
+            let mut r = Rng::from_seed(101);
+            solve_once_signed_bp(12, &rows16, &sc16, false, &mut r, 3, 128).unwrap()
+        });
+        assert_eq!(c_port.gates.len(), c_avx.gates.len());
+        assert_eq!(c_port.outputs, c_avx.outputs);
+
+        // 24-col matrix (i16[32])
+        let mut rows32 = Vec::new();
+        let mut rng = Rng::from_seed(202);
+        for _ in 0..8 {
+            let mut r = vec![0i64; 24];
+            for c in 0..24 {
+                if rng.gen_bool(0.35) {
+                    r[c] = (rng.gen_range_usize(5) as i64) - 2;
+                }
+            }
+            if r.iter().any(|&x| x != 0) {
+                rows32.push(r);
+            }
+        }
+        let sc32 = vec![BigRat::one(); rows32.len()];
+        let c32_p = simd::with_backend_mode(true, || {
+            let mut r = Rng::from_seed(303);
+            solve_once_signed_bp(24, &rows32, &sc32, false, &mut r, 3, 128).unwrap()
+        });
+        let c32_a = simd::with_backend_mode(false, || {
+            let mut r = Rng::from_seed(303);
+            solve_once_signed_bp(24, &rows32, &sc32, false, &mut r, 3, 128).unwrap()
+        });
+        assert_eq!(c32_p.gates.len(), c32_a.gates.len());
+        assert_eq!(c32_p.outputs, c32_a.outputs);
+    }
+
+    #[test]
+    fn signed_bp_overflow_and_wide_cols_fallback() {
+        // Values > 4096 and > 32767 force fallback to Vec<i64> solver.
+        let mut big_sms = SmsMatrix::zeros(3, 4, 'M');
+        big_sms.data[0] = BigRat::from_i64(5000);
+        big_sms.data[1] = BigRat::from_i64(-5000);
+        big_sms.data[4 + 1] = BigRat::from_i64(40000);
+        big_sms.data[4 + 2] = BigRat::from_i64(40000);
+        big_sms.data[8] = BigRat::from_i64(5000);
+        big_sms.data[8 + 3] = BigRat::from_i64(-40000);
+        let cfg = OptQConfig { trials: 12, threads: 1, seed: 42, ..Default::default() };
+        let circ = synthesize_matrix(&big_sms, RingKind::Z, &cfg).unwrap();
+        let slp = circ.to_slp_string(true);
+        verify_slp_text(&slp, &big_sms, RingKind::Z).unwrap();
+
+        // cols > 32 (36 columns) forces fallback past i16[32] completely.
+        let mut wide = SmsMatrix::zeros(6, 36, 'M');
+        let mut rng = Rng::from_seed(808);
+        for r in 0..6 {
+            for _ in 0..4 {
+                let c = rng.gen_range_usize(36);
+                wide.data[r * 36 + c] = BigRat::from_i64(if rng.gen_bool(0.5) { 1 } else { -2 });
+            }
+        }
+        let circ_w = synthesize_matrix(&wide, RingKind::Z, &cfg).unwrap();
+        let slp_w = circ_w.to_slp_string(true);
+        verify_slp_text(&slp_w, &wide, RingKind::Z).unwrap();
+    }
 }

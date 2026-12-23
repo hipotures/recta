@@ -676,4 +676,27 @@ mod tests {
         let wslp = wc.to_slp_string();
         crate::format::verify_slp_text(&wslp, &wide_mat, crate::algebra::RingKind::F2).unwrap();
     }
+
+    #[test]
+    fn bp_once_f2_avx512_matches_portable_bit_for_bit() {
+        if !crate::simd::use_avx512() {
+            return;
+        }
+        let mut rng = Rng::from_seed(31415);
+        let targets: Vec<u64> = (0..28)
+            .map(|_| (rng.next_u32() as u64 & 0xFFFF).max(1))
+            .collect();
+        let cfg = BpConfig { runs: 1, slack: 1, prob: 0.4, seed: 77, threads: 1, pin: PinMode::Off };
+        let c_port = crate::simd::with_backend_mode(true, || {
+            let mut r = Rng::from_seed(77);
+            bp_once_f2(16, &targets, &cfg, &mut r)
+        });
+        let c_avx = crate::simd::with_backend_mode(false, || {
+            let mut r = Rng::from_seed(77);
+            bp_once_f2(16, &targets, &cfg, &mut r)
+        });
+        assert_eq!(c_port.gates, c_avx.gates);
+        assert_eq!(c_port.outputs, c_avx.outputs);
+        assert_eq!(c_port.to_slp_string(), c_avx.to_slp_string());
+    }
 }
