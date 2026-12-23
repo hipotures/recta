@@ -1,0 +1,38 @@
+# Benchmarks (`recta`)
+
+All benchmarks are executed strictly on `--release` builds (`opt-level = 3`, `lto = "fat"`, `codegen-units = 1`, `panic = "abort"`, `strip = "symbols"`), reporting multi-run medians.
+
+Reference host: **AMD Ryzen 9 7950X3D** (16 physical cores / 32 threads; CCD0: 96 MiB 3D V-Cache L3, CPUs `0-7`; CCD1: 32 MiB L3, CPUs `8-15`; full Zen 4 AVX-512: `avx512f/bw/vl/vbmi/bitalg/vpopcntdq`).
+
+## Reference Baselines (Phase 0)
+
+Reference comparison tools (read-only, never committed to this repo):
+- **PLinOpt C++** (`optimizer -O 100 -s 42`, built locally against host Givaro/FFLAS-FFPACK/LinBox).
+- **Original ATS Rust** (`--release`, single-threaded where noted).
+
+| Matrix | Ring | Shape | PLinOpt (`-O 100`) | ATS Rust (`1T`) |
+| :--- | :---: | :---: | :--- | :--- |
+| `4x4x4_47_mod_2_166_L` | `F_2` | `47x16` | `56` XORs (`38 ms`) | `49` XORs (`L+R+P`: `179`, `652 ms` for 100r triple) |
+| `4x4x4_47_mod_2_166_R` | `F_2` | `47x16` | `56` XORs (`23 ms`) | `51` XORs (in triple above) |
+| `4x4x4_48_201_L` | `Z[1/2]` | `48x16` | `73` add + `4` sh = `77` (`11 ms`) | `79` add + `16` sh + `10` uneg = `105` (`4654 ms`, 200t) |
+| `4x4x4_48_203-16CoB_L` | `Z[1/2]` | `16x16` | `14` add + `2` sh = `16` (`22 ms`) | — |
+| `4x4x4_48_203-16CoB_R` | `Z[1/2]` | `16x16` | `14` add + `2` sh = `16` (`6 ms`) | — |
+| `4x4x4_48_203-d18-CoB_L` | `Z[1/2]` | `18x16` | aborted (`rc=134`) | `35` add + `4` sh = `39` (`637 ms`, 200t) |
+| `4x4x4_49_156_L` | `Z` | `49x16` | `44` add (`28 ms`) | `42` add + `5` uneg = `47` (`313 ms`, 200t) |
+| `3o3o6_Toom4_P` | `Q` | `7x7` | `21` add + `17` mult = `38` (`24 ms`) | unsupported |
+| `cob_f2_47_d16` (`64r, 1T`) | `F_2` | `4x4:47` | — | `116 ms` (`core=162`, `cob=77`, `192` evals) |
+
+## Phase 1 — Portable Pure-Rust Baseline (`--backend portable`, 1T)
+
+`recta bench <plinopt-data> --repeats 3 --trials 100` (binary size: `1.9 MB`, `target/` size: `269 MB`):
+
+| Case | Ring | Shape | Median Time | Exact Verified Ops | vs PLinOpt Ops |
+| :--- | :---: | :---: | ---: | :--- | :--- |
+| `47_166_L` | `F_2` | `47x16` | `218.28 ms` | `48` add (`0` sh, `0` uneg) | **`-8` XORs** |
+| `47_166_R` | `F_2` | `47x16` | `211.43 ms` | `51` add (`0` sh, `0` uneg) | **`-5` XORs** |
+| `48_201_L` | `Z[1/2]` | `48x16` | `7054.37 ms` | `71` add + `4` sh + `2` uneg = `77` | **`-2` adds**, equal `4` shifts (vs `16` in ATS) |
+| `48_203_16CoB_L` | `Z[1/2]` | `16x16` | `232.11 ms` | `14` add + `2` sh + `0` uneg = `16` | tie (`14+2`) |
+| `48_203_16CoB_R` | `Z[1/2]` | `16x16` | `237.58 ms` | `14` add + `2` sh + `0` uneg = `16` | tie (`14+2`) |
+| `49_156_L` | `Z` | `49x16` | `178.65 ms` | `48` add + `1` uneg = `49` | `+4` adds (target for Phase 2) |
+| `Toom4_P` | `Q` | `7x7` | `1302.48 ms` | `39` add + `3` sh + `5` sc + `0` uneg = `47` | **`-9` mults** (`+18` adds) |
+| `cob_f2_47_d16` | `F_2` | `4x4:47` | `115.14 ms` | `core=165`, `cob=74`, `192` evals (`1668 bases/s`) | — |

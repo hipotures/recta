@@ -1,1 +1,735 @@
-//! `recta-telemetry`: pluggable telemetry sinks (including Visualis protocol v1).
+//! Pluggable telemetry sinks for `recta`, including a native **Visualis protocol v1** sink.
+//!
+//! Strict compliance with Visualis v1:
+//! - Immutable versioned `definitions/00000001.json` (standard ECharts 6.1.0 options)
+//! - Immutable per-measurement `pending/<uuid>.json` (at most 1 MiB)
+//! - Non-JSON temp file + file `fsync` + `renameat2(RENAME_NOREPLACE)` + dir `fsync`
+//! - Status enum strictly limited to `running`, `completed`, `failed`, `interrupted`
+//! - Zero networking, zero hardcoded paths, zero hot-path allocations
+
+use anyhow::{Context, Result, bail};
+use serde_json::{Map, Value, json};
+use std::fs::{self, File, OpenOptions};
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::{self, SyncSender};
+use std::thread;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+pub const MAX_FILE_BYTES: usize = 1_048_576;
+
+/// Validate a Visualis v1 identifier (`^[A-Za-z0-9_-]{1,80}$`, excluding reserved JS keys).
+pub fn valid_id(s: &str) -> bool {
+    if s.is_empty() || s.len() > 80 {
+        return false;
+    }
+    if matches!(s, "__proto__" | "prototype" | "constructor") {
+        return false;
+    }
+    s.bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+/// RFC 3339 UTC timestamp (`YYYY-MM-DDTHH:MM:SS.mmmZ`) with zero external dependencies.
+pub fn now_utc_rfc3339() -> String {
+    let dur = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default();
+    let total_secs = dur.as_secs() as i64;
+    let millis = dur.subsec_millis();
+    let days = total_secs.div_euclid(86_400);
+    let secs_of_day = total_secs.rem_euclid(86_400);
+    let hour = secs_of_day / 3600;
+    let min = (secs_of_day % 3600) / 60;
+    let sec = secs_of_day % 60;
+
+    // Howard Hinnant's civil-from-days algorithm.
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let mut y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    if m <= 2 {
+        y += 1;
+    }
+    format!("{y:04}-{m:02}-{d:02}T{hour:02}:{min:02}:{sec:02}.{millis:03}Z")
+}
+
+/// Generate a fresh RFC 4122 UUIDv4 hex string (32 lowercase hex chars, valid Visualis ID).
+pub fn fresh_uuid_hex() -> String {
+    let mut b = [0u8; 16];
+    let mut filled = false;
+    if let Ok(mut f) = File::open("/dev/urandom")
+        && f.read_exact(&mut b).is_ok()
+    {
+        filled = true;
+    }
+    if !filled {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let mut x = (nanos as u64) ^ ((std::process::id() as u64).rotate_left(17));
+        for chunk in b.chunks_exact_mut(8) {
+            x = x.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut z = x;
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            chunk.copy_from_slice(&(z ^ (z >> 31)).to_le_bytes());
+        }
+    }
+    b[6] = (b[6] & 0x0F) | 0x40;
+    b[8] = (b[8] & 0x3F) | 0x80;
+    let mut out = String::with_capacity(32);
+    for byte in b {
+        out.push_str(&format!("{byte:02x}"));
+    }
+    out
+}
+
+/// Normalize arbitrary status strings to the strict Visualis v1 status enum.
+pub fn normalize_status(status: &str) -> &'static str {
+    match status {
+        "running" => "running",
+        "completed" => "completed",
+        "failed" => "failed",
+        "interrupted" | "stopped" => "interrupted",
+        _ => "running",
+    }
+}
+
+/// Read operator-configured Visualis spool root from `VISUALIS_SPOOL` (never hardcoded).
+pub fn configured_spool() -> Option<PathBuf> {
+    std::env::var_os("VISUALIS_SPOOL")
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+}
+
+/// Optional A2 run registration helper (writes `.a2/mv-experiment` when `A2_RUN_ID` is set).
+pub fn register_a2_experiment(experiment_id: &str) -> Result<()> {
+    if let Ok(run_id) = std::env::var("A2_RUN_ID") {
+        let rid = run_id.trim();
+        if !rid.is_empty() {
+            let p = Path::new(".a2/mv-experiment");
+            if let Some(parent) = p.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            let tmp = p.with_extension(format!("tmp.{}", fresh_uuid_hex()));
+            let mut f = OpenOptions::new().create_new(true).write(true).open(&tmp)?;
+            f.write_all(format!("{rid} {experiment_id}\n").as_bytes())?;
+            f.sync_all()?;
+            fs::rename(&tmp, p)?;
+        }
+    }
+    Ok(())
+}
+
+/// Check if `.a2/stop` has been created to request graceful termination.
+pub fn a2_stop_requested() -> bool {
+    Path::new(".a2/stop").exists()
+}
+
+/// Write an immutable JSON document using:
+/// non-JSON temp file -> `write_all` -> file `fsync` -> `renameat2(RENAME_NOREPLACE)` -> dir `fsync`.
+fn publish_immutable_json(path: &Path, value: &Value) -> Result<()> {
+    let bytes = serde_json::to_vec(value)?;
+    if bytes.len() > MAX_FILE_BYTES {
+        bail!(
+            "Visualis document exceeds 1 MiB limit ({} bytes > {MAX_FILE_BYTES})",
+            bytes.len()
+        );
+    }
+    let dir = path.parent().context("missing spool directory")?;
+    let tmp = dir.join(format!(".{}.tmp", fresh_uuid_hex()));
+    let mut f = OpenOptions::new().create_new(true).write(true).open(&tmp)?;
+    let res = (|| -> Result<()> {
+        f.write_all(&bytes)?;
+        f.sync_all()?;
+        #[cfg(target_os = "linux")]
+        {
+            use std::ffi::CString;
+            use std::os::unix::ffi::OsStrExt;
+            let from = CString::new(tmp.as_os_str().as_bytes())?;
+            let to = CString::new(path.as_os_str().as_bytes())?;
+            let rc = unsafe {
+                libc::renameat2(
+                    libc::AT_FDCWD,
+                    from.as_ptr(),
+                    libc::AT_FDCWD,
+                    to.as_ptr(),
+                    libc::RENAME_NOREPLACE,
+                )
+            };
+            if rc != 0 {
+                return Err(std::io::Error::last_os_error().into());
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            fs::hard_link(&tmp, path)?;
+            fs::remove_file(&tmp)?;
+        }
+        File::open(dir)?.sync_all()?;
+        Ok(())
+    })();
+    if res.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    res
+}
+
+/// Coarse-grained checkpoint snapshot reported to a `TelemetrySink`.
+#[derive(Clone, Debug)]
+pub struct CobF2Sample {
+    pub status: &'static str,
+    pub elapsed_s: f64,
+    pub d: usize,
+    pub rank: usize,
+    pub core_l: usize,
+    pub core_r: usize,
+    pub core_p: usize,
+    pub cob_l: usize,
+    pub cob_r: usize,
+    pub cob_p: usize,
+    pub c_num: u64,
+    pub c_den: u64,
+    pub c_val: f64,
+    pub bases_evaluated: usize,
+}
+
+#[derive(Clone, Debug)]
+pub struct CobQSample {
+    pub status: &'static str,
+    pub elapsed_s: f64,
+    pub d: usize,
+    pub rem_dim: usize,
+    pub best_q: usize,
+    pub best_canon: usize,
+    pub evals: usize,
+    pub ring_label: String,
+}
+
+/// Modular telemetry sink boundary. Zero allocations when disabled (`NoopSink`).
+pub trait TelemetrySink: Send {
+    fn experiment_id(&self) -> Option<&str> {
+        None
+    }
+    fn emit_cob_f2(&mut self, _sample: &CobF2Sample) {}
+    fn emit_cob_q(&mut self, _sample: &CobQSample) {}
+    fn finish(&mut self, _status: &str) {}
+}
+
+/// Zero-overhead no-op sink used when `--no-telemetry` is set or no spool is configured.
+#[derive(Default)]
+pub struct NoopSink;
+
+impl TelemetrySink for NoopSink {}
+
+/// Build a canonical Visualis v1 definition for `recta cob` over `F_2`.
+pub fn cob_f2_definition(
+    experiment_id: &str,
+    title: &str,
+    d: usize,
+    rank: usize,
+    floor_core: usize,
+    source: &str,
+) -> Value {
+    let num = |id: &str, label: &str, unit: &str, nullable: bool, precision: u64| {
+        json!({"id": id, "type": "number", "label": label, "unit": unit, "nullable": nullable, "precision": precision})
+    };
+    let int_dim = |id: &str, label: &str, min: u64| {
+        json!({"id": id, "type": "integer", "domain": "discrete", "min": min, "quantization": 1, "label": label})
+    };
+    let mut def = json!({
+        "protocol_version": 1,
+        "experiment_id": experiment_id,
+        "version": 1,
+        "title": title,
+        "description": format!("recta F2 alternative-basis CoB search (d={d}, rank={rank}, distinct-row floor={floor_core}) on {source}. Verified exact Brent and all 6 SLPs at checkpoints."),
+        "datasets": [
+            {
+                "id": "cob-progress-v1",
+                "mode": "append",
+                "dimensions": [
+                    {"id": "time", "type": "time", "domain": "temporal"},
+                    num("elapsed_s", "Elapsed", "s", false, 1),
+                    int_dim("best_core", "Best core XORs", 0),
+                    num("best_c", "Leading constant C", "", false, 6),
+                    int_dim("best_l", "L core XORs", 0),
+                    int_dim("best_r", "R core XORs", 0),
+                    int_dim("best_p", "P core XORs", 0),
+                    int_dim("best_cob", "CoB XORs", 0),
+                    int_dim("best_one_shot", "One-shot n=4 XORs", 0),
+                    int_dim("bases_evaluated", "Bases evaluated", 0),
+                    num("bases_per_s", "Bases/s", "bases/s", true, 1)
+                ]
+            },
+            {
+                "id": "cob-kpis-v1",
+                "mode": "snapshot",
+                "dimensions": [
+                    int_dim("best_core", "Best core XORs", 0),
+                    int_dim("floor_core", "Exact distinct-row floor", 0),
+                    int_dim("gap_to_floor", "Gap to floor", 0),
+                    num("best_c", "Leading constant C", "", false, 6),
+                    {"id": "best_c_exact", "type": "string", "label": "Exact C"},
+                    int_dim("best_l", "L core XORs", 0),
+                    int_dim("best_r", "R core XORs", 0),
+                    int_dim("best_p", "P core XORs", 0),
+                    int_dim("best_cob", "CoB XORs", 0),
+                    int_dim("best_one_shot", "One-shot n=4 XORs", 0),
+                    int_dim("bases_evaluated", "Bases evaluated", 0),
+                    num("bases_per_s", "Bases/s", "bases/s", true, 1),
+                    {"id": "a2_run_id", "type": "string", "label": "A2 run"}
+                ]
+            },
+            {
+                "id": "cob-legs-v1",
+                "mode": "snapshot",
+                "dimensions": [
+                    {"id": "leg", "type": "string", "domain": "categorical", "label": "Leg"},
+                    int_dim("core_ops", "Core XORs", 0),
+                    int_dim("floor_ops", "Floor XORs", 0),
+                    int_dim("gap_ops", "Slack vs floor", 0),
+                    int_dim("cob_ops", "CoB XORs", 0)
+                ]
+            }
+        ],
+        "widgets": [
+            {"id": "kpi-best-core", "title": "Best core XORs", "kind": "kpi", "datasets": ["cob-kpis-v1"], "field": "best_core", "reduce": "min"},
+            {"id": "kpi-best-cob", "title": "Best CoB XORs", "kind": "kpi", "datasets": ["cob-kpis-v1"], "field": "best_cob", "reduce": "last"},
+            {"id": "kpi-rate", "title": "Bases/s", "kind": "kpi", "datasets": ["cob-kpis-v1"], "field": "bases_per_s", "reduce": "last"},
+            {"id": "kpi-summary", "title": "Current verified best", "kind": "table", "datasets": ["cob-kpis-v1"]},
+            {"id": "leg-breakdown", "title": "Per-leg core vs floor & CoB", "kind": "table", "datasets": ["cob-legs-v1"]},
+            {
+                "id": "core-progress",
+                "title": "Best verified core XORs",
+                "kind": "chart",
+                "datasets": ["cob-progress-v1"],
+                "option": {
+                    "xAxis": {"type": "value", "name": "Elapsed (s)"},
+                    "yAxis": {"type": "value", "scale": true, "minInterval": 1, "name": "XORs"},
+                    "series": [{
+                        "name": "Best core XORs",
+                        "type": "line",
+                        "step": "end",
+                        "showSymbol": true,
+                        "datasetIndex": 0,
+                        "encode": {"x": "elapsed_s", "y": "best_core"},
+                        "markLine": {"silent": true, "symbol": "none", "data": [{"yAxis": floor_core, "name": "Floor"}]}
+                    }]
+                }
+            },
+            {
+                "id": "c-progress",
+                "title": "Leading constant C and throughput",
+                "kind": "chart",
+                "datasets": ["cob-progress-v1"],
+                "option": {
+                    "xAxis": {"type": "value", "name": "Elapsed (s)"},
+                    "yAxis": [
+                        {"type": "value", "scale": true, "name": "C", "position": "left"},
+                        {"type": "value", "position": "right", "min": 0, "name": "bases/s"}
+                    ],
+                    "series": [
+                        {"name": "Leading constant C", "type": "line", "step": "end", "showSymbol": true, "datasetIndex": 0, "yAxisIndex": 0, "encode": {"x": "elapsed_s", "y": "best_c"}},
+                        {"name": "Bases/s", "type": "line", "showSymbol": false, "datasetIndex": 0, "yAxisIndex": 1, "encode": {"x": "elapsed_s", "y": "bases_per_s"}}
+                    ]
+                }
+            }
+        ],
+        "layout": [
+            {
+                "title": format!("4x4:{rank} F2 CoB (d={d})"),
+                "panels": [
+                    {"title": "Key metrics", "columns": 3, "widgets": ["kpi-best-core", "kpi-best-cob", "kpi-rate"]},
+                    {"title": "Current verified best", "columns": 1, "widgets": ["kpi-summary"]},
+                    {"title": "Per-leg breakdown", "columns": 1, "widgets": ["leg-breakdown"]},
+                    {"title": "Convergence", "columns": 2, "widgets": ["core-progress", "c-progress"]}
+                ]
+            }
+        ]
+    });
+    if let Ok(sess) = std::env::var("A2_SESSION")
+        && valid_id(&sess)
+    {
+        def["session"] = json!({
+            "id": sess,
+            "title": title,
+            "group_id": "cob-f2",
+            "group_title": "4x4 F2 CoB"
+        });
+    }
+    def
+}
+
+/// Build a canonical Visualis v1 definition for `recta cob` over `Z`/`Z[1/2]`/`Q`.
+pub fn cob_q_definition(
+    experiment_id: &str,
+    title: &str,
+    d: usize,
+    rows: usize,
+    cols: usize,
+    rem_dim: usize,
+    source: &str,
+) -> Value {
+    let num = |id: &str, label: &str, unit: &str, nullable: bool, precision: u64| {
+        json!({"id": id, "type": "number", "label": label, "unit": unit, "nullable": nullable, "precision": precision})
+    };
+    let int_dim = |id: &str, label: &str, min: u64| {
+        json!({"id": id, "type": "integer", "domain": "discrete", "min": min, "quantization": 1, "label": label})
+    };
+    json!({
+        "protocol_version": 1,
+        "experiment_id": experiment_id,
+        "version": 1,
+        "title": title,
+        "description": format!("recta exact Q/Z[1/2] CoB search (d={d}, shape={rows}x{cols}, R-d={rem_dim}) on {source}."),
+        "datasets": [
+            {
+                "id": "cobq-progress-v1",
+                "mode": "append",
+                "dimensions": [
+                    {"id": "time", "type": "time", "domain": "temporal"},
+                    num("elapsed_s", "Elapsed", "s", false, 1),
+                    int_dim("best_q", "Best leg ops q", 0),
+                    num("best_c_leg", "Best C_leg", "", false, 6),
+                    int_dim("best_canon", "Canonical rows", 0),
+                    int_dim("evals", "Evaluations", 0),
+                    num("evals_per_s", "Eval/s", "eval/s", true, 1)
+                ]
+            },
+            {
+                "id": "cobq-kpis-v1",
+                "mode": "snapshot",
+                "dimensions": [
+                    int_dim("best_q", "Best leg ops q", 0),
+                    int_dim("floor_q", "Distinct-row floor (R-d)", 0),
+                    int_dim("gap_to_floor", "Slack vs floor", 0),
+                    num("best_c_leg", "Best C_leg", "", false, 6),
+                    {"id": "best_c_exact", "type": "string", "label": "Exact C_leg"},
+                    int_dim("best_canon", "Canonical rows", 0),
+                    int_dim("evals", "Evaluations", 0),
+                    num("evals_per_s", "Eval/s", "eval/s", true, 1),
+                    {"id": "ring", "type": "string", "label": "Ring"},
+                    {"id": "a2_run_id", "type": "string", "label": "A2 run"}
+                ]
+            }
+        ],
+        "widgets": [
+            {"id": "kpi-best-q", "title": "Best leg ops q", "kind": "kpi", "datasets": ["cobq-kpis-v1"], "field": "best_q", "reduce": "min"},
+            {"id": "kpi-eval-rate", "title": "Eval/s", "kind": "kpi", "datasets": ["cobq-kpis-v1"], "field": "evals_per_s", "reduce": "last"},
+            {"id": "kpi-summary", "title": "Current verified best", "kind": "table", "datasets": ["cobq-kpis-v1"]},
+            {
+                "id": "q-progress",
+                "title": "Best verified leg operations q",
+                "kind": "chart",
+                "datasets": ["cobq-progress-v1"],
+                "option": {
+                    "xAxis": {"type": "value", "name": "Elapsed (s)"},
+                    "yAxis": [
+                        {"type": "value", "scale": true, "minInterval": 1, "name": "Ops q", "position": "left"},
+                        {"type": "value", "position": "right", "min": 0, "name": "eval/s"}
+                    ],
+                    "series": [
+                        {
+                            "name": "Best q",
+                            "type": "line",
+                            "step": "end",
+                            "showSymbol": true,
+                            "datasetIndex": 0,
+                            "yAxisIndex": 0,
+                            "encode": {"x": "elapsed_s", "y": "best_q"},
+                            "markLine": {"silent": true, "symbol": "none", "data": [{"yAxis": rem_dim, "name": "Floor R-d"}]}
+                        },
+                        {
+                            "name": "Eval/s",
+                            "type": "line",
+                            "showSymbol": false,
+                            "datasetIndex": 0,
+                            "yAxisIndex": 1,
+                            "encode": {"x": "elapsed_s", "y": "evals_per_s"}
+                        }
+                    ]
+                }
+            }
+        ],
+        "layout": [
+            {
+                "title": format!("{title} (d={d})"),
+                "panels": [
+                    {"title": "Key metrics", "columns": 2, "widgets": ["kpi-best-q", "kpi-eval-rate"]},
+                    {"title": "Current verified best", "columns": 1, "widgets": ["kpi-summary"]},
+                    {"title": "Convergence", "columns": 1, "widgets": ["q-progress"]}
+                ]
+            }
+        ]
+    })
+}
+
+/// Asynchronous bounded Visualis v1 publisher (never blocks the solver hot path).
+pub struct VisualisSink {
+    experiment_id: String,
+    tx: Option<SyncSender<Value>>,
+    worker: Option<thread::JoinHandle<()>>,
+    finished: bool,
+}
+
+impl VisualisSink {
+    pub fn open(spool_root: &Path, definition: Value) -> Result<Self> {
+        if !spool_root.is_absolute() || !spool_root.is_dir() {
+            bail!(
+                "VISUALIS_SPOOL must be an existing absolute directory, got {}",
+                spool_root.display()
+            );
+        }
+        let experiment_id = definition["experiment_id"]
+            .as_str()
+            .context("definition missing experiment_id")?
+            .to_owned();
+        if !valid_id(&experiment_id) {
+            bail!("invalid Visualis experiment_id {experiment_id:?}");
+        }
+        let dir = spool_root.join(&experiment_id);
+        let def_dir = dir.join("definitions");
+        let pending_dir = dir.join("pending");
+        fs::create_dir_all(&def_dir)?;
+        fs::create_dir_all(&pending_dir)?;
+        let def_path = def_dir.join("00000001.json");
+        if def_path.exists() {
+            let existing: Value = serde_json::from_slice(&fs::read(&def_path)?)?;
+            if existing != definition {
+                bail!("immutable definition 00000001.json differs on resume for {experiment_id}");
+            }
+        } else {
+            publish_immutable_json(&def_path, &definition)?;
+            let mid = fresh_uuid_hex();
+            let initial = json!({
+                "protocol_version": 1,
+                "experiment_id": experiment_id,
+                "measurement_id": mid,
+                "definition_version": 1,
+                "observed_at": now_utc_rfc3339(),
+                "status": "running",
+                "datasets": {}
+            });
+            publish_immutable_json(&pending_dir.join(format!("{mid}.json")), &initial)?;
+        }
+        let (tx, rx) = mpsc::sync_channel::<Value>(8);
+        let eid = experiment_id.clone();
+        let worker = thread::Builder::new()
+            .name("recta-visualis".into())
+            .spawn(move || {
+                for m in rx {
+                    let mid = m["measurement_id"].as_str().unwrap_or("unknown");
+                    if let Err(e) = publish_immutable_json(&pending_dir.join(format!("{mid}.json")), &m) {
+                        eprintln!("[VISUALIS] publication failed ({eid}): {e:#}");
+                    }
+                }
+            })?;
+        Ok(Self {
+            experiment_id,
+            tx: Some(tx),
+            worker: Some(worker),
+            finished: false,
+        })
+    }
+
+    fn send_datasets(&mut self, datasets: Map<String, Value>, status: &str) {
+        let norm_status = normalize_status(status);
+        let m = json!({
+            "protocol_version": 1,
+            "experiment_id": self.experiment_id,
+            "measurement_id": fresh_uuid_hex(),
+            "definition_version": 1,
+            "observed_at": now_utc_rfc3339(),
+            "status": norm_status,
+            "datasets": datasets
+        });
+        if let Some(tx) = self.tx.as_ref() {
+            if norm_status == "running" {
+                if let Err(e) = tx.try_send(m) {
+                    eprintln!("[VISUALIS] checkpoint dropped due to backpressure: {e}");
+                }
+            } else {
+                let _ = tx.send(m);
+                self.finished = true;
+            }
+        }
+    }
+}
+
+impl TelemetrySink for VisualisSink {
+    fn experiment_id(&self) -> Option<&str> {
+        Some(&self.experiment_id)
+    }
+
+    fn emit_cob_f2(&mut self, s: &CobF2Sample) {
+        let core_tot = s.core_l + s.core_r + s.core_p;
+        let cob_tot = s.cob_l + s.cob_r + s.cob_p;
+        let one_shot = core_tot + cob_tot;
+        let floor_leg = s.rank.saturating_sub(s.d);
+        let floor_p = 2 * floor_leg;
+        let floor_core = 4 * floor_leg;
+        let bps = if s.elapsed_s > 0.0 {
+            Some(s.bases_evaluated as f64 / s.elapsed_s)
+        } else {
+            None
+        };
+        let a2_run_id = std::env::var("A2_RUN_ID").unwrap_or_default();
+        let mut ds = Map::new();
+        ds.insert(
+            "cob-progress-v1".into(),
+            json!([{
+                "time": now_utc_rfc3339(),
+                "elapsed_s": s.elapsed_s,
+                "best_core": core_tot,
+                "best_c": s.c_val,
+                "best_l": s.core_l,
+                "best_r": s.core_r,
+                "best_p": s.core_p,
+                "best_cob": cob_tot,
+                "best_one_shot": one_shot,
+                "bases_evaluated": s.bases_evaluated,
+                "bases_per_s": bps
+            }]),
+        );
+        ds.insert(
+            "cob-kpis-v1".into(),
+            json!([{
+                "best_core": core_tot,
+                "floor_core": floor_core,
+                "gap_to_floor": core_tot.saturating_sub(floor_core),
+                "best_c": s.c_val,
+                "best_c_exact": format!("{}/{}", s.c_num, s.c_den),
+                "best_l": s.core_l,
+                "best_r": s.core_r,
+                "best_p": s.core_p,
+                "best_cob": cob_tot,
+                "best_one_shot": one_shot,
+                "bases_evaluated": s.bases_evaluated,
+                "bases_per_s": bps,
+                "a2_run_id": a2_run_id
+            }]),
+        );
+        ds.insert(
+            "cob-legs-v1".into(),
+            json!([
+                {"leg": "L", "core_ops": s.core_l, "floor_ops": floor_leg, "gap_ops": s.core_l.saturating_sub(floor_leg), "cob_ops": s.cob_l},
+                {"leg": "R", "core_ops": s.core_r, "floor_ops": floor_leg, "gap_ops": s.core_r.saturating_sub(floor_leg), "cob_ops": s.cob_r},
+                {"leg": "P", "core_ops": s.core_p, "floor_ops": floor_p, "gap_ops": s.core_p.saturating_sub(floor_p), "cob_ops": s.cob_p}
+            ]),
+        );
+        self.send_datasets(ds, s.status);
+    }
+
+    fn emit_cob_q(&mut self, s: &CobQSample) {
+        if s.best_q == usize::MAX {
+            return;
+        }
+        let eps = if s.elapsed_s > 0.0 {
+            Some(s.evals as f64 / s.elapsed_s)
+        } else {
+            None
+        };
+        let c_val = s.best_q as f64 / s.rem_dim.max(1) as f64;
+        let a2_run_id = std::env::var("A2_RUN_ID").unwrap_or_default();
+        let mut ds = Map::new();
+        ds.insert(
+            "cobq-progress-v1".into(),
+            json!([{
+                "time": now_utc_rfc3339(),
+                "elapsed_s": s.elapsed_s,
+                "best_q": s.best_q,
+                "best_c_leg": c_val,
+                "best_canon": s.best_canon,
+                "evals": s.evals,
+                "evals_per_s": eps
+            }]),
+        );
+        ds.insert(
+            "cobq-kpis-v1".into(),
+            json!([{
+                "best_q": s.best_q,
+                "floor_q": s.rem_dim,
+                "gap_to_floor": s.best_q.saturating_sub(s.rem_dim),
+                "best_c_leg": c_val,
+                "best_c_exact": format!("{}/{}", s.best_q, s.rem_dim),
+                "best_canon": s.best_canon,
+                "evals": s.evals,
+                "evals_per_s": eps,
+                "ring": s.ring_label,
+                "a2_run_id": a2_run_id
+            }]),
+        );
+        self.send_datasets(ds, s.status);
+    }
+
+    fn finish(&mut self, status: &str) {
+        if !self.finished {
+            self.send_datasets(Map::new(), status);
+        }
+    }
+}
+
+impl Drop for VisualisSink {
+    fn drop(&mut self) {
+        self.tx.take();
+        if let Some(w) = self.worker.take() {
+            let _ = w.join();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ids_and_timestamps_valid() {
+        let id = fresh_uuid_hex();
+        assert_eq!(id.len(), 32);
+        assert!(valid_id(&id));
+        assert!(!valid_id("__proto__"));
+        assert!(!valid_id(""));
+        assert!(!valid_id("bad space"));
+        let ts = now_utc_rfc3339();
+        assert!(ts.ends_with('Z'));
+        assert_eq!(ts.len(), 24);
+    }
+
+    #[test]
+    fn spool_atomic_roundtrip() {
+        let root = std::env::temp_dir().join(format!("recta-vis-test-{}", fresh_uuid_hex()));
+        fs::create_dir_all(&root).unwrap();
+        let def = cob_f2_definition("recta-test-1", "Test F2 CoB", 16, 47, 124, "test");
+        {
+            let mut sink = VisualisSink::open(&root, def).unwrap();
+            sink.emit_cob_f2(&CobF2Sample {
+                status: "completed",
+                elapsed_s: 1.5,
+                d: 16,
+                rank: 47,
+                core_l: 38,
+                core_r: 38,
+                core_p: 78,
+                cob_l: 13,
+                cob_r: 14,
+                cob_p: 22,
+                c_num: 185,
+                c_den: 31,
+                c_val: 185.0 / 31.0,
+                bases_evaluated: 1000,
+            });
+        }
+        let exp_dir = root.join("recta-test-1");
+        assert!(exp_dir.join("definitions/00000001.json").exists());
+        let pending_count = fs::read_dir(exp_dir.join("pending")).unwrap().count();
+        assert_eq!(pending_count, 2); // initial running + completed
+        let _ = fs::remove_dir_all(&root);
+    }
+}

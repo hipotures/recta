@@ -1,3 +1,902 @@
-fn main() {
-    println!("recta {}", env!("CARGO_PKG_VERSION"));
+//! Single-binary CLI frontend for `recta`.
+
+use anyhow::{Context, Result, bail};
+use clap::{Parser, Subcommand};
+use recta_core::algebra::{RingKind, exact_leading_constant};
+use recta_core::backend::{BackendKind, CpuBackend, KernelBounds, SearchBackend};
+use recta_core::circuit::Circuit;
+use recta_core::cob_f2::{
+    CobF2Config, dims_from_cols, load_triple, run_cob_exact_f2, run_cob_f2, run_cob_iso_f2,
+};
+use recta_core::cob_q::{CobQConfig, run_cob_exact_zt, run_cob_q};
+use recta_core::format::{
+    SmsMatrix, verify_brent_f2, verify_brent_fp, verify_brent_q, verify_slp_text,
+    verify_slp_text_opts, write_atomic_text,
+};
+use recta_core::synth_f2::{BpConfig, synthesize_f2_matrix};
+use recta_core::synth_q::{OptQConfig, synthesize_matrix};
+use recta_core::topology::{CpuTopology, PinMode};
+use recta_telemetry::{
+    CobF2Sample, CobQSample, NoopSink, TelemetrySink, VisualisSink, a2_stop_requested,
+    cob_f2_definition, cob_q_definition, configured_spool, fresh_uuid_hex, register_a2_experiment,
+};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Instant;
+
+#[derive(Parser)]
+#[command(
+    name = "recta",
+    version,
+    about = "Pure-Rust linear straight-line program (SLP) synthesis, alternative-basis (CoB) optimization, Tellegen transposition, and exact verification"
+)]
+struct Cli {
+    /// Compute backend: auto, avx512, or portable.
+    #[arg(long, global = true, default_value = "auto")]
+    backend: String,
+
+    /// Thread affinity pinning: physical, ccd0, ccd1, or off.
+    #[arg(long, global = true, default_value = "off")]
+    pin: String,
+
+    /// Number of worker threads.
+    #[arg(long, global = true, default_value_t = 1)]
+    threads: usize,
+
+    /// Disable Visualis telemetry emission.
+    #[arg(long, global = true)]
+    no_telemetry: bool,
+
+    /// Override Visualis spool directory (defaults to VISUALIS_SPOOL env var).
+    #[arg(long, global = true)]
+    visualis_spool: Option<PathBuf>,
+
+    /// Explicit Visualis experiment ID.
+    #[arg(long, global = true)]
+    experiment_id: Option<String>,
+
+    #[command(subcommand)]
+    cmd: Command,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// Show CPU features, L3 cache topology, resolved backend, and fast-path bounds.
+    Info,
+
+    /// Optimize a single `.sms` matrix (or triple with `--triple`) into a verified `.slp`.
+    Opt {
+        /// Input `.sms` matrix path (or scheme prefix when `--triple` is set).
+        input: PathBuf,
+
+        /// Algebraic domain: f2, f<p>, z, z[1/2], or q.
+        #[arg(long, default_value = "q")]
+        ring: String,
+
+        /// Optimize M^T and emit transposed SLP (or treat input as triple prefix).
+        #[arg(long)]
+        transpose: bool,
+
+        /// Treat `input` as `<prefix>` for `<prefix>_{L,R,P}.sms`.
+        #[arg(long)]
+        triple: bool,
+
+        /// Randomized trials / BP runs.
+        #[arg(long, default_value_t = 128)]
+        trials: usize,
+
+        /// Deterministic PRNG seed.
+        #[arg(long, default_value_t = 42)]
+        seed: u64,
+
+        /// Allow per-row sign flips (`o_r = +/- M[r]`).
+        #[arg(long)]
+        allow_row_sign: bool,
+
+        /// Disable internal DAG shift/scalar hoisting.
+        #[arg(long)]
+        no_hoist: bool,
+
+        /// Disable live-variable temporary compaction.
+        #[arg(long)]
+        no_compact: bool,
+
+        /// Optional output `.slp` file path (or prefix when `--triple` is set).
+        #[arg(short, long)]
+        out: Option<PathBuf>,
+    },
+
+    /// Alternative-basis (CoB) search over `F_2` (`--prefix`) or `Z`/`Z[1/2]` (`--matrix`).
+    Cob {
+        /// Scheme prefix `<prefix>_{L,R,P}.sms` for `F_2` CoB search.
+        #[arg(long)]
+        prefix: Option<PathBuf>,
+
+        /// Matrix `.sms` path for `Z`/`Z[1/2]` CoB search.
+        #[arg(long)]
+        matrix: Option<PathBuf>,
+
+        /// Algebraic domain: f2, z, z[1/2], or q.
+        #[arg(long, default_value = "f2")]
+        ring: String,
+
+        /// Alternative-basis dimension `d`.
+        #[arg(long)]
+        d: usize,
+
+        /// Transpose input matrix before `Z`/`Z[1/2]` CoB search.
+        #[arg(long)]
+        transpose: bool,
+
+        /// Initial CoB matrix `.sms` path (`Z`/`Z[1/2]`).
+        #[arg(long)]
+        cob_init: Option<PathBuf>,
+
+        /// Keep `--cob-init` fixed and only optimize ALT circuit.
+        #[arg(long)]
+        fixed_cob: bool,
+
+        /// Evaluate `--cob-init` once with Ambient BP and exit.
+        #[arg(long)]
+        eval_only: bool,
+
+        /// Use Ambient BP (never freezes `ker(CoB^T)`) for `Z`/`Z[1/2]`.
+        #[arg(long)]
+        ambient: bool,
+
+        /// Enable signed BP inside `cob-q`.
+        #[arg(long)]
+        bp_mode: bool,
+
+        /// Restarts (when time budget is 0).
+        #[arg(long, default_value_t = 64)]
+        restarts: usize,
+
+        /// Basis swaps per restart (`F_2`).
+        #[arg(long, default_value_t = 200)]
+        swaps: usize,
+
+        /// BP polish runs (`F_2`) or ambient trials (`--eval-only`).
+        #[arg(long, default_value_t = 64)]
+        bp_runs: usize,
+
+        /// Time budget in seconds (0 = single batch of `--restarts`).
+        #[arg(long, default_value_t = 0.0)]
+        time_budget_s: f64,
+
+        /// Telemetry emission cadence in seconds.
+        #[arg(long, default_value_t = 30.0)]
+        telemetry_interval_s: f64,
+
+        /// Deterministic PRNG seed.
+        #[arg(long, default_value_t = 42)]
+        seed: u64,
+
+        /// Output prefix for verified `.sms`/`.slp` checkpoints.
+        #[arg(long)]
+        out_prefix: Option<PathBuf>,
+    },
+
+    /// Exact reverse-peeling triangle-DAG alternative-basis builder (`F_2` or `Z`).
+    CobExact {
+        /// Scheme prefix (`F_2`) or `.scheme.txt` file (`Z`).
+        input: PathBuf,
+
+        /// Algebraic domain: f2 or z.
+        #[arg(long, default_value = "f2")]
+        ring: String,
+
+        /// Peeling trials.
+        #[arg(long, default_value_t = 2000)]
+        trials: usize,
+
+        /// CoB SLP optimization runs.
+        #[arg(long, default_value_t = 128)]
+        bp_runs: usize,
+
+        /// Leg index for P in `Z` mode: auto, 0, 1, or 2.
+        #[arg(long, default_value = "auto")]
+        p_mode: String,
+
+        /// Peel the output leg P in `Z` mode.
+        #[arg(long)]
+        peel_p: bool,
+
+        /// Deterministic PRNG seed.
+        #[arg(long, default_value_t = 42)]
+        seed: u64,
+
+        /// Output prefix for verified `.sms`/`.slp` witnesses.
+        #[arg(long)]
+        out_prefix: Option<PathBuf>,
+    },
+
+    /// Sweep `GL_4(F_2)^3` isotropies on an exact `F_2` triangle-DAG factorization.
+    CobIso {
+        /// Scheme prefix `<prefix>_{L,R,P}.sms`.
+        prefix: PathBuf,
+
+        /// Time budget in seconds.
+        #[arg(long, default_value_t = 30)]
+        time_budget_s: u64,
+
+        /// BP polish runs.
+        #[arg(long, default_value_t = 64)]
+        bp_runs: usize,
+
+        /// Top-k candidates per coordinate-descent axis sweep.
+        #[arg(long, default_value_t = 64)]
+        top_k: usize,
+
+        /// Deterministic PRNG seed.
+        #[arg(long, default_value_t = 42)]
+        seed: u64,
+
+        /// Output prefix for verified `.sms`/`.slp` witnesses.
+        #[arg(long)]
+        out_prefix: Option<PathBuf>,
+    },
+
+    /// Exact Tellegen transposition of a linear `.slp` across any supported ring.
+    Transpose {
+        /// Input `.slp` file.
+        slp: PathBuf,
+
+        /// Optional reference `.sms` matrix to verify `M^T` after transposition.
+        #[arg(long)]
+        matrix: Option<PathBuf>,
+
+        /// Number of inputs (required if `--matrix` is omitted).
+        #[arg(long)]
+        n_in: Option<usize>,
+
+        /// Number of outputs (required if `--matrix` is omitted).
+        #[arg(long)]
+        n_out: Option<usize>,
+
+        /// Algebraic domain: f2, f<p>, z, z[1/2], or q.
+        #[arg(long, default_value = "q")]
+        ring: String,
+
+        /// Output `.slp` file (prints to stdout if omitted).
+        #[arg(short, long)]
+        out: Option<PathBuf>,
+    },
+
+    /// Run peephole/CSE/cancellation optimization, optional sign elimination, and register compaction on an `.slp`.
+    Compact {
+        /// Input `.slp` file.
+        slp: PathBuf,
+
+        /// Reference `.sms` matrix for exact verification.
+        #[arg(long)]
+        matrix: PathBuf,
+
+        /// Algebraic domain: f2, f<p>, z, z[1/2], or q.
+        #[arg(long, default_value = "q")]
+        ring: String,
+
+        /// Allow per-row sign flips during unary negation elimination.
+        #[arg(long)]
+        allow_row_sign: bool,
+
+        /// Output `.slp` file (prints to stdout if omitted).
+        #[arg(short, long)]
+        out: Option<PathBuf>,
+    },
+
+    /// Exactly verify an `.slp` against an `.sms` matrix or audit a `<prefix>_{L,R,P}` triple.
+    Verify {
+        /// `.sms` matrix path (or `<prefix>` when `--triple` is set).
+        target: PathBuf,
+
+        /// `.slp` file path (omit when `--triple` is set).
+        slp: Option<PathBuf>,
+
+        /// Treat `target` as `<prefix>` for `<prefix>_{L,R,P}.sms` (+ optional `.slp`).
+        #[arg(long)]
+        triple: bool,
+
+        /// Algebraic domain: f2, f<p>, z, z[1/2], or q.
+        #[arg(long, default_value = "q")]
+        ring: String,
+
+        /// Allow per-row sign flips (`o_r = +/- M[r]`).
+        #[arg(long)]
+        allow_row_sign: bool,
+    },
+
+    /// Run built-in deterministic micro/macro benchmarks on an input directory of PLinOpt `.sms` matrices.
+    Bench {
+        /// Directory containing standard `.sms` benchmark matrices.
+        data_dir: PathBuf,
+
+        /// Number of repeats per benchmark (median reported).
+        #[arg(long, default_value_t = 3)]
+        repeats: usize,
+
+        /// Trials per synthesis run.
+        #[arg(long, default_value_t = 100)]
+        trials: usize,
+
+        /// Emit JSON summary to stdout.
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+fn open_sink(
+    no_telemetry: bool,
+    explicit_spool: Option<&Path>,
+    exp_id: Option<&str>,
+    def_fn: impl FnOnce(&str) -> serde_json::Value,
+) -> Result<Box<dyn TelemetrySink>> {
+    if no_telemetry {
+        return Ok(Box::new(NoopSink));
+    }
+    let spool = explicit_spool.map(PathBuf::from).or_else(configured_spool);
+    let Some(spool) = spool else {
+        return Ok(Box::new(NoopSink));
+    };
+    let eid = exp_id
+        .map(str::to_string)
+        .unwrap_or_else(|| format!("recta-{}", &fresh_uuid_hex()[..12]));
+    let def = def_fn(&eid);
+    let sink = VisualisSink::open(&spool, def)?;
+    let _ = register_a2_experiment(&eid);
+    println!("[VISUALIS] spool={} experiment_id={eid}", spool.display());
+    Ok(Box::new(sink))
+}
+
+fn main() -> Result<()> {
+    let cli = Cli::parse();
+    let req_backend = BackendKind::parse(&cli.backend).map_err(anyhow::Error::msg)?;
+    let (backend, note) = CpuBackend::select(req_backend);
+    if let Some(msg) = note {
+        eprintln!("[recta] {msg}");
+    }
+    let pin = PinMode::parse(&cli.pin).map_err(anyhow::Error::msg)?;
+
+    match cli.cmd {
+        Command::Info => {
+            let topo = CpuTopology::detect();
+            println!("recta {} backend={} (requested={})", env!("CARGO_PKG_VERSION"), backend.name(), req_backend);
+            println!(
+                "features: avx2={} avx512f={} avx512bw={} avx512vl={} avx512vbmi={} avx512bitalg={} avx512vpopcntdq={}",
+                backend.features.avx2,
+                backend.features.avx512f,
+                backend.features.avx512bw,
+                backend.features.avx512vl,
+                backend.features.avx512vbmi,
+                backend.features.avx512bitalg,
+                backend.features.avx512vpopcntdq,
+            );
+            println!("topology: logical={} physical={} complexes={}", topo.cpus.len(), topo.physical_cpus().len(), topo.complexes.len());
+            for (idx, (l3_kib, cpus)) in topo.complexes.iter().enumerate() {
+                println!("  complex {idx}: l3={} MiB phys_cpus={cpus:?}", l3_kib / 1024);
+            }
+            println!(
+                "bounds: bp_f2_exact_max_in={} cob_f2_max_rows={} cob_f2_sq_d={} cob_f2_rect_max_d={} ambient_compact_max_d={} dense_max_entries={}",
+                KernelBounds::BP_F2_EXACT_MAX_INPUTS,
+                KernelBounds::COB_F2_MAX_RANK_ROWS,
+                KernelBounds::COB_F2_SQUARE_DIM,
+                KernelBounds::COB_F2_RECT_MAX_DIM,
+                KernelBounds::AMBIENT_COMPACT_32_DIM,
+                KernelBounds::DENSE_MATRIX_MAX_ENTRIES,
+            );
+        }
+
+        Command::Opt {
+            input,
+            ring,
+            transpose,
+            triple,
+            trials,
+            seed,
+            allow_row_sign,
+            no_hoist,
+            no_compact,
+            out,
+        } => {
+            let ring_kind = RingKind::parse(&ring)?;
+            if triple {
+                let (l, r, p) = load_triple(&input)?;
+                let (m, k, pp) = dims_from_cols(l.cols)?;
+                let rank = l.rows;
+                let m_out = m * pp;
+                if ring_kind == RingKind::F2 {
+                    let lf = l.to_f2_rows()?;
+                    let rf = r.to_f2_rows()?;
+                    let pf = p.to_f2_rows()?;
+                    verify_brent_f2(&lf, &rf, &pf, m, k, pp)?;
+                    let bp_cfg = BpConfig { runs: trials, slack: 1, prob: 0.4, seed, threads: cli.threads, pin };
+                    let (cl, n1) = synthesize_f2_matrix(&l, &bp_cfg);
+                    let (cr, n2) = synthesize_f2_matrix(&r, &bp_cfg);
+                    let (cpt, n3) = synthesize_f2_matrix(&p.transpose(), &bp_cfg);
+                    for n in [n1, n2, n3].into_iter().flatten() {
+                        eprintln!("[recta] {n}");
+                    }
+                    let slp_l = cl.to_slp_string_compact(!no_compact);
+                    let slp_r = cr.to_slp_string_compact(!no_compact);
+                    let slp_p = cpt.transpose_to_slp();
+                    let st_l = verify_slp_text(&slp_l, &l, RingKind::F2)?;
+                    let st_r = verify_slp_text(&slp_r, &r, RingKind::F2)?;
+                    let st_p = verify_slp_text(&slp_p, &p, RingKind::F2)?;
+                    let tot = st_l.total() + st_r.total() + st_p.total();
+                    let (cn, cd, cf) = exact_leading_constant(&[(tot, rank - m_out)]);
+                    println!(
+                        "OPT-F2 <{m},{k},{pp}:{rank}> L={} R={} P={} (Pt={}) TOTAL={tot} C={cn}/{cd} ({cf:.6}) VERIFIED",
+                        st_l.total(), st_r.total(), st_p.total(), cpt.gate_count()
+                    );
+                    if let Some(op) = out {
+                        let base = op.to_string_lossy();
+                        write_atomic_text(Path::new(&format!("{base}_L.slp")), &slp_l)?;
+                        write_atomic_text(Path::new(&format!("{base}_R.slp")), &slp_r)?;
+                        write_atomic_text(Path::new(&format!("{base}_P.slp")), &slp_p)?;
+                    }
+                } else {
+                    let q_cfg = OptQConfig { trials, threads: cli.threads, seed, allow_row_sign, hoist_scales: !no_hoist, pin };
+                    let cl = synthesize_matrix(&l, ring_kind, &q_cfg)?;
+                    let cr = synthesize_matrix(&r, ring_kind, &q_cfg)?;
+                    let cpt = synthesize_matrix(&p.transpose(), ring_kind, &q_cfg)?;
+                    let slp_l = cl.to_slp_string(!no_compact);
+                    let slp_r = cr.to_slp_string(!no_compact);
+                    let slp_p = cpt.transpose().to_slp_string(!no_compact);
+                    let st_l = verify_slp_text_opts(&slp_l, &l, ring_kind, allow_row_sign)?;
+                    let st_r = verify_slp_text_opts(&slp_r, &r, ring_kind, allow_row_sign)?;
+                    let st_p = verify_slp_text_opts(&slp_p, &p, ring_kind, allow_row_sign)?;
+                    let tot = st_l.total() + st_r.total() + st_p.total();
+                    println!(
+                        "OPT-{ring_kind} <{m},{k},{pp}:{rank}> L={} (sh={} u={}) R={} (sh={} u={}) P={} (sh={} u={}) TOTAL={tot} VERIFIED",
+                        st_l.total(), st_l.mult_like(), st_l.unary_neg,
+                        st_r.total(), st_r.mult_like(), st_r.unary_neg,
+                        st_p.total(), st_p.mult_like(), st_p.unary_neg,
+                    );
+                    if let Some(op) = out {
+                        let base = op.to_string_lossy();
+                        write_atomic_text(Path::new(&format!("{base}_L.slp")), &slp_l)?;
+                        write_atomic_text(Path::new(&format!("{base}_R.slp")), &slp_r)?;
+                        write_atomic_text(Path::new(&format!("{base}_P.slp")), &slp_p)?;
+                    }
+                }
+            } else {
+                let raw = SmsMatrix::from_file(&input)?;
+                let mat = if transpose { raw.transpose() } else { raw };
+                if mat.rows.max(mat.cols) >= KernelBounds::HUGE_MATRIX_WARN_DIM {
+                    eprintln!(
+                        "[recta] matrix {}x{} exceeds fast specialized threshold ({}); using portable solver",
+                        mat.rows, mat.cols, KernelBounds::HUGE_MATRIX_WARN_DIM
+                    );
+                }
+                let t0 = Instant::now();
+                let (slp_text, st) = if ring_kind == RingKind::F2 {
+                    let bp_cfg = BpConfig { runs: trials, slack: 1, prob: 0.4, seed, threads: cli.threads, pin };
+                    let (circ, notice) = synthesize_f2_matrix(&mat, &bp_cfg);
+                    if let Some(n) = notice {
+                        eprintln!("[recta] {n}");
+                    }
+                    let txt = circ.to_slp_string_compact(!no_compact);
+                    let st = verify_slp_text(&txt, &mat, RingKind::F2)?;
+                    (txt, st)
+                } else {
+                    let q_cfg = OptQConfig { trials, threads: cli.threads, seed, allow_row_sign, hoist_scales: !no_hoist, pin };
+                    let circ = synthesize_matrix(&mat, ring_kind, &q_cfg)?;
+                    let txt = circ.to_slp_string(!no_compact);
+                    let st = verify_slp_text_opts(&txt, &mat, ring_kind, allow_row_sign)?;
+                    (txt, st)
+                };
+                let ms = t0.elapsed().as_secs_f64() * 1000.0;
+                println!(
+                    "OPT {ring_kind} {} ({}x{}) adds={} shifts={} scalings={} unary_neg={} total={} ({ms:.1}ms) VERIFIED",
+                    input.display(), mat.rows, mat.cols, st.add_sub, st.shifts, st.scalings, st.unary_neg, st.total()
+                );
+                if let Some(op) = out {
+                    write_atomic_text(&op, &slp_text)?;
+                    println!("wrote {}", op.display());
+                }
+            }
+        }
+
+        Command::Cob {
+            prefix,
+            matrix,
+            ring,
+            d,
+            transpose,
+            cob_init,
+            fixed_cob,
+            eval_only,
+            ambient,
+            bp_mode,
+            restarts,
+            swaps,
+            bp_runs,
+            time_budget_s,
+            telemetry_interval_s,
+            seed,
+            out_prefix,
+        } => {
+            let ring_kind = RingKind::parse(&ring)?;
+            let stop = AtomicBool::new(false);
+            if ring_kind == RingKind::F2 {
+                let pfx = prefix.context("F2 cob requires --prefix")?;
+                let (l, _, _) = load_triple(&pfx)?;
+                let rank = l.rows;
+                let floor_core = 4 * rank.saturating_sub(d);
+                let src = pfx.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "scheme".into());
+                let mut sink = open_sink(
+                    cli.no_telemetry,
+                    cli.visualis_spool.as_deref(),
+                    cli.experiment_id.as_deref(),
+                    |eid| cob_f2_definition(eid, &format!("4x4:{rank} F2 CoB d={d} · {src}"), d, rank, floor_core, &src),
+                )?;
+                let cfg = CobF2Config {
+                    prefix: pfx,
+                    d,
+                    restarts,
+                    swaps,
+                    bp_runs,
+                    threads: cli.threads,
+                    seed,
+                    time_budget_s,
+                    telemetry_interval_s,
+                    out_prefix,
+                    pin,
+                };
+                let summary = run_cob_f2(&cfg, &stop, |p| {
+                    if a2_stop_requested() {
+                        stop.store(true, Ordering::Relaxed);
+                    }
+                    sink.emit_cob_f2(&CobF2Sample {
+                        status: p.status,
+                        elapsed_s: p.elapsed_s,
+                        d: p.d,
+                        rank: p.rank,
+                        core_l: p.core_l,
+                        core_r: p.core_r,
+                        core_p: p.core_p,
+                        cob_l: p.cob_l,
+                        cob_r: p.cob_r,
+                        cob_p: p.cob_p,
+                        c_num: p.c_num,
+                        c_den: p.c_den,
+                        c_val: p.c_val,
+                        bases_evaluated: p.bases_evaluated,
+                    });
+                })?;
+                println!(
+                    "COB-F2 d={d} CORE={} (L={} R={} P={}) C={}/{} ({:.6}) COB={} (L={} R={} P={}) ONE_SHOT={} evals={} t={:.2}s VERIFIED",
+                    summary.core_total(), summary.core_l, summary.core_r, summary.core_p,
+                    summary.c_num, summary.c_den, summary.c_val,
+                    summary.cob_total(), summary.cob_l, summary.cob_r, summary.cob_p,
+                    summary.one_shot(), summary.bases_evaluated, summary.elapsed_s
+                );
+                if summary.interrupted {
+                    std::process::exit(75);
+                }
+            } else {
+                let mat_path = matrix.context("Q/Z[1/2] cob requires --matrix")?;
+                let raw = SmsMatrix::from_file(&mat_path)?;
+                let (rows, cols) = if transpose { (raw.cols, raw.rows) } else { (raw.rows, raw.cols) };
+                let rem_dim = rows.saturating_sub(d);
+                let src = mat_path.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "M".into());
+                let mut sink = open_sink(
+                    cli.no_telemetry,
+                    cli.visualis_spool.as_deref(),
+                    cli.experiment_id.as_deref(),
+                    |eid| cob_q_definition(eid, &format!("{rows}x{cols} {ring_kind} CoB d={d} · {src}"), d, rows, cols, rem_dim, &src),
+                )?;
+                let cfg = CobQConfig {
+                    matrix_path: mat_path,
+                    transpose,
+                    cob_init_path: cob_init,
+                    fixed_cob,
+                    d,
+                    eval_only,
+                    trials: bp_runs,
+                    time_budget_s: time_budget_s.max(1.0) as u64,
+                    threads: cli.threads,
+                    seed,
+                    bp_mode,
+                    ambient,
+                    out_prefix,
+                    pin,
+                };
+                let summary = run_cob_q(&cfg, &stop, |p| {
+                    if a2_stop_requested() {
+                        stop.store(true, Ordering::Relaxed);
+                    }
+                    sink.emit_cob_q(&CobQSample {
+                        status: p.status,
+                        elapsed_s: p.elapsed_s,
+                        d: p.d,
+                        rem_dim: p.rem_dim,
+                        best_q: p.best_q,
+                        best_canon: p.best_canon,
+                        evals: p.evals,
+                        ring_label: p.ring_label.clone(),
+                    });
+                })?;
+                println!(
+                    "COB-{} d={d} q={} (adds={} shifts={} uneg={} canon={}) C_leg={}/{} ({:.6}) evals={} t={:.2}s VERIFIED",
+                    ring_kind, summary.best_q, summary.adds, summary.shifts, summary.unary_neg,
+                    summary.best_canon, summary.best_q, summary.rem_dim,
+                    summary.best_q as f64 / summary.rem_dim.max(1) as f64,
+                    summary.evals, summary.elapsed_s
+                );
+                if summary.interrupted {
+                    std::process::exit(75);
+                }
+            }
+        }
+
+        Command::CobExact {
+            input,
+            ring,
+            trials,
+            bp_runs,
+            p_mode,
+            peel_p,
+            seed,
+            out_prefix,
+        } => {
+            let rk = RingKind::parse(&ring)?;
+            match rk {
+                RingKind::F2 => {
+                    let s = run_cob_exact_f2(&input, trials, bp_runs, cli.threads, seed, out_prefix.as_deref())?;
+                    println!(
+                        "COB-EXACT-F2 d={:?} CORE={} (L={} R={} P={}) C={}/{} ({:.6}) COB={} ONE_SHOT={} t={:.2}s VERIFIED",
+                        s.d, s.core_total(), s.core_l, s.core_r, s.core_p,
+                        s.c_num, s.c_den, s.c_val, s.cob_total(), s.one_shot(), s.elapsed_s
+                    );
+                }
+                RingKind::Z => {
+                    let s = run_cob_exact_zt(&input, &p_mode, peel_p, trials, bp_runs, cli.threads, seed, out_prefix.as_deref())?;
+                    let core: usize = s.core_split.iter().sum();
+                    let cob: usize = s.cob_split.iter().sum();
+                    println!(
+                        "COB-EXACT-Z rank={} d={:?} CORE={core} ({}+{}+{}) C={} ({:.6}) COB={cob} ({}+{}+{}) ONE_SHOT={} t={:.2}s VERIFIED",
+                        s.rank, s.d, s.core_split[0], s.core_split[1], s.core_split[2],
+                        s.c_exact, s.c_val, s.cob_split[0], s.cob_split[1], s.cob_split[2],
+                        core + cob, s.elapsed_s
+                    );
+                }
+                other => bail!("cob-exact supports f2 or z, got {other}"),
+            }
+        }
+
+        Command::CobIso { prefix, time_budget_s, bp_runs, top_k, seed, out_prefix } => {
+            let stop = AtomicBool::new(false);
+            let s = run_cob_iso_f2(&prefix, time_budget_s, cli.threads, bp_runs, seed, top_k, out_prefix.as_deref(), pin, &stop)?;
+            println!(
+                "COB-ISO-F2 d={:?} CORE={} C={}/{} ({:.6}) COB={} (L={} R={} P={}) ONE_SHOT={} evals={} t={:.2}s VERIFIED",
+                s.d, s.core_total(), s.c_num, s.c_den, s.c_val,
+                s.cob_total(), s.cob_l, s.cob_r, s.cob_p, s.one_shot(), s.bases_evaluated, s.elapsed_s
+            );
+            if s.interrupted {
+                std::process::exit(75);
+            }
+        }
+
+        Command::Transpose { slp, matrix, n_in, n_out, ring, out } => {
+            let rk = RingKind::parse(&ring)?;
+            let text = fs::read_to_string(&slp)?;
+            let mat_opt = match matrix {
+                Some(ref p) => Some(SmsMatrix::from_file(p)?),
+                None => None,
+            };
+            let (nin, nout) = if let Some(ref m) = mat_opt {
+                (m.cols, m.rows)
+            } else {
+                (n_in.context("provide --matrix or --n-in")?, n_out.context("provide --matrix or --n-out")?)
+            };
+            let circ = Circuit::from_slp_text(&text, nin, nout, rk)?;
+            let dual = circ.transpose();
+            let dual_text = dual.to_slp_string(true);
+            let st = if let Some(ref m) = mat_opt {
+                verify_slp_text(&dual_text, &m.transpose(), rk)?
+            } else {
+                dual.stats()
+            };
+            eprintln!(
+                "TRANSPOSE {rk} {nin}x{nout} -> {nout}x{nin}: adds={} shifts={} scalings={} unary_neg={} total={}{}",
+                st.add_sub, st.shifts, st.scalings, st.unary_neg, st.total(),
+                if mat_opt.is_some() { " VERIFIED" } else { "" }
+            );
+            if let Some(op) = out {
+                write_atomic_text(&op, &dual_text)?;
+            } else {
+                print!("{dual_text}");
+            }
+        }
+
+        Command::Compact { slp, matrix, ring, allow_row_sign, out } => {
+            let rk = RingKind::parse(&ring)?;
+            let mat = SmsMatrix::from_file(&matrix)?;
+            let text = fs::read_to_string(&slp)?;
+            let before = verify_slp_text_opts(&text, &mat, rk, allow_row_sign)?;
+            let circ = Circuit::from_slp_text(&text, mat.cols, mat.rows, rk)?;
+            let opt = circ.optimize_peephole().eliminate_unary_negs(allow_row_sign, 42);
+            let peak = opt.peak_live_temps(true);
+            let out_text = opt.to_slp_string(true);
+            let after = verify_slp_text_opts(&out_text, &mat, rk, allow_row_sign)?;
+            eprintln!(
+                "COMPACT {rk}: before={} (add={} sh={} sc={} u={}) -> after={} (add={} sh={} sc={} u={}) peak_live_temps={peak} VERIFIED",
+                before.total(), before.add_sub, before.shifts, before.scalings, before.unary_neg,
+                after.total(), after.add_sub, after.shifts, after.scalings, after.unary_neg,
+            );
+            if let Some(op) = out {
+                write_atomic_text(&op, &out_text)?;
+            } else {
+                print!("{out_text}");
+            }
+        }
+
+        Command::Verify { target, slp, triple, ring, allow_row_sign } => {
+            let rk = RingKind::parse(&ring)?;
+            if triple {
+                let base = target.to_string_lossy();
+                let (l, r, p) = load_triple(&target)?;
+                let (m, k, pp) = dims_from_cols(l.cols)?;
+                let rank = l.rows;
+                let order = match rk {
+                    RingKind::F2 => verify_brent_f2(&l.to_f2_rows()?, &r.to_f2_rows()?, &p.to_f2_rows()?, m, k, pp)?,
+                    RingKind::Fp(modulus) => verify_brent_fp(&l, &r, &p, m, k, pp, modulus)?,
+                    _ => verify_brent_q(&l, &r, &p, m, k, pp)?,
+                };
+                println!("VERIFY {base} ring={rk} dims=<{m},{k},{pp}:{rank}> c_order={order:?} BRENT=OK");
+                let mut total = 0usize;
+                for (leg, mat) in [("L", &l), ("R", &r), ("P", &p)] {
+                    let sp = PathBuf::from(format!("{base}_{leg}.slp"));
+                    if sp.exists() {
+                        let txt = fs::read_to_string(&sp)?;
+                        let st = verify_slp_text_opts(&txt, mat, rk, allow_row_sign)?;
+                        println!(
+                            "  SLP {leg}: total={} (add_sub={} shifts={} scalings={} unary_neg={}) VERIFIED",
+                            st.total(), st.add_sub, st.shifts, st.scalings, st.unary_neg
+                        );
+                        total += st.total();
+                    }
+                }
+                if total > 0 {
+                    let (cn, cd, cf) = exact_leading_constant(&[(total, rank - m * pp)]);
+                    println!("  TOTAL={total} C={cn}/{cd} ({cf:.6})");
+                }
+            } else {
+                let mat = SmsMatrix::from_file(&target)?;
+                let sp = slp.context("provide SLP path or pass --triple")?;
+                let txt = fs::read_to_string(&sp)?;
+                let st = verify_slp_text_opts(&txt, &mat, rk, allow_row_sign)?;
+                println!(
+                    "VERIFY {} vs {} ring={rk}: add_sub={} shifts={} scalings={} unary_neg={} total={} VERIFIED",
+                    sp.display(), target.display(), st.add_sub, st.shifts, st.scalings, st.unary_neg, st.total()
+                );
+            }
+        }
+
+        Command::Bench { data_dir, repeats, trials, json } => {
+            run_bench(&data_dir, repeats.max(1), trials.max(1), cli.threads, pin, backend.name(), json)?;
+        }
+    }
+    Ok(())
+}
+
+fn median_f64(mut v: Vec<f64>) -> f64 {
+    v.sort_by(|a, b| a.total_cmp(b));
+    let n = v.len();
+    if n == 0 {
+        0.0
+    } else if n % 2 == 1 {
+        v[n / 2]
+    } else {
+        0.5 * (v[n / 2 - 1] + v[n / 2])
+    }
+}
+
+fn run_bench(
+    data_dir: &Path,
+    repeats: usize,
+    trials: usize,
+    threads: usize,
+    pin: PinMode,
+    backend_name: &str,
+    as_json: bool,
+) -> Result<()> {
+    let cases: &[(&str, &str, RingKind)] = &[
+        ("47_166_L", "4x4x4_47_mod_2_166_L.sms", RingKind::F2),
+        ("47_166_R", "4x4x4_47_mod_2_166_R.sms", RingKind::F2),
+        ("48_201_L", "4x4x4_48_201_L.sms", RingKind::ZHalf),
+        ("48_203_16CoB_L", "4x4x4_48_203-16CoB_L.sms", RingKind::ZHalf),
+        ("48_203_16CoB_R", "4x4x4_48_203-16CoB_R.sms", RingKind::ZHalf),
+        ("49_156_L", "4x4x4_49_156_L.sms", RingKind::Z),
+        ("Toom4_P", "3o3o6_Toom4_P.sms", RingKind::Q),
+    ];
+    let mut rows = Vec::new();
+    for &(name, fname, rk) in cases {
+        let p = data_dir.join(fname);
+        if !p.exists() {
+            continue;
+        }
+        let mat = SmsMatrix::from_file(&p)?;
+        let mut times = Vec::with_capacity(repeats);
+        let mut last_st = recta_core::format::SlpStats::default();
+        for _ in 0..repeats {
+            let t0 = Instant::now();
+            let (slp, st) = if rk == RingKind::F2 {
+                let cfg = BpConfig { runs: trials, slack: 1, prob: 0.4, seed: 42, threads, pin };
+                let (c, _) = synthesize_f2_matrix(&mat, &cfg);
+                let txt = c.to_slp_string_compact(true);
+                let st = verify_slp_text(&txt, &mat, rk)?;
+                (txt, st)
+            } else {
+                let cfg = OptQConfig { trials, threads, seed: 42, allow_row_sign: false, hoist_scales: true, pin };
+                let c = synthesize_matrix(&mat, rk, &cfg)?;
+                let txt = c.to_slp_string(true);
+                let st = verify_slp_text(&txt, &mat, rk)?;
+                (txt, st)
+            };
+            let _ = slp;
+            times.push(t0.elapsed().as_secs_f64() * 1000.0);
+            last_st = st;
+        }
+        let med_ms = median_f64(times);
+        rows.push(serde_json::json!({
+            "case": name, "ring": rk.label(), "shape": format!("{}x{}", mat.rows, mat.cols),
+            "median_ms": med_ms, "add_sub": last_st.add_sub, "shifts": last_st.shifts,
+            "scalings": last_st.scalings, "unary_neg": last_st.unary_neg, "total": last_st.total(),
+        }));
+        if !as_json {
+            println!(
+                "{name:<16} {rk:<6} {:>6} | {med_ms:>7.2}ms | add={:<3} sh={:<2} sc={:<2} uneg={:<2} tot={}",
+                format!("{}x{}", mat.rows, mat.cols),
+                last_st.add_sub, last_st.shifts, last_st.scalings, last_st.unary_neg, last_st.total()
+            );
+        }
+    }
+    // Also benchmark F2 CoB d=16 throughput if 47_166 triple is present.
+    let pfx = data_dir.join("4x4x4_47_mod_2_166");
+    if data_dir.join("4x4x4_47_mod_2_166_L.sms").exists() {
+        let mut times = Vec::with_capacity(repeats);
+        let mut last_core = 0usize;
+        let mut last_cob = 0usize;
+        let mut last_evals = 0usize;
+        let stop = AtomicBool::new(false);
+        for _ in 0..repeats {
+            let cfg = CobF2Config {
+                prefix: pfx.clone(), d: 16, restarts: 64, swaps: 200, bp_runs: 16,
+                threads, seed: 42, time_budget_s: 0.0, telemetry_interval_s: 30.0,
+                out_prefix: None, pin,
+            };
+            let s = run_cob_f2(&cfg, &stop, |_| {})?;
+            times.push(s.elapsed_s * 1000.0);
+            last_core = s.core_total();
+            last_cob = s.cob_total();
+            last_evals = s.bases_evaluated;
+        }
+        let med_ms = median_f64(times);
+        rows.push(serde_json::json!({
+            "case": "cob_f2_47_d16", "ring": "F2", "shape": "4x4:47",
+            "median_ms": med_ms, "core": last_core, "cob": last_cob,
+            "bases_evaluated": last_evals,
+            "bases_per_s": last_evals as f64 / (med_ms / 1000.0).max(1e-6),
+        }));
+        if !as_json {
+            println!(
+                "{:<16} {:<6} {:>6} | {med_ms:>7.2}ms | core={last_core} cob={last_cob} evals={last_evals} ({:.0} bases/s)",
+                "cob_f2_47_d16", "F2", "4x4:47",
+                last_evals as f64 / (med_ms / 1000.0).max(1e-6),
+            );
+        }
+    }
+    if as_json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "backend": backend_name, "threads": threads, "pin": pin.to_string(),
+                "trials": trials, "repeats": repeats, "results": rows
+            }))?
+        );
+    }
+    Ok(())
 }

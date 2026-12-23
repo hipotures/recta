@@ -1,2 +1,16 @@
-//! `recta-core`: pure-Rust linear straight-line program (SLP) synthesis,
-//! alternative-basis (CoB) optimization, Tellegen transposition, and exact verification.
+//! `recta-core`: pure-Rust exact linear straight-line program (SLP) synthesis,
+//! alternative-basis (`CoB`) optimization, Tellegen transposition, and verification.
+//!
+//! Zero telemetry or CLI coupling. Supports `F_2`, `F_p`, `Z`, `Z[1/2]`, and general `Q`.
+
+pub mod algebra;
+pub mod backend;
+pub mod circuit;
+pub mod cob_f2;
+pub mod cob_q;
+pub mod format;
+pub mod rng;
+pub mod synth_ambient;
+pub mod synth_f2;
+pub mod synth_q;
+pub mod topology;
