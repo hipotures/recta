@@ -1776,98 +1776,114 @@ fn try_hoist_column_scales(mat: &SmsMatrix, ring: RingKind, cfg: &OptQConfig) ->
 }
 
 /// Core integer-matrix synthesis (per-row exact rational scale factor pulled out).
+/// Uses dynamic chunked work-stealing across threads with cache-line-isolated atomics
+/// so faster CCD1 cores naturally absorb more trials than CCD0 on hybrid X3D CPUs,
+/// and deterministic per-trial RNG seeding independent of thread count.
 fn synthesize_q_matrix_direct(mat: &SmsMatrix, ring: RingKind, cfg: &OptQConfig) -> Result<Circuit> {
     let (int_rows, out_scales) = mat.to_scaled_int_rows()?;
     let n_in = mat.cols;
     let adj = find_exact_triangles(&int_rows);
     let best_score = CachePaddedAtomicUsize::new(usize::MAX);
+    let next_trial = CachePaddedAtomicUsize::new(0);
     let trials = cfg.trials.max(1);
     let nt = cfg.threads.max(1).min(trials);
-    let per_thread = trials.div_ceil(nt);
+    // Keep chunks small enough that hybrid CCD0/CCD1 cores balance cleanly without stragglers.
+    let chunk = (trials / (nt * 8)).clamp(1, 4);
     let pins = worker_pin_list(cfg.pin, nt, 64 * 1024);
 
     let winners: Vec<Option<Circuit>> = thread::scope(|s| {
         let mut handles = Vec::with_capacity(nt);
         for tid in 0..nt {
-            let start = tid * per_thread;
-            let end = ((tid + 1) * per_thread).min(trials);
             let rows_ref = &int_rows;
             let scales_ref = &out_scales;
             let adj_ref = &adj;
             let best_ref = &best_score.inner;
+            let next_ref = &next_trial.inner;
             let pin_cpu = pins[tid];
             handles.push(s.spawn(move || {
                 if let Some(cpu) = pin_cpu {
                     pin_current_thread(cpu);
                 }
-                let mut rng = Rng::stream(cfg.seed, tid as u64, 0);
-                let mut bp_s16 = SignedBpScratch::<[i16; 16]>::new(rows_ref.len());
-                let mut bp_s32 = SignedBpScratch::<[i16; 32]>::new(rows_ref.len());
+                let mut bp_s16 = (n_in <= 16).then(|| SignedBpScratch::<[i16; 16]>::new(rows_ref.len()));
+                let mut bp_s32 = (n_in > 16 && n_in <= 32).then(|| SignedBpScratch::<[i16; 32]>::new(rows_ref.len()));
                 let mut local_best: Option<Circuit> = None;
                 let mut local_key = (usize::MAX, usize::MAX, usize::MAX);
                 let mut local_best_tot = usize::MAX;
-                for t in start..end {
-                    let top_k = [1, 2, 3, 5, 8][t % 5];
-                    let finish_bonus = [0, 25, 80, 150][(t / 5) % 4];
-                    let use_doubling = (t & 1) == 0;
-                    let do_peel = (t % 3) != 0;
-                    let limit = best_ref.load(Ordering::Relaxed);
-                    let cand = if (t & 1) == 1 && n_in <= 32 {
-                        let bp_k = [1, 2, 3, 4][t % 4];
-                        let bp_cut = limit.saturating_add(if cfg.allow_row_sign { 0 } else { 8 });
-                        if n_in <= 16 {
-                            match solve_once_signed_bp_compact::<16>(
-                                n_in, rows_ref, scales_ref, cfg.allow_row_sign, &mut rng, bp_k, bp_cut, &mut bp_s16,
-                            ) {
-                                Some(res) => res,
-                                None => solve_once_signed_bp_general(
+                loop {
+                    let start = next_ref.fetch_add(chunk, Ordering::Relaxed);
+                    if start >= trials {
+                        break;
+                    }
+                    let end = (start + chunk).min(trials);
+                    for t in start..end {
+                        // Seed deterministically by trial ID `t` so results do not shift with `--threads`.
+                        let mut rng = Rng::stream(cfg.seed, 0, t as u64);
+                        let top_k = [1, 2, 3, 5, 8][t % 5];
+                        let finish_bonus = [0, 25, 80, 150][(t / 5) % 4];
+                        let use_doubling = (t & 1) == 0;
+                        let do_peel = (t % 3) != 0;
+                        let limit = best_ref.load(Ordering::Relaxed);
+                        let cand = if (t & 1) == 1 && n_in <= 32 {
+                            let bp_k = [1, 2, 3, 4][t % 4];
+                            let bp_cut = limit.saturating_add(if cfg.allow_row_sign { 0 } else { 8 });
+                            if let Some(ref mut s16) = bp_s16 {
+                                match solve_once_signed_bp_compact::<16>(
+                                    n_in, rows_ref, scales_ref, cfg.allow_row_sign, &mut rng, bp_k, bp_cut, s16,
+                                ) {
+                                    Some(res) => res,
+                                    None => solve_once_signed_bp_general(
+                                        n_in, rows_ref, scales_ref, cfg.allow_row_sign, &mut rng, bp_k, bp_cut,
+                                    ),
+                                }
+                            } else if let Some(ref mut s32) = bp_s32 {
+                                match solve_once_signed_bp_compact::<32>(
+                                    n_in, rows_ref, scales_ref, cfg.allow_row_sign, &mut rng, bp_k, bp_cut, s32,
+                                ) {
+                                    Some(res) => res,
+                                    None => solve_once_signed_bp_general(
+                                        n_in, rows_ref, scales_ref, cfg.allow_row_sign, &mut rng, bp_k, bp_cut,
+                                    ),
+                                }
+                            } else {
+                                solve_once_signed_bp_general(
                                     n_in, rows_ref, scales_ref, cfg.allow_row_sign, &mut rng, bp_k, bp_cut,
-                                ),
+                                )
                             }
                         } else {
-                            match solve_once_signed_bp_compact::<32>(
-                                n_in, rows_ref, scales_ref, cfg.allow_row_sign, &mut rng, bp_k, bp_cut, &mut bp_s32,
-                            ) {
-                                Some(res) => res,
-                                None => solve_once_signed_bp_general(
-                                    n_in, rows_ref, scales_ref, cfg.allow_row_sign, &mut rng, bp_k, bp_cut,
-                                ),
+                            solve_once_signed_gi(
+                                n_in,
+                                rows_ref,
+                                scales_ref,
+                                adj_ref,
+                                do_peel,
+                                &mut rng,
+                                top_k,
+                                finish_bonus,
+                                use_doubling,
+                                limit.saturating_add(if cfg.allow_row_sign { 0 } else { 8 }),
+                            )
+                        };
+                        if let Some(ic) = cand {
+                            // Only pay for BigRat `optimize_peephole` when raw gate count is competitive!
+                            if ic.gates.len() > local_best_tot.saturating_add(6) {
+                                continue;
                             }
-                        }
-                    } else {
-                        solve_once_signed_gi(
-                            n_in,
-                            rows_ref,
-                            scales_ref,
-                            adj_ref,
-                            do_peel,
-                            &mut rng,
-                            top_k,
-                            finish_bonus,
-                            use_doubling,
-                            limit.saturating_add(if cfg.allow_row_sign { 0 } else { 8 }),
-                        )
-                    };
-                    if let Some(ic) = cand {
-                        // Only pay for BigRat `optimize_peephole` when raw gate count is competitive!
-                        if ic.gates.len() > local_best_tot.saturating_add(6) {
-                            continue;
-                        }
-                        let mut circ = ic.to_circuit(ring).optimize_peephole();
-                        let st0 = circ.stats();
-                        let base_cost = st0.add_sub + st0.mult_like();
-                        if base_cost <= local_key.0 {
-                            circ = circ.eliminate_unary_negs(cfg.allow_row_sign, cfg.seed);
-                        }
-                        let st = circ.stats();
-                        let u = if cfg.allow_row_sign { 0 } else { st.unary_neg };
-                        let tot = st.add_sub + st.shifts + st.scalings + u;
-                        let key = (tot, st.mult_like(), u);
-                        if key < local_key {
-                            local_key = key;
-                            local_best_tot = tot;
-                            best_ref.fetch_min(tot, Ordering::Relaxed);
-                            local_best = Some(circ);
+                            let mut circ = ic.to_circuit(ring).optimize_peephole();
+                            let st0 = circ.stats();
+                            let base_cost = st0.add_sub + st0.mult_like();
+                            if base_cost <= local_key.0 {
+                                circ = circ.eliminate_unary_negs(cfg.allow_row_sign, cfg.seed);
+                            }
+                            let st = circ.stats();
+                            let u = if cfg.allow_row_sign { 0 } else { st.unary_neg };
+                            let tot = st.add_sub + st.shifts + st.scalings + u;
+                            let key = (tot, st.mult_like(), u);
+                            if key < local_key {
+                                local_key = key;
+                                local_best_tot = tot;
+                                best_ref.fetch_min(tot, Ordering::Relaxed);
+                                local_best = Some(circ);
+                            }
                         }
                     }
                 }

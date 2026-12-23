@@ -95,14 +95,18 @@ Reference comparison tools (read-only, never committed to this repo):
 
 #### Zen 4 Thread Scaling & CCD Pinning (Ryzen 9 7950X3D)
 
-`48_201_L` (`Z[1/2]`, `48x16`, 400 trials, exact verified `71 add + 4 sh + 2 uneg = 77` unless noted):
+Dynamic chunked work-stealing via a cache-line-padded `next_trial` atomic (separate cache line from `best_score`), lazy `SignedBpScratch` allocation, and deterministic per-trial RNG seeding (`Rng::stream(seed, 0, trial_id)`):
 
-| Threads | `--pin off` | `--pin physical` | `--pin ccd0` (96 MiB 3D V-Cache) | `--pin ccd1` (32 MiB, higher boost) |
-| :---: | ---: | ---: | ---: | ---: |
-| `1` | `1821.1 ms` | `1776.8 ms` | `1991.1 ms` | **`1773.3 ms`** (`12.3%` faster than CCD0) |
-| `8` | `364.3 ms` | `363.8 ms` | `387.8 ms` | **`347.2 ms`** (`11.7%` faster than CCD0, `5.11x` vs 1T) |
-| `16` | **`349.9 ms`** | `377.2 ms` (`78` ops) | — | — |
-| `32` | `401.9 ms` | — | — | — |
+`48_201_L` (`Z[1/2]`, `48x16`, 3-run median, exact verified **`71 add + 4 sh + 2 uneg = 77`** on every configuration):
+
+| Trials | `1T (ccd1)` | `8T (ccd1)` | `8T (ccd0)` | `16T (physical)` | `16T (off)` |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| `400` | `1712.5 ms` (`1.00x`) | `348.2 ms` (`4.92x`) | `364.0 ms` (`4.70x`) | **`289.4 ms` (`5.92x`)** | **`287.6 ms` (`5.95x`)** |
+| `1600` | `6542.0 ms` (`1.00x`) | `1073.1 ms` (`6.10x`) | `1174.8 ms` (`5.57x`) | **`640.5 ms` (`10.21x`)** | **`639.9 ms` (`10.22x`)** |
+
+*Before the dynamic work-stealing & per-trial-seed fix (static `trials / nt`, thread-ID RNG seeding): `400` trials stalled at `8T (ccd1) = 347.2 ms`, `16T (off) = 349.9 ms`, `16T (physical) = 377.2 ms` (`78` ops).*
+
+*Remaining `2` unary negations on `48_201_L`:* row 43 (`-i2 - i3/2 - i7/2`) is strictly all-negative on primary inputs (eliminating it requires cancelling against an extra positive sub-expression, e.g. `(i3+i7)/2 - (i2+i3+i7)` as PLinOpt does), and row 31 (`-(t11 + o21)`) shares `t11` (used by `o10`/`o19`) and direct output `o21`, so sign-flipping either gate in-place forces a negation elsewhere without rewriting the DAG topology. With `--allow-row-sign`, both rows absorb their sign into the tensor factorization (`0` unary negations).
 
 `cob_f2_47_d16` (`F_2`, `4x4:47`, `512` restarts, `1536` bases evaluated):
 
