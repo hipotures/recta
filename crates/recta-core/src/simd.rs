@@ -335,6 +335,219 @@ pub unsafe fn sub_i16_32_avx512(a: &[i16; 32], b: &[i16; 32]) -> Option<[i16; 32
     }
 }
 
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512bw")]
+pub unsafe fn l1_i16_32_avx512(a: &[i16; 32]) -> i32 {
+    use core::arch::x86_64::*;
+    unsafe {
+        let va = _mm512_loadu_si512(a.as_ptr() as *const __m512i);
+        let abs = _mm512_abs_epi16(va);
+        let ones = _mm512_set1_epi16(1);
+        let s16 = _mm512_madd_epi16(abs, ones);
+        _mm512_reduce_add_epi32(s16)
+    }
+}
+
+/// Vectorized signed-BP L1-drop candidate scoring for compact `[i16; 16]` vectors
+/// streamed sequentially over packed unsolved target vectors.
+/// Caller guarantees `|t[c]| <= 8191` and `|cand[c]| <= 8191` so `|t ± cand|` fits in `i16`.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512bw,avx512vl")]
+pub unsafe fn score_signed_bp_i16_16_avx512(
+    cand: &[i16; 16],
+    unsolved_vecs: &[[i16; 16]],
+    unsolved_l1: &[i32],
+) -> i64 {
+    use core::arch::x86_64::*;
+    debug_assert_eq!(unsolved_vecs.len(), unsolved_l1.len());
+    let mut score = 0i64;
+    unsafe {
+        let vk = _mm256_loadu_si256(cand.as_ptr() as *const __m256i);
+        let ones = _mm256_set1_epi16(1);
+        let n = unsolved_vecs.len();
+        let vptr = unsolved_vecs.as_ptr();
+        let lptr = unsolved_l1.as_ptr();
+        for i in 0..n {
+            let vt = _mm256_loadu_si256(vptr.add(i) as *const __m256i);
+            let abs_p = _mm256_abs_epi16(_mm256_sub_epi16(vt, vk));
+            let abs_m = _mm256_abs_epi16(_mm256_add_epi16(vt, vk));
+            let sp8 = _mm256_madd_epi16(abs_p, ones);
+            let sm8 = _mm256_madd_epi16(abs_m, ones);
+            let sp4 = _mm_add_epi32(_mm256_castsi256_si128(sp8), _mm256_extracti128_si256(sp8, 1));
+            let sm4 = _mm_add_epi32(_mm256_castsi256_si128(sm8), _mm256_extracti128_si256(sm8, 1));
+            let pair4 = _mm_hadd_epi32(sp4, sm4);
+            let sums = _mm_hadd_epi32(pair4, pair4);
+            let rem_p = _mm_cvtsi128_si32(sums);
+            let rem_m = _mm_extract_epi32(sums, 1);
+            let rem_l1 = rem_p.min(rem_m);
+            let gain = *lptr.add(i) - rem_l1;
+            if gain > 0 {
+                score += (gain as i64) * 4;
+                if rem_l1 <= 1 {
+                    score += 60;
+                } else if rem_l1 == 2 {
+                    score += 20;
+                }
+            }
+        }
+    }
+    score
+}
+
+/// Vectorized signed-BP L1-drop candidate scoring for compact `[i16; 32]` vectors (512-bit ZMM).
+/// Caller guarantees `|t[c]| <= 8191` and `|cand[c]| <= 8191`.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512bw")]
+pub unsafe fn score_signed_bp_i16_32_avx512(
+    cand: &[i16; 32],
+    unsolved_vecs: &[[i16; 32]],
+    unsolved_l1: &[i32],
+) -> i64 {
+    use core::arch::x86_64::*;
+    debug_assert_eq!(unsolved_vecs.len(), unsolved_l1.len());
+    let mut score = 0i64;
+    unsafe {
+        let vk = _mm512_loadu_si512(cand.as_ptr() as *const __m512i);
+        let ones = _mm512_set1_epi16(1);
+        let n = unsolved_vecs.len();
+        let vptr = unsolved_vecs.as_ptr();
+        let lptr = unsolved_l1.as_ptr();
+        for i in 0..n {
+            let vt = _mm512_loadu_si512(vptr.add(i) as *const __m512i);
+            let abs_p = _mm512_abs_epi16(_mm512_sub_epi16(vt, vk));
+            let abs_m = _mm512_abs_epi16(_mm512_add_epi16(vt, vk));
+            let rem_p = _mm512_reduce_add_epi32(_mm512_madd_epi16(abs_p, ones));
+            let rem_m = _mm512_reduce_add_epi32(_mm512_madd_epi16(abs_m, ones));
+            let rem_l1 = rem_p.min(rem_m);
+            let gain = *lptr.add(i) - rem_l1;
+            if gain > 0 {
+                score += (gain as i64) * 4;
+                if rem_l1 <= 1 {
+                    score += 60;
+                } else if rem_l1 == 2 {
+                    score += 20;
+                }
+            }
+        }
+    }
+    score
+}
+
+/// Sign-normalized `a + b` / `a - b` for `[i16; 16]` with overflow guard.
+#[inline(always)]
+pub fn add_i16_16_portable(a: &[i16; 16], b: &[i16; 16]) -> Option<[i16; 16]> {
+    let mut out = [0i16; 16];
+    for c in 0..16 {
+        out[c] = a[c].checked_add(b[c])?;
+    }
+    Some(out)
+}
+
+#[inline(always)]
+pub fn sub_i16_16_portable(a: &[i16; 16], b: &[i16; 16]) -> Option<[i16; 16]> {
+    let mut out = [0i16; 16];
+    for c in 0..16 {
+        out[c] = a[c].checked_sub(b[c])?;
+    }
+    Some(out)
+}
+
+#[inline(always)]
+pub fn l1_i16_16_portable(a: &[i16; 16]) -> i32 {
+    let mut s = 0i32;
+    for &x in a {
+        s += (x as i32).abs();
+    }
+    s
+}
+
+#[inline(always)]
+pub fn score_signed_bp_i16_16_portable(
+    cand: &[i16; 16],
+    unsolved_vecs: &[[i16; 16]],
+    unsolved_l1: &[i32],
+) -> i64 {
+    let mut score = 0i64;
+    for (tr, &tl1) in unsolved_vecs.iter().zip(unsolved_l1.iter()) {
+        let mut rp = 0i32;
+        let mut rm = 0i32;
+        for c in 0..16 {
+            let tc = tr[c] as i32;
+            let kc = cand[c] as i32;
+            rp += (tc - kc).abs();
+            rm += (tc + kc).abs();
+        }
+        let rem_l1 = rp.min(rm);
+        let gain = tl1 - rem_l1;
+        if gain > 0 {
+            score += (gain as i64) * 4;
+            if rem_l1 <= 1 {
+                score += 60;
+            } else if rem_l1 == 2 {
+                score += 20;
+            }
+        }
+    }
+    score
+}
+
+#[inline(always)]
+pub fn score_signed_bp_i16_32_portable(
+    cand: &[i16; 32],
+    unsolved_vecs: &[[i16; 32]],
+    unsolved_l1: &[i32],
+) -> i64 {
+    let mut score = 0i64;
+    for (tr, &tl1) in unsolved_vecs.iter().zip(unsolved_l1.iter()) {
+        let mut rp = 0i32;
+        let mut rm = 0i32;
+        for c in 0..32 {
+            let tc = tr[c] as i32;
+            let kc = cand[c] as i32;
+            rp += (tc - kc).abs();
+            rm += (tc + kc).abs();
+        }
+        let rem_l1 = rp.min(rm);
+        let gain = tl1 - rem_l1;
+        if gain > 0 {
+            score += (gain as i64) * 4;
+            if rem_l1 <= 1 {
+                score += 60;
+            } else if rem_l1 == 2 {
+                score += 20;
+            }
+        }
+    }
+    score
+}
+
+#[inline(always)]
+pub fn l1_i16_32_portable(a: &[i16; 32]) -> i32 {
+    let mut s = 0i32;
+    for &x in a {
+        s += (x as i32).abs();
+    }
+    s
+}
+
+#[inline(always)]
+pub fn add_i16_32_portable(a: &[i16; 32], b: &[i16; 32]) -> Option<[i16; 32]> {
+    let mut out = [0i16; 32];
+    for c in 0..32 {
+        out[c] = a[c].checked_add(b[c])?;
+    }
+    Some(out)
+}
+
+#[inline(always)]
+pub fn sub_i16_32_portable(a: &[i16; 32], b: &[i16; 32]) -> Option<[i16; 32]> {
+    let mut out = [0i16; 32];
+    for c in 0..32 {
+        out[c] = a[c].checked_sub(b[c])?;
+    }
+    Some(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -396,6 +609,69 @@ mod tests {
         assert_eq!(
             cob_metrics_f2_portable(&m_alt_a, &mat),
             unsafe { cob_metrics_f2_avx512(&m_alt_a, &mat) }
+        );
+    }
+
+    #[test]
+    fn avx512_i16_scoring_and_ops_match_portable() {
+        if !use_avx512() {
+            return;
+        }
+        let mut rng = Rng::from_seed(12345);
+        let mut t16 = Vec::new();
+        let mut l16 = Vec::new();
+        for _ in 0..48 {
+            let mut v = [0i16; 16];
+            for x in &mut v {
+                *x = rng.gen_range_usize(17) as i16 - 8;
+            }
+            l16.push(l1_i16_16_portable(&v));
+            assert_eq!(l1_i16_16_portable(&v), unsafe { l1_i16_16_avx512(&v) });
+            t16.push(v);
+        }
+        let mut c16 = [0i16; 16];
+        for x in &mut c16 {
+            *x = rng.gen_range_usize(9) as i16 - 4;
+        }
+        assert_eq!(
+            add_i16_16_portable(&t16[0], &c16),
+            unsafe { add_i16_16_avx512(&t16[0], &c16) }
+        );
+        assert_eq!(
+            sub_i16_16_portable(&t16[0], &c16),
+            unsafe { sub_i16_16_avx512(&t16[0], &c16) }
+        );
+        assert_eq!(
+            score_signed_bp_i16_16_portable(&c16, &t16, &l16),
+            unsafe { score_signed_bp_i16_16_avx512(&c16, &t16, &l16) }
+        );
+
+        let mut t32 = Vec::new();
+        let mut l32 = Vec::new();
+        for _ in 0..48 {
+            let mut v = [0i16; 32];
+            for x in &mut v {
+                *x = rng.gen_range_usize(17) as i16 - 8;
+            }
+            l32.push(l1_i16_32_portable(&v));
+            assert_eq!(l1_i16_32_portable(&v), unsafe { l1_i16_32_avx512(&v) });
+            t32.push(v);
+        }
+        let mut c32 = [0i16; 32];
+        for x in &mut c32 {
+            *x = rng.gen_range_usize(9) as i16 - 4;
+        }
+        assert_eq!(
+            add_i16_32_portable(&t32[0], &c32),
+            unsafe { add_i16_32_avx512(&t32[0], &c32) }
+        );
+        assert_eq!(
+            sub_i16_32_portable(&t32[0], &c32),
+            unsafe { sub_i16_32_avx512(&t32[0], &c32) }
+        );
+        assert_eq!(
+            score_signed_bp_i16_32_portable(&c32, &t32, &l32),
+            unsafe { score_signed_bp_i16_32_avx512(&c32, &t32, &l32) }
         );
     }
 }

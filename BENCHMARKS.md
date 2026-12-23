@@ -55,3 +55,18 @@ Reference comparison tools (read-only, never committed to this repo):
 | `cob_f2_47_d16` (64r, 1T) | `115.14 ms` | `95.31 ms` | **`14.52 ms`** (`13,220 bases/s`) | **`7.93x`** (`7.99x` faster than ATS `116 ms`) |
 | `49_156_L` (`Z`, 100t, 1T) | `178.65 ms` | `166.52 ms` | `177.31 ms` (`46` add, `0` uneg) | improved `-3` ops |
 | `Toom4_P` (`Q`, 100t, 1T) | `1302.48 ms` | `1407.59 ms` | `1408.37 ms` (`38` add, `8` mult, `0` uneg) | improved `-1` op |
+
+### Step 2.2b — Compact `[i16; 16]`/`[i16; 32]` + `EpochMap` + Incremental `d1_queue` + AVX-512 Signed-BP Scoring
+
+- Replaced `HashMap<Vec<i64>, _>` and per-trial heap allocations in `solve_once_signed_bp` with reusable per-thread `SignedBpScratch<[i16; 16]>` (32 B) / `SignedBpScratch<[i16; 32]>` (64 B) backed by O(1)-clear `EpochMap`, fast `hash_i16_16` / `hash_i16_32`, and contiguous `swap_remove` unsolved target arrays (with automatic overflow fallback to `Vec<i64>` for `|v| > 4096` or `n_in > 32`).
+- Replaced the per-gate `O(nb^2)` `d1_cands` scan with an incremental `d1_queue` updated only for pairs involving the newly added wire.
+- Added runtime-dispatched Zen 4 AVX-512 VL (`_mm256_abs_epi16`, `_mm256_madd_epi16`, `_mm_hadd_epi32`) and AVX-512 BW (`_mm512_abs_epi16`, `_mm512_madd_epi16`, `_mm512_reduce_add_epi32`) L1-drop candidate scoring kernels (`score_signed_bp_i16_16_avx512`, `score_signed_bp_i16_32_avx512`).
+- Fixed `local_best` pruning in `synthesize_q_matrix_direct` so low-`uneg` winners are preserved and `eliminate_unary_negs` runs on competitive candidates.
+
+| Case | Step 2.2a AVX-512 | Step 2.2b Portable | Step 2.2b AVX-512 | Speedup vs 2.2a | Exact Verified Ops |
+| :--- | ---: | ---: | ---: | :---: | :--- |
+| `48_201_L` (`Z[1/2]`, 100t, 1T) | `6737.58 ms` | `1089.82 ms` | **`569.76 ms`** | **`11.83x`** (`12.38x` vs P1) | `71+4sh+2u=77` (`-2` adds vs PLinOpt) |
+| `48_203_16CoB_L` (`Z[1/2]`, 100t, 1T) | `227.39 ms` | `56.05 ms` | **`32.39 ms`** | **`7.02x`** (`7.17x` vs P1) | `14+2sh=16` (tie PLinOpt) |
+| `48_203_16CoB_R` (`Z[1/2]`, 100t, 1T) | `221.69 ms` | `58.06 ms` | **`32.20 ms`** | **`6.88x`** (`7.38x` vs P1) | `14+2sh=16` (tie PLinOpt) |
+| `49_156_L` (`Z`, 100t, 1T) | `177.31 ms` | `72.43 ms` | **`70.44 ms`** | **`2.52x`** (`2.54x` vs P1) | **`42+0u=42`** (beats PLinOpt `44` & ATS `47`) |
+| `Toom4_P` (`Q`, 100t, 1T) | `1408.37 ms` | `337.14 ms` | **`159.30 ms`** | **`8.84x`** (`8.18x` vs P1) | `37+3sh+5sc=45` (`-9` mults vs PLinOpt) |

@@ -3,9 +3,10 @@
 
 use crate::algebra::{BigRat, BigUint, RingKind, mod_add_u64, mod_centered, mod_inv_u64, mod_mul_u64, mod_norm_i128};
 use crate::circuit::{Circuit, LinearOp};
-use crate::fast_hash::{CachePaddedAtomicUsize, FlatPairTable};
+use crate::fast_hash::{CachePaddedAtomicUsize, EpochMap, FlatPairTable, hash_i16_16, hash_i16_32};
 use crate::format::SmsMatrix;
 use crate::rng::Rng;
+use crate::simd;
 use crate::topology::{PinMode, pin_current_thread, worker_pin_list};
 use anyhow::{Context, Result};
 use std::collections::{BTreeMap, HashMap};
@@ -512,7 +513,634 @@ pub(crate) fn solve_once_signed_gi(
 }
 
 /// Signed Boyar-Peralta linear-SLP heuristic over exact integers.
+/// Uses zero-allocation compact `[i16; 16]` / `[i16; 32]` + `EpochMap` + Zen 4 AVX-512
+/// when `n_in <= 32` and all target entries satisfy `|v| <= 4096`; falls back to general
+/// `Vec<i64>` otherwise.
 pub(crate) fn solve_once_signed_bp(
+    n_in: usize,
+    targets_in: &[Vec<i64>],
+    out_scales: &[BigRat],
+    allow_row_sign: bool,
+    rng: &mut Rng,
+    top_k: usize,
+    cutoff: usize,
+) -> Option<IntCircuit> {
+    if n_in <= 16 {
+        let mut s = SignedBpScratch::<[i16; 16]>::new(targets_in.len());
+        if let Some(res) = solve_once_signed_bp_compact::<16>(
+            n_in,
+            targets_in,
+            out_scales,
+            allow_row_sign,
+            rng,
+            top_k,
+            cutoff,
+            &mut s,
+        ) {
+            return res;
+        }
+    } else if n_in <= 32 {
+        let mut s = SignedBpScratch::<[i16; 32]>::new(targets_in.len());
+        if let Some(res) = solve_once_signed_bp_compact::<32>(
+            n_in,
+            targets_in,
+            out_scales,
+            allow_row_sign,
+            rng,
+            top_k,
+            cutoff,
+            &mut s,
+        ) {
+            return res;
+        }
+    }
+    solve_once_signed_bp_general(n_in, targets_in, out_scales, allow_row_sign, rng, top_k, cutoff)
+}
+
+trait SignedBpVec: Copy + Eq + Default {
+    fn from_slice(src: &[i64]) -> Option<Self>;
+    fn unit(j: usize) -> Self;
+    fn hash_fast(&self) -> u64;
+    fn l1(&self) -> i32;
+    fn max_abs_lane(&self) -> i16;
+    fn sign_norm_inplace(&mut self) -> i8;
+    fn add_bounded(&self, other: &Self, max_abs: i16) -> Option<Self>;
+    fn sub_bounded(&self, other: &Self, max_abs: i16) -> Option<Self>;
+    fn score_unsolved(&self, unsolved_vecs: &[Self], unsolved_l1: &[i32]) -> i64;
+    fn first_nz_pair(&self) -> (usize, Option<usize>);
+    fn same_sign(&self, c0: usize, c1: usize) -> i8;
+    fn double_unit(c0: usize) -> Self;
+}
+
+impl SignedBpVec for [i16; 16] {
+    #[inline(always)]
+    fn from_slice(src: &[i64]) -> Option<Self> {
+        let mut out = [0i16; 16];
+        for (i, &v) in src.iter().enumerate() {
+            if v.abs() > 4096 {
+                return None;
+            }
+            out[i] = v as i16;
+        }
+        Some(out)
+    }
+
+    #[inline(always)]
+    fn unit(j: usize) -> Self {
+        let mut out = [0i16; 16];
+        out[j] = 1;
+        out
+    }
+
+    #[inline(always)]
+    fn hash_fast(&self) -> u64 {
+        hash_i16_16(self)
+    }
+
+    #[inline(always)]
+    fn l1(&self) -> i32 {
+        simd::l1_i16_16_portable(self)
+    }
+
+    #[inline(always)]
+    fn max_abs_lane(&self) -> i16 {
+        let mut m = 0i16;
+        for &x in self {
+            let a = x.abs();
+            if a > m {
+                m = a;
+            }
+        }
+        m
+    }
+
+    #[inline(always)]
+    fn sign_norm_inplace(&mut self) -> i8 {
+        for &x in self.iter() {
+            if x != 0 {
+                if x > 0 {
+                    return 1;
+                }
+                for v in self.iter_mut() {
+                    *v = -*v;
+                }
+                return -1;
+            }
+        }
+        0
+    }
+
+    #[inline(always)]
+    fn add_bounded(&self, other: &Self, max_abs: i16) -> Option<Self> {
+        let mut out = [0i16; 16];
+        for c in 0..16 {
+            let v = self[c] + other[c];
+            if v.abs() > max_abs {
+                return None;
+            }
+            out[c] = v;
+        }
+        Some(out)
+    }
+
+    #[inline(always)]
+    fn sub_bounded(&self, other: &Self, max_abs: i16) -> Option<Self> {
+        let mut out = [0i16; 16];
+        for c in 0..16 {
+            let v = self[c] - other[c];
+            if v.abs() > max_abs {
+                return None;
+            }
+            out[c] = v;
+        }
+        Some(out)
+    }
+
+    #[inline(always)]
+    fn score_unsolved(&self, unsolved_vecs: &[Self], unsolved_l1: &[i32]) -> i64 {
+        #[cfg(target_arch = "x86_64")]
+        if simd::use_avx512() {
+            return unsafe { simd::score_signed_bp_i16_16_avx512(self, unsolved_vecs, unsolved_l1) };
+        }
+        simd::score_signed_bp_i16_16_portable(self, unsolved_vecs, unsolved_l1)
+    }
+
+    #[inline(always)]
+    fn first_nz_pair(&self) -> (usize, Option<usize>) {
+        let mut first = usize::MAX;
+        for (c, &v) in self.iter().enumerate() {
+            if v != 0 {
+                if first == usize::MAX {
+                    first = c;
+                } else {
+                    return (first, Some(c));
+                }
+            }
+        }
+        (first, None)
+    }
+
+    #[inline(always)]
+    fn same_sign(&self, c0: usize, c1: usize) -> i8 {
+        if (self[c0] > 0) == (self[c1] > 0) { 1 } else { -1 }
+    }
+
+    #[inline(always)]
+    fn double_unit(c0: usize) -> Self {
+        let mut out = [0i16; 16];
+        out[c0] = 2;
+        out
+    }
+}
+
+impl SignedBpVec for [i16; 32] {
+    #[inline(always)]
+    fn from_slice(src: &[i64]) -> Option<Self> {
+        let mut out = [0i16; 32];
+        for (i, &v) in src.iter().enumerate() {
+            if v.abs() > 4096 {
+                return None;
+            }
+            out[i] = v as i16;
+        }
+        Some(out)
+    }
+
+    #[inline(always)]
+    fn unit(j: usize) -> Self {
+        let mut out = [0i16; 32];
+        out[j] = 1;
+        out
+    }
+
+    #[inline(always)]
+    fn hash_fast(&self) -> u64 {
+        hash_i16_32(self)
+    }
+
+    #[inline(always)]
+    fn l1(&self) -> i32 {
+        simd::l1_i16_32_portable(self)
+    }
+
+    #[inline(always)]
+    fn max_abs_lane(&self) -> i16 {
+        let mut m = 0i16;
+        for &x in self {
+            let a = x.abs();
+            if a > m {
+                m = a;
+            }
+        }
+        m
+    }
+
+    #[inline(always)]
+    fn sign_norm_inplace(&mut self) -> i8 {
+        for &x in self.iter() {
+            if x != 0 {
+                if x > 0 {
+                    return 1;
+                }
+                for v in self.iter_mut() {
+                    *v = -*v;
+                }
+                return -1;
+            }
+        }
+        0
+    }
+
+    #[inline(always)]
+    fn add_bounded(&self, other: &Self, max_abs: i16) -> Option<Self> {
+        let mut out = [0i16; 32];
+        for c in 0..32 {
+            let v = self[c] + other[c];
+            if v.abs() > max_abs {
+                return None;
+            }
+            out[c] = v;
+        }
+        Some(out)
+    }
+
+    #[inline(always)]
+    fn sub_bounded(&self, other: &Self, max_abs: i16) -> Option<Self> {
+        let mut out = [0i16; 32];
+        for c in 0..32 {
+            let v = self[c] - other[c];
+            if v.abs() > max_abs {
+                return None;
+            }
+            out[c] = v;
+        }
+        Some(out)
+    }
+
+    #[inline(always)]
+    fn score_unsolved(&self, unsolved_vecs: &[Self], unsolved_l1: &[i32]) -> i64 {
+        #[cfg(target_arch = "x86_64")]
+        if simd::use_avx512() {
+            return unsafe { simd::score_signed_bp_i16_32_avx512(self, unsolved_vecs, unsolved_l1) };
+        }
+        simd::score_signed_bp_i16_32_portable(self, unsolved_vecs, unsolved_l1)
+    }
+
+    #[inline(always)]
+    fn first_nz_pair(&self) -> (usize, Option<usize>) {
+        let mut first = usize::MAX;
+        for (c, &v) in self.iter().enumerate() {
+            if v != 0 {
+                if first == usize::MAX {
+                    first = c;
+                } else {
+                    return (first, Some(c));
+                }
+            }
+        }
+        (first, None)
+    }
+
+    #[inline(always)]
+    fn same_sign(&self, c0: usize, c1: usize) -> i8 {
+        if (self[c0] > 0) == (self[c1] > 0) { 1 } else { -1 }
+    }
+
+    #[inline(always)]
+    fn double_unit(c0: usize) -> Self {
+        let mut out = [0i16; 32];
+        out[c0] = 2;
+        out
+    }
+}
+
+pub(crate) struct SignedBpScratch<V: Copy + Eq + Default> {
+    base: Vec<V>,
+    base_map: EpochMap<V, u32>,
+    t_lookup: EpochMap<V, u32>,
+    target_next: Vec<u32>,
+    target_pos: Vec<u32>,
+    target_sgn: Vec<i8>,
+    t_orig_sign: Vec<i8>,
+    t_vecs: Vec<V>,
+    unsolved_vecs: Vec<V>,
+    unsolved_l1: Vec<i32>,
+    unsolved_row: Vec<usize>,
+    done: Vec<bool>,
+    outputs: Vec<(usize, i8)>,
+    d1_queue: Vec<(usize, usize, i8, V, u64)>,
+    best_cands: Vec<(i64, usize, usize, i8, V)>,
+    gates: Vec<IntGate>,
+}
+
+impl<V: Copy + Eq + Default> SignedBpScratch<V> {
+    pub(crate) fn new(m: usize) -> Self {
+        let cap = (m + 64).max(128);
+        Self {
+            base: Vec::with_capacity(cap + 128),
+            base_map: EpochMap::with_capacity_pow2(512),
+            t_lookup: EpochMap::with_capacity_pow2((m * 4).next_power_of_two().max(128)),
+            target_next: Vec::with_capacity(m),
+            target_pos: Vec::with_capacity(m),
+            target_sgn: Vec::with_capacity(m),
+            t_orig_sign: Vec::with_capacity(m),
+            t_vecs: Vec::with_capacity(m),
+            unsolved_vecs: Vec::with_capacity(m),
+            unsolved_l1: Vec::with_capacity(m),
+            unsolved_row: Vec::with_capacity(m),
+            done: Vec::with_capacity(m),
+            outputs: Vec::with_capacity(m),
+            d1_queue: Vec::with_capacity(64),
+            best_cands: Vec::with_capacity(16),
+            gates: Vec::with_capacity(128),
+        }
+    }
+}
+
+/// Returns `None` if any target entry overflows the compact `i16` range (caller falls back to `Vec<i64>`).
+/// Returns `Some(None)` if the trial hit `cutoff`.
+#[allow(clippy::too_many_arguments)]
+fn solve_once_signed_bp_compact<const N: usize>(
+    n_in: usize,
+    targets_in: &[Vec<i64>],
+    out_scales: &[BigRat],
+    allow_row_sign: bool,
+    rng: &mut Rng,
+    top_k: usize,
+    cutoff: usize,
+    sc: &mut SignedBpScratch<[i16; N]>,
+) -> Option<Option<IntCircuit>>
+where
+    [i16; N]: SignedBpVec,
+{
+    let m = targets_in.len();
+    sc.base.clear();
+    sc.base_map.clear();
+    sc.t_lookup.clear();
+    sc.target_next.clear();
+    sc.target_pos.clear();
+    sc.target_sgn.clear();
+    sc.t_orig_sign.clear();
+    sc.t_vecs.clear();
+    sc.unsolved_vecs.clear();
+    sc.unsolved_l1.clear();
+    sc.unsolved_row.clear();
+    sc.done.clear();
+    sc.outputs.clear();
+    sc.d1_queue.clear();
+    sc.gates.clear();
+
+    sc.target_next.resize(m, u32::MAX);
+    sc.target_pos.resize(m, u32::MAX);
+    sc.target_sgn.resize(m, 1);
+    sc.t_orig_sign.resize(m, 1);
+    sc.done.resize(m, false);
+    sc.outputs.resize(m, (0, 1));
+
+    for j in 0..n_in {
+        let e = <[i16; N] as SignedBpVec>::unit(j);
+        sc.base_map.insert(e, e.hash_fast(), j as u32);
+        sc.base.push(e);
+    }
+
+    let mut max_abs = 1i16;
+    for (r, row) in targets_in.iter().enumerate() {
+        let mut v = <[i16; N] as SignedBpVec>::from_slice(row)?;
+        if allow_row_sign {
+            let sgn = v.sign_norm_inplace();
+            sc.t_orig_sign[r] = if sgn == 0 { 1 } else { sgn };
+        }
+        sc.t_vecs.push(v);
+        let mut ck = v;
+        let sgn = ck.sign_norm_inplace();
+        if sgn == 0 {
+            sc.done[r] = true;
+            continue;
+        }
+        let ma = ck.max_abs_lane();
+        if ma > max_abs {
+            max_abs = ma;
+        }
+        let h = ck.hash_fast();
+        if let Some(idx) = sc.base_map.get(&ck, h) {
+            sc.done[r] = true;
+            sc.outputs[r] = (idx as usize, if allow_row_sign { sc.t_orig_sign[r] * sgn } else { sgn });
+        } else {
+            sc.target_sgn[r] = sgn;
+            let pos = sc.unsolved_vecs.len() as u32;
+            sc.target_pos[r] = pos;
+            sc.unsolved_vecs.push(v);
+            sc.unsolved_l1.push(v.l1());
+            sc.unsolved_row.push(r);
+            let prev = sc.t_lookup.insert(ck, h, r as u32);
+            sc.target_next[r] = prev.unwrap_or(u32::MAX);
+        }
+    }
+
+    let cap_abs = max_abs.saturating_mul(2).max(4);
+    let max_cand_abs = max_abs;
+
+    let push_d1_for_wire = |wid: usize, sc: &mut SignedBpScratch<[i16; N]>| {
+        let vw = sc.base[wid];
+        for j in 0..=wid {
+            let vj = sc.base[j];
+            if let Some(mut sum) = vw.add_bounded(&vj, cap_abs) {
+                if sum.sign_norm_inplace() != 0 {
+                    let h = sum.hash_fast();
+                    if sc.t_lookup.contains_key(&sum, h) {
+                        sc.d1_queue.push((wid, j, 1, sum, h));
+                    }
+                }
+            }
+            if j == wid {
+                continue;
+            }
+            if let Some(mut diff) = vw.sub_bounded(&vj, cap_abs) {
+                if diff.sign_norm_inplace() != 0 {
+                    let h = diff.hash_fast();
+                    if sc.t_lookup.contains_key(&diff, h) {
+                        sc.d1_queue.push((wid, j, -1, diff, h));
+                    }
+                }
+            }
+        }
+    };
+
+    for wid in 0..n_in {
+        push_d1_for_wire(wid, sc);
+    }
+
+    let add_wire = |a: usize,
+                    b: usize,
+                    sign: i8,
+                    ck: [i16; N],
+                    wsgn: i8,
+                    sc: &mut SignedBpScratch<[i16; N]>| {
+        let wid = sc.base.len();
+        let (ga, gb, gsign, eff_wsgn) = if wsgn >= 0 {
+            (a, b, sign, 1i8)
+        } else if sign < 0 {
+            (b, a, -1i8, 1i8)
+        } else {
+            (a, b, 1i8, -1i8)
+        };
+        sc.gates.push(IntGate { a: ga, b: gb, sign: gsign });
+        let h = ck.hash_fast();
+        sc.base_map.insert(ck, h, wid as u32);
+        sc.base.push(ck);
+        if let Some(mut r_u32) = sc.t_lookup.remove(&ck, h) {
+            while r_u32 != u32::MAX {
+                let r = r_u32 as usize;
+                let next = sc.target_next[r];
+                if !sc.done[r] {
+                    sc.done[r] = true;
+                    let tsgn = sc.target_sgn[r];
+                    let os = if allow_row_sign {
+                        sc.t_orig_sign[r] * tsgn * eff_wsgn
+                    } else {
+                        tsgn * eff_wsgn
+                    };
+                    sc.outputs[r] = (wid, os);
+                    let pos = sc.target_pos[r] as usize;
+                    let last = sc.unsolved_vecs.len() - 1;
+                    sc.unsolved_vecs.swap_remove(pos);
+                    sc.unsolved_l1.swap_remove(pos);
+                    sc.unsolved_row.swap_remove(pos);
+                    if pos < last {
+                        let moved_r = sc.unsolved_row[pos];
+                        sc.target_pos[moved_r] = pos as u32;
+                    }
+                    sc.target_pos[r] = u32::MAX;
+                }
+                r_u32 = next;
+            }
+        }
+        push_d1_for_wire(wid, sc);
+    };
+
+    while !sc.unsolved_vecs.is_empty() {
+        if sc.gates.len() >= cutoff {
+            return Some(None);
+        }
+        sc.d1_queue.retain(|e| sc.t_lookup.contains_key(&e.3, e.4));
+        if !sc.d1_queue.is_empty() {
+            let pick = if sc.d1_queue.len() == 1 {
+                0
+            } else {
+                rng.gen_range_usize(sc.d1_queue.len())
+            };
+            let (a, b, sgn, ck, _) = sc.d1_queue[pick];
+            let raw = if sgn >= 0 {
+                sc.base[a].add_bounded(&sc.base[b], cap_abs)
+            } else {
+                sc.base[a].sub_bounded(&sc.base[b], cap_abs)
+            };
+            let mut rv = raw.unwrap_or(ck);
+            let wsgn = rv.sign_norm_inplace();
+            add_wire(a, b, sgn, ck, if wsgn == 0 { 1 } else { wsgn }, sc);
+            continue;
+        }
+
+        let nb = sc.base.len();
+        sc.best_cands.clear();
+        let sample_all = nb <= 36;
+        let max_pairs = if sample_all { usize::MAX } else { 420 };
+        let mut tried = 0usize;
+        let k_lim = top_k.max(1);
+        'outer: for i in 0..nb {
+            let vi = sc.base[i];
+            for j in (i + 1)..nb {
+                if !sample_all && rng.gen_bool(0.45) {
+                    continue;
+                }
+                let vj = sc.base[j];
+                for &sgn in &[1i8, -1i8] {
+                    let cand_opt = if sgn > 0 {
+                        vi.add_bounded(&vj, max_cand_abs)
+                    } else {
+                        vi.sub_bounded(&vj, max_cand_abs)
+                    };
+                    let Some(mut ck) = cand_opt else { continue };
+                    let wsgn = ck.sign_norm_inplace();
+                    if wsgn == 0 || ck.l1() < 2 {
+                        continue;
+                    }
+                    let h = ck.hash_fast();
+                    if sc.base_map.contains_key(&ck, h) {
+                        continue;
+                    }
+                    let score = ck.score_unsolved(&sc.unsolved_vecs, &sc.unsolved_l1);
+                    if score > 0 {
+                        if sc.best_cands.len() < k_lim {
+                            sc.best_cands.push((score, i, j, sgn, ck));
+                            sc.best_cands.sort_unstable_by(|x, y| y.0.cmp(&x.0));
+                        } else if score > sc.best_cands[k_lim - 1].0 {
+                            sc.best_cands[k_lim - 1] = (score, i, j, sgn, ck);
+                            sc.best_cands.sort_unstable_by(|x, y| y.0.cmp(&x.0));
+                        }
+                    }
+                    tried += 1;
+                    if tried >= max_pairs {
+                        break 'outer;
+                    }
+                }
+            }
+        }
+
+        if sc.best_cands.is_empty() {
+            let r = sc.unsolved_row[0];
+            let tr = sc.t_vecs[r];
+            let (c0, c1_opt) = tr.first_nz_pair();
+            if c0 == usize::MAX {
+                let pos = sc.target_pos[r] as usize;
+                let last = sc.unsolved_vecs.len() - 1;
+                sc.unsolved_vecs.swap_remove(pos);
+                sc.unsolved_l1.swap_remove(pos);
+                sc.unsolved_row.swap_remove(pos);
+                if pos < last {
+                    let moved_r = sc.unsolved_row[pos];
+                    sc.target_pos[moved_r] = pos as u32;
+                }
+                sc.done[r] = true;
+            } else if let Some(c1) = c1_opt {
+                let sgn = tr.same_sign(c0, c1);
+                let mut ck = if sgn > 0 {
+                    sc.base[c0].add_bounded(&sc.base[c1], cap_abs)?
+                } else {
+                    sc.base[c0].sub_bounded(&sc.base[c1], cap_abs)?
+                };
+                let wsgn = ck.sign_norm_inplace();
+                add_wire(c0, c1, sgn, ck, if wsgn == 0 { 1 } else { wsgn }, sc);
+            } else {
+                let ck = <[i16; N] as SignedBpVec>::double_unit(c0);
+                add_wire(c0, c0, 1, ck, 1, sc);
+            }
+        } else {
+            let pick = if sc.best_cands.len() == 1 {
+                0
+            } else {
+                rng.gen_range_usize(sc.best_cands.len().min(k_lim))
+            };
+            let (_, a, b, sgn, ck) = sc.best_cands[pick];
+            let mut rv = if sgn > 0 {
+                sc.base[a].add_bounded(&sc.base[b], cap_abs)?
+            } else {
+                sc.base[a].sub_bounded(&sc.base[b], cap_abs)?
+            };
+            let wsgn = rv.sign_norm_inplace();
+            add_wire(a, b, sgn, ck, if wsgn == 0 { 1 } else { wsgn }, sc);
+        }
+    }
+
+    Some(Some(IntCircuit {
+        n_in,
+        gates: sc.gates.clone(),
+        outputs: sc.outputs.clone(),
+        out_scales: out_scales.to_vec(),
+    }))
+}
+
+fn solve_once_signed_bp_general(
     n_in: usize,
     targets_in: &[Vec<i64>],
     out_scales: &[BigRat],
@@ -1156,9 +1784,11 @@ fn synthesize_q_matrix_direct(mat: &SmsMatrix, ring: RingKind, cfg: &OptQConfig)
                     pin_current_thread(cpu);
                 }
                 let mut rng = Rng::stream(cfg.seed, tid as u64, 0);
+                let mut bp_s16 = SignedBpScratch::<[i16; 16]>::new(rows_ref.len());
+                let mut bp_s32 = SignedBpScratch::<[i16; 32]>::new(rows_ref.len());
                 let mut local_best: Option<Circuit> = None;
                 let mut local_key = (usize::MAX, usize::MAX, usize::MAX);
-                let mut local_best_gates = usize::MAX;
+                let mut local_best_tot = usize::MAX;
                 for t in start..end {
                     let top_k = [1, 2, 3, 5, 8][t % 5];
                     let finish_bonus = [0, 25, 80, 150][(t / 5) % 4];
@@ -1166,15 +1796,27 @@ fn synthesize_q_matrix_direct(mat: &SmsMatrix, ring: RingKind, cfg: &OptQConfig)
                     let do_peel = (t % 3) != 0;
                     let limit = best_ref.load(Ordering::Relaxed);
                     let cand = if (t & 1) == 1 && n_in <= 32 {
-                        solve_once_signed_bp(
-                            n_in,
-                            rows_ref,
-                            scales_ref,
-                            cfg.allow_row_sign,
-                            &mut rng,
-                            [1, 2, 3, 4][t % 4],
-                            limit.saturating_add(if cfg.allow_row_sign { 0 } else { 8 }),
-                        )
+                        let bp_k = [1, 2, 3, 4][t % 4];
+                        let bp_cut = limit.saturating_add(if cfg.allow_row_sign { 0 } else { 8 });
+                        if n_in <= 16 {
+                            match solve_once_signed_bp_compact::<16>(
+                                n_in, rows_ref, scales_ref, cfg.allow_row_sign, &mut rng, bp_k, bp_cut, &mut bp_s16,
+                            ) {
+                                Some(res) => res,
+                                None => solve_once_signed_bp_general(
+                                    n_in, rows_ref, scales_ref, cfg.allow_row_sign, &mut rng, bp_k, bp_cut,
+                                ),
+                            }
+                        } else {
+                            match solve_once_signed_bp_compact::<32>(
+                                n_in, rows_ref, scales_ref, cfg.allow_row_sign, &mut rng, bp_k, bp_cut, &mut bp_s32,
+                            ) {
+                                Some(res) => res,
+                                None => solve_once_signed_bp_general(
+                                    n_in, rows_ref, scales_ref, cfg.allow_row_sign, &mut rng, bp_k, bp_cut,
+                                ),
+                            }
+                        }
                     } else {
                         solve_once_signed_gi(
                             n_in,
@@ -1191,17 +1833,22 @@ fn synthesize_q_matrix_direct(mat: &SmsMatrix, ring: RingKind, cfg: &OptQConfig)
                     };
                     if let Some(ic) = cand {
                         // Only pay for BigRat `optimize_peephole` when raw gate count is competitive!
-                        if ic.gates.len() > local_best_gates.saturating_add(3) {
+                        if ic.gates.len() > local_best_tot.saturating_add(6) {
                             continue;
                         }
-                        let circ = ic.to_circuit(ring).optimize_peephole();
+                        let mut circ = ic.to_circuit(ring).optimize_peephole();
+                        let st0 = circ.stats();
+                        let base_cost = st0.add_sub + st0.mult_like();
+                        if base_cost <= local_key.0 {
+                            circ = circ.eliminate_unary_negs(cfg.allow_row_sign, cfg.seed);
+                        }
                         let st = circ.stats();
                         let u = if cfg.allow_row_sign { 0 } else { st.unary_neg };
                         let tot = st.add_sub + st.shifts + st.scalings + u;
                         let key = (tot, st.mult_like(), u);
                         if key < local_key {
                             local_key = key;
-                            local_best_gates = st.add_sub;
+                            local_best_tot = tot;
                             best_ref.fetch_min(tot, Ordering::Relaxed);
                             local_best = Some(circ);
                         }
