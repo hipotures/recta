@@ -86,3 +86,31 @@ Reference comparison tools (read-only, never committed to this repo):
 | `Toom4_P` (`Q`, 100t, 1T) | `173.97 ms` | `311.26 ms` | **`153.58 ms`** | **`1.13x`** (`8.48x` vs P1) |
 | `48_201_L` (`Z[1/2]`, 100t, 1T) | `576.37 ms` | `1083.79 ms` | **`568.19 ms`** | **`12.42x`** vs P1 |
 | `49_156_L` (`Z`, 100t, 1T) | `70.40 ms` | `79.40 ms` | **`69.26 ms`** | **`2.58x`** vs P1 |
+
+### Step 2.3 — Dual-Target 512-bit ZMM Signed-BP Scoring & Zen 4 Pinning Validation
+
+- Upgraded `score_signed_bp_i16_16_avx512` to process two `[i16; 16]` target vectors (64 B) per 512-bit ZMM load using `_mm512_broadcast_i64x4` and shuffle+add lane reductions (replacing multi-uop `_mm_hadd_epi32` on Zen 4), and hoisted `use_avx512()` out of the inner candidate loop.
+- Result (5-repeat median, 1T): `48_201_L` `568.19 ms` -> **`548.82 ms`** (**`3.4%` faster**, `12.85x` vs Phase 1), `49_156_L` `69.26 ms` -> **`68.32 ms`** (`1.4%` faster).
+- Phase 2 optimization loop stops here as remaining single-thread micro-tuning candidates fall below the `3%` threshold.
+
+#### Zen 4 Thread Scaling & CCD Pinning (Ryzen 9 7950X3D)
+
+`48_201_L` (`Z[1/2]`, `48x16`, 400 trials, exact verified `71 add + 4 sh + 2 uneg = 77` unless noted):
+
+| Threads | `--pin off` | `--pin physical` | `--pin ccd0` (96 MiB 3D V-Cache) | `--pin ccd1` (32 MiB, higher boost) |
+| :---: | ---: | ---: | ---: | ---: |
+| `1` | `1821.1 ms` | `1776.8 ms` | `1991.1 ms` | **`1773.3 ms`** (`12.3%` faster than CCD0) |
+| `8` | `364.3 ms` | `363.8 ms` | `387.8 ms` | **`347.2 ms`** (`11.7%` faster than CCD0, `5.11x` vs 1T) |
+| `16` | **`349.9 ms`** | `377.2 ms` (`78` ops) | — | — |
+| `32` | `401.9 ms` | — | — | — |
+
+`cob_f2_47_d16` (`F_2`, `4x4:47`, `512` restarts, `1536` bases evaluated):
+
+| Threads | `--pin off` | `--pin physical` | `--pin ccd0` | `--pin ccd1` |
+| :---: | ---: | ---: | ---: | ---: |
+| `1` | `0.04 s` (`CORE=164`) | `0.04 s` (`CORE=164`) | `0.04 s` (`CORE=164`) | `0.04 s` (`CORE=164`) |
+| `8` | `0.01 s` (`CORE=161`) | `0.02 s` (`CORE=160`) | `0.02 s` (`CORE=160`) | `0.02 s` (`CORE=159`) |
+| `16` | `0.01 s` (`CORE=159`) | `0.02 s` (`CORE=160`) | — | — |
+| `32` | `0.02 s` (`CORE=157`) | — | — | — |
+
+For L2-resident workloads (`< 1 MiB/thread`), pinning to high-clock CCD1 gives a consistent `~12%` speedup over CCD0 and avoids SMT contention (32T is slower than 8T/16T on `48_201_L`).

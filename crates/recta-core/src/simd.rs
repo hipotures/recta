@@ -362,33 +362,70 @@ pub unsafe fn score_signed_bp_i16_16_avx512(
     debug_assert_eq!(unsolved_vecs.len(), unsolved_l1.len());
     let mut score = 0i64;
     unsafe {
-        let vk = _mm256_loadu_si256(cand.as_ptr() as *const __m256i);
-        let ones = _mm256_set1_epi16(1);
+        let vk256 = _mm256_loadu_si256(cand.as_ptr() as *const __m256i);
+        let vk512 = _mm512_broadcast_i64x4(vk256);
+        let ones512 = _mm512_set1_epi16(1);
         let n = unsolved_vecs.len();
         let vptr = unsolved_vecs.as_ptr();
         let lptr = unsolved_l1.as_ptr();
-        for i in 0..n {
-            let vt = _mm256_loadu_si256(vptr.add(i) as *const __m256i);
-            let abs_p = _mm256_abs_epi16(_mm256_sub_epi16(vt, vk));
-            let abs_m = _mm256_abs_epi16(_mm256_add_epi16(vt, vk));
-            let sp8 = _mm256_madd_epi16(abs_p, ones);
-            let sm8 = _mm256_madd_epi16(abs_m, ones);
-            let sp4 = _mm_add_epi32(_mm256_castsi256_si128(sp8), _mm256_extracti128_si256(sp8, 1));
-            let sm4 = _mm_add_epi32(_mm256_castsi256_si128(sm8), _mm256_extracti128_si256(sm8, 1));
-            let pair4 = _mm_hadd_epi32(sp4, sm4);
-            let sums = _mm_hadd_epi32(pair4, pair4);
-            let rem_p = _mm_cvtsi128_si32(sums);
-            let rem_m = _mm_extract_epi32(sums, 1);
+        let mut i = 0usize;
+
+        #[inline(always)]
+        fn accum(score: &mut i64, tl1: i32, rem_p: i32, rem_m: i32) {
             let rem_l1 = rem_p.min(rem_m);
-            let gain = *lptr.add(i) - rem_l1;
+            let gain = tl1 - rem_l1;
             if gain > 0 {
-                score += (gain as i64) * 4;
+                *score += (gain as i64) * 4;
                 if rem_l1 <= 1 {
-                    score += 60;
+                    *score += 60;
                 } else if rem_l1 == 2 {
-                    score += 20;
+                    *score += 20;
                 }
             }
+        }
+
+        // Process 2 target vectors (64 bytes) per iteration in full 512-bit ZMM registers.
+        while i + 2 <= n {
+            let vt = _mm512_loadu_si512(vptr.add(i) as *const __m512i);
+            let abs_p = _mm512_abs_epi16(_mm512_sub_epi16(vt, vk512));
+            let abs_m = _mm512_abs_epi16(_mm512_add_epi16(vt, vk512));
+            let sp = _mm512_madd_epi16(abs_p, ones512);
+            let sm = _mm512_madd_epi16(abs_m, ones512);
+            // Fast 128-bit lane reduction using shuffle+add (avoids multi-uop hadd on Zen 4).
+            let p_a = _mm512_add_epi32(sp, _mm512_shuffle_epi32(sp, 0xB1));
+            let p_b = _mm512_add_epi32(p_a, _mm512_shuffle_epi32(p_a, 0x4E));
+            let m_a = _mm512_add_epi32(sm, _mm512_shuffle_epi32(sm, 0xB1));
+            let m_b = _mm512_add_epi32(m_a, _mm512_shuffle_epi32(m_a, 0x4E));
+            let p0 = _mm512_castsi512_si256(p_b);
+            let p1 = _mm512_extracti64x4_epi64(p_b, 1);
+            let m0 = _mm512_castsi512_si256(m_b);
+            let m1 = _mm512_extracti64x4_epi64(m_b, 1);
+            let t0_p = _mm_cvtsi128_si32(_mm256_castsi256_si128(p0))
+                + _mm_cvtsi128_si32(_mm256_extracti128_si256(p0, 1));
+            let t0_m = _mm_cvtsi128_si32(_mm256_castsi256_si128(m0))
+                + _mm_cvtsi128_si32(_mm256_extracti128_si256(m0, 1));
+            let t1_p = _mm_cvtsi128_si32(_mm256_castsi256_si128(p1))
+                + _mm_cvtsi128_si32(_mm256_extracti128_si256(p1, 1));
+            let t1_m = _mm_cvtsi128_si32(_mm256_castsi256_si128(m1))
+                + _mm_cvtsi128_si32(_mm256_extracti128_si256(m1, 1));
+            accum(&mut score, *lptr.add(i), t0_p, t0_m);
+            accum(&mut score, *lptr.add(i + 1), t1_p, t1_m);
+            i += 2;
+        }
+        if i < n {
+            let ones256 = _mm256_set1_epi16(1);
+            let vt = _mm256_loadu_si256(vptr.add(i) as *const __m256i);
+            let abs_p = _mm256_abs_epi16(_mm256_sub_epi16(vt, vk256));
+            let abs_m = _mm256_abs_epi16(_mm256_add_epi16(vt, vk256));
+            let sp8 = _mm256_madd_epi16(abs_p, ones256);
+            let sm8 = _mm256_madd_epi16(abs_m, ones256);
+            let sp4 = _mm_add_epi32(_mm256_castsi256_si128(sp8), _mm256_extracti128_si256(sp8, 1));
+            let sm4 = _mm_add_epi32(_mm256_castsi256_si128(sm8), _mm256_extracti128_si256(sm8, 1));
+            let sp2 = _mm_add_epi32(sp4, _mm_shuffle_epi32(sp4, 0xB1));
+            let sp1 = _mm_add_epi32(sp2, _mm_shuffle_epi32(sp2, 0x4E));
+            let sm2 = _mm_add_epi32(sm4, _mm_shuffle_epi32(sm4, 0xB1));
+            let sm1 = _mm_add_epi32(sm2, _mm_shuffle_epi32(sm2, 0x4E));
+            accum(&mut score, *lptr.add(i), _mm_cvtsi128_si32(sp1), _mm_cvtsi128_si32(sm1));
         }
     }
     score

@@ -566,7 +566,7 @@ trait SignedBpVec: Copy + Eq + Default {
     fn sign_norm_inplace(&mut self) -> i8;
     fn add_bounded(&self, other: &Self, max_abs: i16) -> Option<Self>;
     fn sub_bounded(&self, other: &Self, max_abs: i16) -> Option<Self>;
-    fn score_unsolved(&self, unsolved_vecs: &[Self], unsolved_l1: &[i32]) -> i64;
+    fn score_unsolved(&self, unsolved_vecs: &[Self], unsolved_l1: &[i32], use_avx512: bool) -> i64;
     fn first_nz_pair(&self) -> (usize, Option<usize>);
     fn same_sign(&self, c0: usize, c1: usize) -> i8;
     fn double_unit(c0: usize) -> Self;
@@ -657,11 +657,12 @@ impl SignedBpVec for [i16; 16] {
     }
 
     #[inline(always)]
-    fn score_unsolved(&self, unsolved_vecs: &[Self], unsolved_l1: &[i32]) -> i64 {
+    fn score_unsolved(&self, unsolved_vecs: &[Self], unsolved_l1: &[i32], use_avx512: bool) -> i64 {
         #[cfg(target_arch = "x86_64")]
-        if simd::use_avx512() {
+        if use_avx512 {
             return unsafe { simd::score_signed_bp_i16_16_avx512(self, unsolved_vecs, unsolved_l1) };
         }
+        let _ = use_avx512;
         simd::score_signed_bp_i16_16_portable(self, unsolved_vecs, unsolved_l1)
     }
 
@@ -778,11 +779,12 @@ impl SignedBpVec for [i16; 32] {
     }
 
     #[inline(always)]
-    fn score_unsolved(&self, unsolved_vecs: &[Self], unsolved_l1: &[i32]) -> i64 {
+    fn score_unsolved(&self, unsolved_vecs: &[Self], unsolved_l1: &[i32], use_avx512: bool) -> i64 {
         #[cfg(target_arch = "x86_64")]
-        if simd::use_avx512() {
+        if use_avx512 {
             return unsafe { simd::score_signed_bp_i16_32_avx512(self, unsolved_vecs, unsolved_l1) };
         }
+        let _ = use_avx512;
         simd::score_signed_bp_i16_32_portable(self, unsolved_vecs, unsolved_l1)
     }
 
@@ -1019,6 +1021,7 @@ where
     };
 
     let max_gates = cutoff.min(m.saturating_mul(16).saturating_add(128));
+    let use_avx512 = simd::use_avx512();
     while !sc.unsolved_vecs.is_empty() {
         if sc.gates.len() >= max_gates {
             return Some(None);
@@ -1070,7 +1073,7 @@ where
                     if sc.base_map.contains_key(&ck, h) {
                         continue;
                     }
-                    let score = ck.score_unsolved(&sc.unsolved_vecs, &sc.unsolved_l1);
+                    let score = ck.score_unsolved(&sc.unsolved_vecs, &sc.unsolved_l1, use_avx512);
                     if score > 0 {
                         if sc.best_cands.len() < k_lim {
                             sc.best_cands.push((score, i, j, sgn, ck));
