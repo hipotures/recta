@@ -125,17 +125,17 @@ impl AmbientVec for [i16; 16] {
 
     #[inline(always)]
     fn add_checked(&self, b: &Self) -> Option<Self> {
-        simd::add_i16_16_portable(self, b)
+        simd::add_i16_portable(self, b)
     }
 
     #[inline(always)]
     fn sub_checked(&self, b: &Self) -> Option<Self> {
-        simd::sub_i16_16_portable(self, b)
+        simd::sub_i16_portable(self, b)
     }
 
     #[inline(always)]
     fn l1(&self) -> i32 {
-        simd::l1_i16_16_portable(self)
+        simd::l1_i16_portable(self)
     }
 }
 
@@ -175,17 +175,17 @@ impl AmbientVec for [i16; 32] {
 
     #[inline(always)]
     fn add_checked(&self, b: &Self) -> Option<Self> {
-        simd::add_i16_32_portable(self, b)
+        simd::add_i16_portable(self, b)
     }
 
     #[inline(always)]
     fn sub_checked(&self, b: &Self) -> Option<Self> {
-        simd::sub_i16_32_portable(self, b)
+        simd::sub_i16_portable(self, b)
     }
 
     #[inline(always)]
     fn l1(&self) -> i32 {
-        simd::l1_i16_32_portable(self)
+        simd::l1_i16_portable(self)
     }
 }
 

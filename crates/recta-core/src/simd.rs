@@ -271,128 +271,6 @@ pub unsafe fn cob_metrics_f2_avx512(rows: &[u16], m: &[u16; 16]) -> (usize, usiz
     (nnz, canon)
 }
 
-/// Compact `[i16; 16]` (32-byte) AVX-512 VL add helper with overflow guard.
-///
-/// # Safety
-/// Caller must verify `avx512f`, `avx512bw`, and `avx512vl` support at runtime.
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx512f,avx512bw,avx512vl")]
-pub unsafe fn add_i16_16_avx512(a: &[i16; 16], b: &[i16; 16]) -> Option<[i16; 16]> {
-    use core::arch::x86_64::*;
-    unsafe {
-        let va = _mm256_loadu_si256(a.as_ptr() as *const __m256i);
-        let vb = _mm256_loadu_si256(b.as_ptr() as *const __m256i);
-        let sum = _mm256_add_epi16(va, vb);
-        let sat = _mm256_adds_epi16(va, vb);
-        if _mm256_cmpeq_epi16_mask(sum, sat) != 0xFFFF {
-            return None;
-        }
-        let mut out = [0i16; 16];
-        _mm256_storeu_si256(out.as_mut_ptr() as *mut __m256i, sum);
-        Some(out)
-    }
-}
-
-/// Compact `[i16; 16]` (32-byte) AVX-512 VL sub helper with overflow guard.
-///
-/// # Safety
-/// Caller must verify `avx512f`, `avx512bw`, and `avx512vl` support at runtime.
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx512f,avx512bw,avx512vl")]
-pub unsafe fn sub_i16_16_avx512(a: &[i16; 16], b: &[i16; 16]) -> Option<[i16; 16]> {
-    use core::arch::x86_64::*;
-    unsafe {
-        let va = _mm256_loadu_si256(a.as_ptr() as *const __m256i);
-        let vb = _mm256_loadu_si256(b.as_ptr() as *const __m256i);
-        let diff = _mm256_sub_epi16(va, vb);
-        let sat = _mm256_subs_epi16(va, vb);
-        if _mm256_cmpeq_epi16_mask(diff, sat) != 0xFFFF {
-            return None;
-        }
-        let mut out = [0i16; 16];
-        _mm256_storeu_si256(out.as_mut_ptr() as *mut __m256i, diff);
-        Some(out)
-    }
-}
-
-/// Compact `[i16; 16]` (32-byte) AVX-512 VL L1-norm helper.
-///
-/// # Safety
-/// Caller must verify `avx512f`, `avx512bw`, and `avx512vl` support at runtime.
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx512f,avx512bw,avx512vl")]
-pub unsafe fn l1_i16_16_avx512(a: &[i16; 16]) -> i32 {
-    use core::arch::x86_64::*;
-    unsafe {
-        let va = _mm256_loadu_si256(a.as_ptr() as *const __m256i);
-        let abs = _mm256_abs_epi16(va);
-        let mut buf = [0i16; 16];
-        _mm256_storeu_si256(buf.as_mut_ptr() as *mut __m256i, abs);
-        buf.iter().map(|&x| x as i32).sum()
-    }
-}
-
-/// Compact `[i16; 32]` (64-byte ZMM) AVX-512 add helper with overflow guard.
-///
-/// # Safety
-/// Caller must verify `avx512f` and `avx512bw` support at runtime.
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx512f,avx512bw")]
-pub unsafe fn add_i16_32_avx512(a: &[i16; 32], b: &[i16; 32]) -> Option<[i16; 32]> {
-    use core::arch::x86_64::*;
-    unsafe {
-        let va = _mm512_loadu_si512(a.as_ptr() as *const __m512i);
-        let vb = _mm512_loadu_si512(b.as_ptr() as *const __m512i);
-        let sum = _mm512_add_epi16(va, vb);
-        let sat = _mm512_adds_epi16(va, vb);
-        if _mm512_cmpeq_epi16_mask(sum, sat) != u32::MAX {
-            return None;
-        }
-        let mut out = [0i16; 32];
-        _mm512_storeu_si512(out.as_mut_ptr() as *mut __m512i, sum);
-        Some(out)
-    }
-}
-
-/// Compact `[i16; 32]` (64-byte ZMM) AVX-512 sub helper with overflow guard.
-///
-/// # Safety
-/// Caller must verify `avx512f` and `avx512bw` support at runtime.
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx512f,avx512bw")]
-pub unsafe fn sub_i16_32_avx512(a: &[i16; 32], b: &[i16; 32]) -> Option<[i16; 32]> {
-    use core::arch::x86_64::*;
-    unsafe {
-        let va = _mm512_loadu_si512(a.as_ptr() as *const __m512i);
-        let vb = _mm512_loadu_si512(b.as_ptr() as *const __m512i);
-        let diff = _mm512_sub_epi16(va, vb);
-        let sat = _mm512_subs_epi16(va, vb);
-        if _mm512_cmpeq_epi16_mask(diff, sat) != u32::MAX {
-            return None;
-        }
-        let mut out = [0i16; 32];
-        _mm512_storeu_si512(out.as_mut_ptr() as *mut __m512i, diff);
-        Some(out)
-    }
-}
-
-/// Compact `[i16; 32]` (64-byte ZMM) AVX-512 L1-norm helper.
-///
-/// # Safety
-/// Caller must verify `avx512f` and `avx512bw` support at runtime.
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx512f,avx512bw")]
-pub unsafe fn l1_i16_32_avx512(a: &[i16; 32]) -> i32 {
-    use core::arch::x86_64::*;
-    unsafe {
-        let va = _mm512_loadu_si512(a.as_ptr() as *const __m512i);
-        let abs = _mm512_abs_epi16(va);
-        let ones = _mm512_set1_epi16(1);
-        let s16 = _mm512_madd_epi16(abs, ones);
-        _mm512_reduce_add_epi32(s16)
-    }
-}
-
 /// Vectorized signed-BP L1-drop candidate scoring for compact `[i16; 16]` vectors
 /// streamed sequentially over packed unsolved target vectors.
 ///
@@ -521,27 +399,29 @@ pub unsafe fn score_signed_bp_i16_32_avx512(
     score
 }
 
-/// Sign-normalized `a + b` / `a - b` for `[i16; 16]` with overflow guard.
+/// Overflow-checked portable `a + b` for fixed-width `[i16; N]` vectors.
 #[inline(always)]
-pub fn add_i16_16_portable(a: &[i16; 16], b: &[i16; 16]) -> Option<[i16; 16]> {
-    let mut out = [0i16; 16];
-    for c in 0..16 {
+pub fn add_i16_portable<const N: usize>(a: &[i16; N], b: &[i16; N]) -> Option<[i16; N]> {
+    let mut out = [0i16; N];
+    for c in 0..N {
         out[c] = a[c].checked_add(b[c])?;
     }
     Some(out)
 }
 
+/// Overflow-checked portable `a - b` for fixed-width `[i16; N]` vectors.
 #[inline(always)]
-pub fn sub_i16_16_portable(a: &[i16; 16], b: &[i16; 16]) -> Option<[i16; 16]> {
-    let mut out = [0i16; 16];
-    for c in 0..16 {
+pub fn sub_i16_portable<const N: usize>(a: &[i16; N], b: &[i16; N]) -> Option<[i16; N]> {
+    let mut out = [0i16; N];
+    for c in 0..N {
         out[c] = a[c].checked_sub(b[c])?;
     }
     Some(out)
 }
 
+/// Portable L1 norm for fixed-width `[i16; N]` vectors.
 #[inline(always)]
-pub fn l1_i16_16_portable(a: &[i16; 16]) -> i32 {
+pub fn l1_i16_portable<const N: usize>(a: &[i16; N]) -> i32 {
     let mut s = 0i32;
     for &x in a {
         s += (x as i32).abs();
@@ -549,17 +429,18 @@ pub fn l1_i16_16_portable(a: &[i16; 16]) -> i32 {
     s
 }
 
+/// Portable signed-BP L1-drop candidate scoring for fixed-width `[i16; N]` vectors.
 #[inline(always)]
-pub fn score_signed_bp_i16_16_portable(
-    cand: &[i16; 16],
-    unsolved_vecs: &[[i16; 16]],
+pub fn score_signed_bp_portable<const N: usize>(
+    cand: &[i16; N],
+    unsolved_vecs: &[[i16; N]],
     unsolved_l1: &[i32],
 ) -> i64 {
     let mut score = 0i64;
     for (tr, &tl1) in unsolved_vecs.iter().zip(unsolved_l1.iter()) {
         let mut rp = 0i32;
         let mut rm = 0i32;
-        for c in 0..16 {
+        for c in 0..N {
             let tc = tr[c] as i32;
             let kc = cand[c] as i32;
             rp += (tc - kc).abs();
@@ -577,63 +458,6 @@ pub fn score_signed_bp_i16_16_portable(
         }
     }
     score
-}
-
-#[inline(always)]
-pub fn score_signed_bp_i16_32_portable(
-    cand: &[i16; 32],
-    unsolved_vecs: &[[i16; 32]],
-    unsolved_l1: &[i32],
-) -> i64 {
-    let mut score = 0i64;
-    for (tr, &tl1) in unsolved_vecs.iter().zip(unsolved_l1.iter()) {
-        let mut rp = 0i32;
-        let mut rm = 0i32;
-        for c in 0..32 {
-            let tc = tr[c] as i32;
-            let kc = cand[c] as i32;
-            rp += (tc - kc).abs();
-            rm += (tc + kc).abs();
-        }
-        let rem_l1 = rp.min(rm);
-        let gain = tl1 - rem_l1;
-        if gain > 0 {
-            score += (gain as i64) * 4;
-            if rem_l1 <= 1 {
-                score += 60;
-            } else if rem_l1 == 2 {
-                score += 20;
-            }
-        }
-    }
-    score
-}
-
-#[inline(always)]
-pub fn l1_i16_32_portable(a: &[i16; 32]) -> i32 {
-    let mut s = 0i32;
-    for &x in a {
-        s += (x as i32).abs();
-    }
-    s
-}
-
-#[inline(always)]
-pub fn add_i16_32_portable(a: &[i16; 32], b: &[i16; 32]) -> Option<[i16; 32]> {
-    let mut out = [0i16; 32];
-    for c in 0..32 {
-        out[c] = a[c].checked_add(b[c])?;
-    }
-    Some(out)
-}
-
-#[inline(always)]
-pub fn sub_i16_32_portable(a: &[i16; 32], b: &[i16; 32]) -> Option<[i16; 32]> {
-    let mut out = [0i16; 32];
-    for c in 0..32 {
-        out[c] = a[c].checked_sub(b[c])?;
-    }
-    Some(out)
 }
 
 #[cfg(test)]
@@ -701,38 +525,32 @@ mod tests {
     }
 
     #[test]
-    fn avx512_i16_scoring_and_ops_match_portable() {
+    fn avx512_i16_scoring_matches_portable() {
         if !use_avx512() {
             return;
         }
         let mut rng = Rng::from_seed(12345);
-        let mut t16 = Vec::new();
-        let mut l16 = Vec::new();
-        for _ in 0..48 {
-            let mut v = [0i16; 16];
-            for x in &mut v {
-                *x = rng.gen_range_usize(17) as i16 - 8;
+        // Include both even (48) and odd (47) counts to exercise the scalar/256b tail path.
+        for count in [48usize, 47] {
+            let mut t16 = Vec::new();
+            let mut l16 = Vec::new();
+            for _ in 0..count {
+                let mut v = [0i16; 16];
+                for x in &mut v {
+                    *x = rng.gen_range_usize(17) as i16 - 8;
+                }
+                l16.push(l1_i16_portable(&v));
+                t16.push(v);
             }
-            l16.push(l1_i16_16_portable(&v));
-            assert_eq!(l1_i16_16_portable(&v), unsafe { l1_i16_16_avx512(&v) });
-            t16.push(v);
+            let mut c16 = [0i16; 16];
+            for x in &mut c16 {
+                *x = rng.gen_range_usize(9) as i16 - 4;
+            }
+            assert_eq!(
+                score_signed_bp_portable(&c16, &t16, &l16),
+                unsafe { score_signed_bp_i16_16_avx512(&c16, &t16, &l16) }
+            );
         }
-        let mut c16 = [0i16; 16];
-        for x in &mut c16 {
-            *x = rng.gen_range_usize(9) as i16 - 4;
-        }
-        assert_eq!(
-            add_i16_16_portable(&t16[0], &c16),
-            unsafe { add_i16_16_avx512(&t16[0], &c16) }
-        );
-        assert_eq!(
-            sub_i16_16_portable(&t16[0], &c16),
-            unsafe { sub_i16_16_avx512(&t16[0], &c16) }
-        );
-        assert_eq!(
-            score_signed_bp_i16_16_portable(&c16, &t16, &l16),
-            unsafe { score_signed_bp_i16_16_avx512(&c16, &t16, &l16) }
-        );
 
         let mut t32 = Vec::new();
         let mut l32 = Vec::new();
@@ -741,8 +559,7 @@ mod tests {
             for x in &mut v {
                 *x = rng.gen_range_usize(17) as i16 - 8;
             }
-            l32.push(l1_i16_32_portable(&v));
-            assert_eq!(l1_i16_32_portable(&v), unsafe { l1_i16_32_avx512(&v) });
+            l32.push(l1_i16_portable(&v));
             t32.push(v);
         }
         let mut c32 = [0i16; 32];
@@ -750,15 +567,7 @@ mod tests {
             *x = rng.gen_range_usize(9) as i16 - 4;
         }
         assert_eq!(
-            add_i16_32_portable(&t32[0], &c32),
-            unsafe { add_i16_32_avx512(&t32[0], &c32) }
-        );
-        assert_eq!(
-            sub_i16_32_portable(&t32[0], &c32),
-            unsafe { sub_i16_32_avx512(&t32[0], &c32) }
-        );
-        assert_eq!(
-            score_signed_bp_i16_32_portable(&c32, &t32, &l32),
+            score_signed_bp_portable(&c32, &t32, &l32),
             unsafe { score_signed_bp_i16_32_avx512(&c32, &t32, &l32) }
         );
     }

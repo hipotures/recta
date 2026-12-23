@@ -571,10 +571,13 @@ trait SignedBpVec: Copy + Eq + Default {
     fn double_unit(c0: usize) -> Self;
 }
 
-impl SignedBpVec for [i16; 16] {
+impl<const N: usize> SignedBpVec for [i16; N]
+where
+    Self: SignedBpSpec + Default,
+{
     #[inline(always)]
     fn from_slice(src: &[i64]) -> Option<Self> {
-        let mut out = [0i16; 16];
+        let mut out = [0i16; N];
         for (i, &v) in src.iter().enumerate() {
             if v.abs() > 4096 {
                 return None;
@@ -586,19 +589,19 @@ impl SignedBpVec for [i16; 16] {
 
     #[inline(always)]
     fn unit(j: usize) -> Self {
-        let mut out = [0i16; 16];
+        let mut out = [0i16; N];
         out[j] = 1;
         out
     }
 
     #[inline(always)]
     fn hash_fast(&self) -> u64 {
-        hash_i16_16(self)
+        <Self as SignedBpSpec>::hash_spec(self)
     }
 
     #[inline(always)]
     fn l1(&self) -> i32 {
-        simd::l1_i16_16_portable(self)
+        simd::l1_i16_portable(self)
     }
 
     #[inline(always)]
@@ -631,8 +634,8 @@ impl SignedBpVec for [i16; 16] {
 
     #[inline(always)]
     fn add_bounded(&self, other: &Self, max_abs: i16) -> Option<Self> {
-        let mut out = [0i16; 16];
-        for c in 0..16 {
+        let mut out = [0i16; N];
+        for c in 0..N {
             let v = self[c] + other[c];
             if v.abs() > max_abs {
                 return None;
@@ -644,8 +647,8 @@ impl SignedBpVec for [i16; 16] {
 
     #[inline(always)]
     fn sub_bounded(&self, other: &Self, max_abs: i16) -> Option<Self> {
-        let mut out = [0i16; 16];
-        for c in 0..16 {
+        let mut out = [0i16; N];
+        for c in 0..N {
             let v = self[c] - other[c];
             if v.abs() > max_abs {
                 return None;
@@ -657,12 +660,7 @@ impl SignedBpVec for [i16; 16] {
 
     #[inline(always)]
     fn score_unsolved(&self, unsolved_vecs: &[Self], unsolved_l1: &[i32], use_avx512: bool) -> i64 {
-        #[cfg(target_arch = "x86_64")]
-        if use_avx512 {
-            return unsafe { simd::score_signed_bp_i16_16_avx512(self, unsolved_vecs, unsolved_l1) };
-        }
-        let _ = use_avx512;
-        simd::score_signed_bp_i16_16_portable(self, unsolved_vecs, unsolved_l1)
+        <Self as SignedBpSpec>::score_spec(self, unsolved_vecs, unsolved_l1, use_avx512)
     }
 
     #[inline(always)]
@@ -687,131 +685,48 @@ impl SignedBpVec for [i16; 16] {
 
     #[inline(always)]
     fn double_unit(c0: usize) -> Self {
-        let mut out = [0i16; 16];
+        let mut out = [0i16; N];
         out[c0] = 2;
         out
     }
 }
 
-impl SignedBpVec for [i16; 32] {
+trait SignedBpSpec: Sized {
+    fn hash_spec(&self) -> u64;
+    fn score_spec(&self, unsolved_vecs: &[Self], unsolved_l1: &[i32], use_avx512: bool) -> i64;
+}
+
+impl SignedBpSpec for [i16; 16] {
     #[inline(always)]
-    fn from_slice(src: &[i64]) -> Option<Self> {
-        let mut out = [0i16; 32];
-        for (i, &v) in src.iter().enumerate() {
-            if v.abs() > 4096 {
-                return None;
-            }
-            out[i] = v as i16;
+    fn hash_spec(&self) -> u64 {
+        hash_i16_16(self)
+    }
+
+    #[inline(always)]
+    fn score_spec(&self, unsolved_vecs: &[Self], unsolved_l1: &[i32], use_avx512: bool) -> i64 {
+        #[cfg(target_arch = "x86_64")]
+        if use_avx512 {
+            return unsafe { simd::score_signed_bp_i16_16_avx512(self, unsolved_vecs, unsolved_l1) };
         }
-        Some(out)
+        let _ = use_avx512;
+        simd::score_signed_bp_portable(self, unsolved_vecs, unsolved_l1)
     }
+}
 
+impl SignedBpSpec for [i16; 32] {
     #[inline(always)]
-    fn unit(j: usize) -> Self {
-        let mut out = [0i16; 32];
-        out[j] = 1;
-        out
-    }
-
-    #[inline(always)]
-    fn hash_fast(&self) -> u64 {
+    fn hash_spec(&self) -> u64 {
         hash_i16_32(self)
     }
 
     #[inline(always)]
-    fn l1(&self) -> i32 {
-        simd::l1_i16_32_portable(self)
-    }
-
-    #[inline(always)]
-    fn max_abs_lane(&self) -> i16 {
-        let mut m = 0i16;
-        for &x in self {
-            let a = x.abs();
-            if a > m {
-                m = a;
-            }
-        }
-        m
-    }
-
-    #[inline(always)]
-    fn sign_norm_inplace(&mut self) -> i8 {
-        for &x in self.iter() {
-            if x != 0 {
-                if x > 0 {
-                    return 1;
-                }
-                for v in self.iter_mut() {
-                    *v = -*v;
-                }
-                return -1;
-            }
-        }
-        0
-    }
-
-    #[inline(always)]
-    fn add_bounded(&self, other: &Self, max_abs: i16) -> Option<Self> {
-        let mut out = [0i16; 32];
-        for c in 0..32 {
-            let v = self[c] + other[c];
-            if v.abs() > max_abs {
-                return None;
-            }
-            out[c] = v;
-        }
-        Some(out)
-    }
-
-    #[inline(always)]
-    fn sub_bounded(&self, other: &Self, max_abs: i16) -> Option<Self> {
-        let mut out = [0i16; 32];
-        for c in 0..32 {
-            let v = self[c] - other[c];
-            if v.abs() > max_abs {
-                return None;
-            }
-            out[c] = v;
-        }
-        Some(out)
-    }
-
-    #[inline(always)]
-    fn score_unsolved(&self, unsolved_vecs: &[Self], unsolved_l1: &[i32], use_avx512: bool) -> i64 {
+    fn score_spec(&self, unsolved_vecs: &[Self], unsolved_l1: &[i32], use_avx512: bool) -> i64 {
         #[cfg(target_arch = "x86_64")]
         if use_avx512 {
             return unsafe { simd::score_signed_bp_i16_32_avx512(self, unsolved_vecs, unsolved_l1) };
         }
         let _ = use_avx512;
-        simd::score_signed_bp_i16_32_portable(self, unsolved_vecs, unsolved_l1)
-    }
-
-    #[inline(always)]
-    fn first_nz_pair(&self) -> (usize, Option<usize>) {
-        let mut first = usize::MAX;
-        for (c, &v) in self.iter().enumerate() {
-            if v != 0 {
-                if first == usize::MAX {
-                    first = c;
-                } else {
-                    return (first, Some(c));
-                }
-            }
-        }
-        (first, None)
-    }
-
-    #[inline(always)]
-    fn same_sign(&self, c0: usize, c1: usize) -> i8 {
-        if (self[c0] > 0) == (self[c1] > 0) { 1 } else { -1 }
-    }
-
-    #[inline(always)]
-    fn double_unit(c0: usize) -> Self {
-        let mut out = [0i16; 32];
-        out[c0] = 2;
-        out
+        simd::score_signed_bp_portable(self, unsolved_vecs, unsolved_l1)
     }
 }
 

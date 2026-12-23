@@ -12,21 +12,6 @@ pub fn mix64(mut x: u64) -> u64 {
 }
 
 #[inline(always)]
-pub fn hash_pair_sign(a: usize, b: usize, sign: i8) -> u64 {
-    let k = ((a as u64) << 21) ^ ((b as u64) << 1) ^ (if sign < 0 { 1 } else { 0 });
-    mix64(k)
-}
-
-#[inline(always)]
-pub fn hash_i64_slice(slice: &[i64]) -> u64 {
-    let mut h = 0x9E37_79B9_7F4A_7C15u64;
-    for &v in slice {
-        h = mix64(h ^ (v as u64).wrapping_add(0x517C_C1B7_2722_0A95));
-    }
-    h
-}
-
-#[inline(always)]
 pub fn hash_i16_16(v: &[i16; 16]) -> u64 {
     unsafe {
         let p = v.as_ptr() as *const u64;
