@@ -8,10 +8,13 @@ use crate::backend::{KernelBounds, ResourceLimitNotice};
 use crate::circuit::F2Circuit;
 use crate::format::SmsMatrix;
 use crate::rng::Rng;
+use crate::synth_q::OptProgress;
 use crate::topology::{PinMode, pin_current_thread, worker_pin_list};
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::thread;
+use std::time::Instant;
 
 #[derive(Clone, Debug)]
 pub struct BpConfig {
@@ -366,17 +369,60 @@ pub fn bp_once_f2(n_in: usize, targets: &[u64], cfg: &BpConfig, rng: &mut Rng) -
 }
 
 pub fn bp_optimize_f2(n_in: usize, targets: &[u64], cfg: &BpConfig) -> F2Circuit {
+    bp_optimize_f2_with_progress(n_in, targets, cfg, "f2-bp", Instant::now(), &mut |_| {})
+}
+
+pub fn bp_optimize_f2_with_progress(
+    n_in: usize,
+    targets: &[u64],
+    cfg: &BpConfig,
+    phase: &'static str,
+    start_time: Instant,
+    on_progress: &mut (dyn FnMut(&OptProgress) + Send),
+) -> F2Circuit {
+    const MIN_EMIT_MS: u64 = 250;
+    const HEARTBEAT_MS: u64 = 2_000;
+
     if n_in > KernelBounds::BP_F2_EXACT_MAX_INPUTS {
-        return greedy_xor_f2(n_in, targets, cfg.runs, cfg.seed);
+        return greedy_xor_f2_with_progress(
+            n_in,
+            targets,
+            cfg.runs,
+            cfg.seed,
+            "f2-greedy",
+            start_time,
+            on_progress,
+        );
     }
     let threads = cfg.threads.max(1).min(cfg.runs.max(1));
     let runs = cfg.runs.max(1);
     let next = AtomicUsize::new(0);
+    let done = AtomicUsize::new(0);
+    let best_gates = AtomicUsize::new(usize::MAX);
+    let last_hb_ms = AtomicU64::new(0);
     let pins = worker_pin_list(cfg.pin, threads, 1usize << n_in);
+
+    struct ProgressState<'a> {
+        cb: &'a mut (dyn FnMut(&OptProgress) + Send),
+        best: usize,
+        last_emit_ms: u64,
+        emitted_any: bool,
+    }
+    let progress = Mutex::new(ProgressState {
+        cb: on_progress,
+        best: usize::MAX,
+        last_emit_ms: 0,
+        emitted_any: false,
+    });
+
     let results: Vec<F2Circuit> = thread::scope(|scope| {
         let mut handles = Vec::with_capacity(threads);
         for tid in 0..threads {
             let next = &next;
+            let done = &done;
+            let best_gates = &best_gates;
+            let last_hb_ms = &last_hb_ms;
+            let progress = &progress;
             let pin_cpu = pins[tid];
             handles.push(scope.spawn(move || {
                 if let Some(cpu) = pin_cpu {
@@ -396,8 +442,64 @@ pub fn bp_optimize_f2(n_in: usize, targets: &[u64], cfg: &BpConfig) -> F2Circuit
                         BpConfig { runs: 1, ..*cfg }
                     };
                     let c = bp_once_f2_with_scratch(n_in, targets, &run_cfg, &mut rng, &mut sc);
-                    if best.as_ref().is_none_or(|b| c.gate_count() < b.gate_count()) {
+                    let gc = c.gate_count();
+                    let done_now = done.fetch_add(1, Ordering::Relaxed) + 1;
+                    if best.as_ref().is_none_or(|b| gc < b.gate_count()) {
                         best = Some(c);
+                        let prev = best_gates.fetch_min(gc, Ordering::Relaxed);
+                        if gc < prev {
+                            let elapsed = start_time.elapsed();
+                            let now_ms = elapsed.as_millis() as u64;
+                            if let Ok(mut ps) = progress.lock()
+                                && gc < ps.best
+                            {
+                                ps.best = gc;
+                                if !ps.emitted_any || now_ms.saturating_sub(ps.last_emit_ms) >= MIN_EMIT_MS {
+                                    ps.emitted_any = true;
+                                    ps.last_emit_ms = now_ms;
+                                    (ps.cb)(&OptProgress {
+                                        status: "running",
+                                        phase,
+                                        elapsed_s: elapsed.as_secs_f64(),
+                                        trials_done: done_now,
+                                        trials_per_phase: runs,
+                                        best_total: gc,
+                                        best_adds: gc,
+                                        best_shifts: 0,
+                                        best_scalings: 0,
+                                        best_unary_neg: 0,
+                                    });
+                                }
+                            }
+                        }
+                    } else if tid == 0 {
+                        let elapsed = start_time.elapsed();
+                        let now_ms = elapsed.as_millis() as u64;
+                        let prev_hb = last_hb_ms.load(Ordering::Relaxed);
+                        if now_ms.saturating_sub(prev_hb) >= HEARTBEAT_MS
+                            && last_hb_ms
+                                .compare_exchange(prev_hb, now_ms, Ordering::Relaxed, Ordering::Relaxed)
+                                .is_ok()
+                            && let Ok(mut ps) = progress.lock()
+                            && ps.best < usize::MAX
+                            && now_ms.saturating_sub(ps.last_emit_ms) >= MIN_EMIT_MS
+                        {
+                            ps.emitted_any = true;
+                            ps.last_emit_ms = now_ms;
+                            let b = ps.best;
+                            (ps.cb)(&OptProgress {
+                                status: "running",
+                                phase,
+                                elapsed_s: elapsed.as_secs_f64(),
+                                trials_done: done_now,
+                                trials_per_phase: runs,
+                                best_total: b,
+                                best_adds: b,
+                                best_shifts: 0,
+                                best_scalings: 0,
+                                best_unary_neg: 0,
+                            });
+                        }
                     }
                 }
                 best
@@ -408,13 +510,42 @@ pub fn bp_optimize_f2(n_in: usize, targets: &[u64], cfg: &BpConfig) -> F2Circuit
             .filter_map(|h| h.join().unwrap())
             .collect()
     });
-    results.into_iter().min_by_key(F2Circuit::gate_count).unwrap()
+    let best = results.into_iter().min_by_key(F2Circuit::gate_count).unwrap();
+    let gc = best.gate_count();
+    on_progress(&OptProgress {
+        status: "running",
+        phase,
+        elapsed_s: start_time.elapsed().as_secs_f64(),
+        trials_done: runs,
+        trials_per_phase: runs,
+        best_total: gc,
+        best_adds: gc,
+        best_shifts: 0,
+        best_scalings: 0,
+        best_unary_neg: 0,
+    });
+    best
 }
 
 /// Fast greedy-intersection XOR-SLP optimizer for `n_in <= 64`.
 pub fn greedy_xor_f2(n_in: usize, targets: &[u64], runs: usize, seed: u64) -> F2Circuit {
+    greedy_xor_f2_with_progress(n_in, targets, runs, seed, "f2-greedy", Instant::now(), &mut |_| {})
+}
+
+pub fn greedy_xor_f2_with_progress(
+    n_in: usize,
+    targets: &[u64],
+    runs: usize,
+    seed: u64,
+    phase: &'static str,
+    start_time: Instant,
+    on_progress: &mut dyn FnMut(&OptProgress),
+) -> F2Circuit {
+    const MIN_EMIT_MS: u64 = 250;
+    let total_runs = runs.max(1);
+    let mut last_emit_ms = 0u64;
     let mut best: Option<F2Circuit> = None;
-    for run in 0..runs.max(1) {
+    for run in 0..total_runs {
         let mut rng = Rng::stream(seed, 0, run as u64);
         let mut gates: Vec<(usize, usize)> = Vec::new();
         let mut uniq: Vec<u64> = Vec::new();
@@ -507,18 +638,65 @@ pub fn greedy_xor_f2(n_in: usize, targets: &[u64], runs: usize, seed: u64) -> F2
             .map(|&t| if t == 0 { None } else { sig_map.get(&t).copied() })
             .collect();
         let circ = F2Circuit { n_in, gates, outputs }.prune();
-        if best.as_ref().is_none_or(|b| circ.gate_count() < b.gate_count()) {
+        let gc = circ.gate_count();
+        if best.as_ref().is_none_or(|b| gc < b.gate_count()) {
+            let first = best.is_none();
             best = Some(circ);
+            let elapsed = start_time.elapsed();
+            let now_ms = elapsed.as_millis() as u64;
+            if first || now_ms.saturating_sub(last_emit_ms) >= MIN_EMIT_MS {
+                last_emit_ms = now_ms;
+                on_progress(&OptProgress {
+                    status: "running",
+                    phase,
+                    elapsed_s: elapsed.as_secs_f64(),
+                    trials_done: run + 1,
+                    trials_per_phase: total_runs,
+                    best_total: gc,
+                    best_adds: gc,
+                    best_shifts: 0,
+                    best_scalings: 0,
+                    best_unary_neg: 0,
+                });
+            }
         }
     }
-    best.expect("greedy_xor_f2 must produce a valid circuit")
+    let best = best.expect("greedy_xor_f2 must produce a valid circuit");
+    let gc = best.gate_count();
+    on_progress(&OptProgress {
+        status: "running",
+        phase,
+        elapsed_s: start_time.elapsed().as_secs_f64(),
+        trials_done: total_runs,
+        trials_per_phase: total_runs,
+        best_total: gc,
+        best_adds: gc,
+        best_shifts: 0,
+        best_scalings: 0,
+        best_unary_neg: 0,
+    });
+    best
 }
 
 /// General portable XOR-SLP synthesizer for arbitrary dimensions (`n_in` may exceed 64).
 pub fn synthesize_f2_matrix(mat: &SmsMatrix, cfg: &BpConfig) -> (F2Circuit, Option<ResourceLimitNotice>) {
+    synthesize_f2_matrix_with_progress(mat, cfg, "f2-bp", Instant::now(), |_| {})
+}
+
+/// Same as [`synthesize_f2_matrix`], emitting coarse-grained [`OptProgress`] checkpoints.
+pub fn synthesize_f2_matrix_with_progress(
+    mat: &SmsMatrix,
+    cfg: &BpConfig,
+    phase: &'static str,
+    start_time: Instant,
+    mut on_progress: impl FnMut(&OptProgress) + Send,
+) -> (F2Circuit, Option<ResourceLimitNotice>) {
     if mat.cols <= KernelBounds::BP_F2_EXACT_MAX_INPUTS {
         let rows = mat.to_f2_rows().expect("F2 matrix conversion");
-        return (bp_optimize_f2(mat.cols, &rows, cfg), None);
+        return (
+            bp_optimize_f2_with_progress(mat.cols, &rows, cfg, phase, start_time, &mut on_progress),
+            None,
+        );
     }
     if mat.cols <= 64 {
         let rows = mat.to_f2_rows().expect("F2 matrix conversion");
@@ -531,7 +709,18 @@ pub fn synthesize_f2_matrix(mat: &SmsMatrix, cfg: &BpConfig) -> (F2Circuit, Opti
             ),
             fallback: "using portable greedy-XOR intersection solver",
         };
-        return (greedy_xor_f2(mat.cols, &rows, cfg.runs, cfg.seed), Some(notice));
+        return (
+            greedy_xor_f2_with_progress(
+                mat.cols,
+                &rows,
+                cfg.runs,
+                cfg.seed,
+                phase,
+                start_time,
+                &mut on_progress,
+            ),
+            Some(notice),
+        );
     }
     let notice = ResourceLimitNotice {
         kernel: "bp_f2_u64_bitmask",
@@ -539,14 +728,40 @@ pub fn synthesize_f2_matrix(mat: &SmsMatrix, cfg: &BpConfig) -> (F2Circuit, Opti
         fallback: "using general portable wide-vector greedy-XOR solver",
     };
     let rows = mat.to_f2_wide_rows().expect("F2 wide matrix conversion");
-    (greedy_xor_f2_wide(mat.cols, &rows, cfg.runs, cfg.seed), Some(notice))
+    (
+        greedy_xor_f2_wide_with_progress(
+            mat.cols,
+            &rows,
+            cfg.runs,
+            cfg.seed,
+            phase,
+            start_time,
+            &mut on_progress,
+        ),
+        Some(notice),
+    )
 }
 
 pub fn greedy_xor_f2_wide(n_in: usize, targets: &[Vec<u64>], runs: usize, seed: u64) -> F2Circuit {
+    greedy_xor_f2_wide_with_progress(n_in, targets, runs, seed, "f2-wide", Instant::now(), &mut |_| {})
+}
+
+pub fn greedy_xor_f2_wide_with_progress(
+    n_in: usize,
+    targets: &[Vec<u64>],
+    runs: usize,
+    seed: u64,
+    phase: &'static str,
+    start_time: Instant,
+    on_progress: &mut dyn FnMut(&OptProgress),
+) -> F2Circuit {
+    const MIN_EMIT_MS: u64 = 250;
+    let total_runs = runs.max(1);
+    let mut last_emit_ms = 0u64;
     let words = n_in.div_ceil(64);
     let zero = vec![0u64; words];
     let mut best: Option<F2Circuit> = None;
-    for run in 0..runs.max(1) {
+    for run in 0..total_runs {
         let mut rng = Rng::stream(seed, 0, run as u64);
         let mut gates: Vec<(usize, usize)> = Vec::new();
         let mut cur: Vec<Vec<usize>> = Vec::with_capacity(targets.len());
@@ -639,11 +854,44 @@ pub fn greedy_xor_f2_wide(n_in: usize, targets: &[Vec<u64>], runs: usize, seed: 
             .map(|t| if t == &zero { None } else { sig_map.get(t).copied() })
             .collect();
         let circ = F2Circuit { n_in, gates, outputs }.prune();
-        if best.as_ref().is_none_or(|b| circ.gate_count() < b.gate_count()) {
+        let gc = circ.gate_count();
+        if best.as_ref().is_none_or(|b| gc < b.gate_count()) {
+            let first = best.is_none();
             best = Some(circ);
+            let elapsed = start_time.elapsed();
+            let now_ms = elapsed.as_millis() as u64;
+            if first || now_ms.saturating_sub(last_emit_ms) >= MIN_EMIT_MS {
+                last_emit_ms = now_ms;
+                on_progress(&OptProgress {
+                    status: "running",
+                    phase,
+                    elapsed_s: elapsed.as_secs_f64(),
+                    trials_done: run + 1,
+                    trials_per_phase: total_runs,
+                    best_total: gc,
+                    best_adds: gc,
+                    best_shifts: 0,
+                    best_scalings: 0,
+                    best_unary_neg: 0,
+                });
+            }
         }
     }
-    best.expect("greedy_xor_f2_wide must produce a valid circuit")
+    let best = best.expect("greedy_xor_f2_wide must produce a valid circuit");
+    let gc = best.gate_count();
+    on_progress(&OptProgress {
+        status: "running",
+        phase,
+        elapsed_s: start_time.elapsed().as_secs_f64(),
+        trials_done: total_runs,
+        trials_per_phase: total_runs,
+        best_total: gc,
+        best_adds: gc,
+        best_shifts: 0,
+        best_scalings: 0,
+        best_unary_neg: 0,
+    });
+    best
 }
 
 #[cfg(test)]

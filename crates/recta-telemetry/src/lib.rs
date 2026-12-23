@@ -213,6 +213,23 @@ pub struct CobQSample {
     pub ring_label: String,
 }
 
+#[derive(Clone, Debug)]
+pub struct OptSample {
+    pub status: &'static str,
+    pub phase: &'static str,
+    pub elapsed_s: f64,
+    pub trials_done: usize,
+    pub trials_per_phase: usize,
+    pub best_total: usize,
+    pub best_adds: usize,
+    pub best_shifts: usize,
+    pub best_scalings: usize,
+    pub best_unary_neg: usize,
+    pub ring_label: String,
+    pub shape_label: String,
+    pub verified: bool,
+}
+
 /// Modular telemetry sink boundary. Zero allocations when disabled (`NoopSink`).
 pub trait TelemetrySink: Send {
     fn experiment_id(&self) -> Option<&str> {
@@ -220,6 +237,7 @@ pub trait TelemetrySink: Send {
     }
     fn emit_cob_f2(&mut self, _sample: &CobF2Sample) {}
     fn emit_cob_q(&mut self, _sample: &CobQSample) {}
+    fn emit_opt(&mut self, _sample: &OptSample) {}
     fn finish(&mut self, _status: &str) {}
 }
 
@@ -471,6 +489,185 @@ pub fn cob_q_definition(
     })
 }
 
+/// Build a canonical Visualis v1 definition for `recta opt`.
+pub fn opt_definition(
+    experiment_id: &str,
+    title: &str,
+    ring: &str,
+    shape: &str,
+    trials_per_phase: usize,
+    source: &str,
+) -> Value {
+    let num = |id: &str, label: &str, unit: &str, nullable: bool, precision: u64| {
+        json!({"id": id, "type": "number", "label": label, "unit": unit, "nullable": nullable, "precision": precision})
+    };
+    let int_dim = |id: &str, label: &str, min: u64| {
+        json!({"id": id, "type": "integer", "domain": "discrete", "min": min, "quantization": 1, "label": label})
+    };
+    let mut def = json!({
+        "protocol_version": 1,
+        "experiment_id": experiment_id,
+        "version": 1,
+        "title": title,
+        "description": format!("recta SLP optimization ({ring}, shape={shape}, trials/phase={trials_per_phase}) on {source}. Final counts verified exactly against the input matrix."),
+        "datasets": [
+            {
+                "id": "opt-progress-v1",
+                "mode": "append",
+                "dimensions": [
+                    {"id": "time", "type": "time", "domain": "temporal"},
+                    num("elapsed_s", "Elapsed", "s", false, 3),
+                    {"id": "phase", "type": "string", "domain": "categorical", "label": "Phase"},
+                    int_dim("trials_done", "Trials done", 0),
+                    int_dim("best_total", "Best total ops", 0),
+                    int_dim("best_adds", "Add/Sub", 0),
+                    int_dim("best_shifts", "Shifts", 0),
+                    int_dim("best_scalings", "Scalings", 0),
+                    int_dim("best_unary_neg", "Unary neg", 0),
+                    num("trials_per_s", "Trials/s", "trials/s", true, 1)
+                ]
+            },
+            {
+                "id": "opt-kpis-v1",
+                "mode": "snapshot",
+                "dimensions": [
+                    int_dim("best_total", "Best total ops", 0),
+                    int_dim("best_adds", "Add/Sub", 0),
+                    int_dim("best_shifts", "Shifts", 0),
+                    int_dim("best_scalings", "Scalings", 0),
+                    int_dim("best_unary_neg", "Unary neg", 0),
+                    int_dim("trials_done", "Trials done", 0),
+                    int_dim("trials_per_phase", "Trials / phase", 0),
+                    num("trials_per_s", "Trials/s", "trials/s", true, 1),
+                    {"id": "phase", "type": "string", "label": "Phase"},
+                    {"id": "ring", "type": "string", "label": "Ring"},
+                    {"id": "shape", "type": "string", "label": "Shape"},
+                    {"id": "verified", "type": "boolean", "label": "Verified"},
+                    {"id": "a2_run_id", "type": "string", "label": "A2 run"}
+                ]
+            },
+            {
+                "id": "opt-breakdown-v1",
+                "mode": "snapshot",
+                "dimensions": [
+                    {"id": "op_kind", "type": "string", "domain": "categorical", "label": "Operation"},
+                    int_dim("count", "Count", 0)
+                ]
+            }
+        ],
+        "widgets": [
+            {"id": "kpi-best-total", "title": "Best total ops", "kind": "kpi", "datasets": ["opt-kpis-v1"], "field": "best_total", "reduce": "min"},
+            {"id": "kpi-adds", "title": "Add/Sub", "kind": "kpi", "datasets": ["opt-kpis-v1"], "field": "best_adds", "reduce": "last"},
+            {"id": "kpi-rate", "title": "Trials/s", "kind": "kpi", "datasets": ["opt-kpis-v1"], "field": "trials_per_s", "reduce": "last"},
+            {"id": "kpi-summary", "title": "Current best", "kind": "table", "datasets": ["opt-kpis-v1"]},
+            {
+                "id": "total-progress",
+                "title": "Best total ops and throughput",
+                "kind": "chart",
+                "datasets": ["opt-progress-v1"],
+                "option": {
+                    "xAxis": {"type": "value", "name": "Elapsed (s)"},
+                    "yAxis": [
+                        {"type": "value", "scale": true, "minInterval": 1, "name": "Ops", "position": "left"},
+                        {"type": "value", "position": "right", "min": 0, "name": "trials/s"}
+                    ],
+                    "series": [
+                        {
+                            "name": "Best total ops",
+                            "type": "line",
+                            "step": "end",
+                            "showSymbol": true,
+                            "datasetIndex": 0,
+                            "yAxisIndex": 0,
+                            "encode": {
+                                "x": "elapsed_s",
+                                "y": "best_total",
+                                "tooltip": ["phase", "trials_done", "best_adds", "best_shifts", "best_scalings", "best_unary_neg"]
+                            }
+                        },
+                        {
+                            "name": "Trials/s",
+                            "type": "line",
+                            "showSymbol": false,
+                            "datasetIndex": 0,
+                            "yAxisIndex": 1,
+                            "encode": {"x": "elapsed_s", "y": "trials_per_s"}
+                        }
+                    ]
+                }
+            },
+            {
+                "id": "ops-composition",
+                "title": "Operation breakdown over time",
+                "kind": "chart",
+                "datasets": ["opt-progress-v1"],
+                "option": {
+                    "xAxis": {"type": "value", "name": "Elapsed (s)"},
+                    "yAxis": {"type": "value", "min": 0, "minInterval": 1, "name": "Ops"},
+                    "series": [
+                        {"name": "Add/Sub", "type": "line", "step": "end", "showSymbol": true, "datasetIndex": 0, "encode": {"x": "elapsed_s", "y": "best_adds"}},
+                        {"name": "Shifts", "type": "line", "step": "end", "showSymbol": true, "datasetIndex": 0, "encode": {"x": "elapsed_s", "y": "best_shifts"}},
+                        {"name": "Scalings", "type": "line", "step": "end", "showSymbol": true, "datasetIndex": 0, "encode": {"x": "elapsed_s", "y": "best_scalings"}},
+                        {"name": "Unary neg", "type": "line", "step": "end", "showSymbol": true, "datasetIndex": 0, "encode": {"x": "elapsed_s", "y": "best_unary_neg"}}
+                    ]
+                }
+            },
+            {
+                "id": "phase-progress",
+                "title": "Active phase and best total ops",
+                "kind": "chart",
+                "datasets": ["opt-progress-v1"],
+                "option": {
+                    "xAxis": {"type": "value", "name": "Elapsed (s)"},
+                    "yAxis": [
+                        {"type": "value", "scale": true, "minInterval": 1, "name": "Ops", "position": "left"},
+                        {"type": "category", "name": "Phase", "position": "right"}
+                    ],
+                    "series": [
+                        {"name": "Best total ops", "type": "line", "step": "end", "showSymbol": false, "datasetIndex": 0, "yAxisIndex": 0, "encode": {"x": "elapsed_s", "y": "best_total", "tooltip": ["phase", "trials_done"]}},
+                        {"name": "Phase", "type": "line", "step": "end", "showSymbol": false, "datasetIndex": 0, "yAxisIndex": 1, "encode": {"x": "elapsed_s", "y": "phase", "tooltip": ["best_total", "trials_done"]}}
+                    ]
+                }
+            },
+            {
+                "id": "op-breakdown",
+                "title": "Current operation counts",
+                "kind": "chart",
+                "datasets": ["opt-breakdown-v1"],
+                "option": {
+                    "xAxis": {"type": "category", "name": "Operation"},
+                    "yAxis": {"type": "value", "min": 0, "minInterval": 1, "name": "Count"},
+                    "series": [
+                        {"name": "Ops", "type": "bar", "datasetIndex": 0, "encode": {"x": "op_kind", "y": "count"}}
+                    ]
+                }
+            }
+        ],
+        "layout": [
+            {
+                "title": format!("OPT {ring} ({shape})"),
+                "panels": [
+                    {"title": "Key metrics", "columns": 3, "widgets": ["kpi-best-total", "kpi-adds", "kpi-rate"]},
+                    {"title": "Current best", "columns": 1, "widgets": ["kpi-summary"]},
+                    {"title": "Convergence", "columns": 2, "widgets": ["total-progress", "ops-composition"]},
+                    {"title": "Operation breakdown", "columns": 2, "widgets": ["op-breakdown", "phase-progress"]}
+                ]
+            }
+        ]
+    });
+    if let Ok(sess) = std::env::var("A2_SESSION")
+        && valid_id(&sess)
+    {
+        def["session"] = json!({
+            "id": sess,
+            "title": title,
+            "group_id": "opt",
+            "group_title": "SLP Optimization"
+        });
+    }
+    def
+}
+
 /// Asynchronous bounded Visualis v1 publisher (never blocks the solver hot path).
 pub struct VisualisSink {
     experiment_id: String,
@@ -669,6 +866,59 @@ impl TelemetrySink for VisualisSink {
         self.send_datasets(ds, s.status);
     }
 
+    fn emit_opt(&mut self, s: &OptSample) {
+        let tps = if s.elapsed_s > 0.0 {
+            Some(s.trials_done as f64 / s.elapsed_s)
+        } else {
+            None
+        };
+        let a2_run_id = std::env::var("A2_RUN_ID").unwrap_or_default();
+        let mut ds = Map::new();
+        ds.insert(
+            "opt-progress-v1".into(),
+            json!([{
+                "time": now_utc_rfc3339(),
+                "elapsed_s": s.elapsed_s,
+                "phase": s.phase,
+                "trials_done": s.trials_done,
+                "best_total": s.best_total,
+                "best_adds": s.best_adds,
+                "best_shifts": s.best_shifts,
+                "best_scalings": s.best_scalings,
+                "best_unary_neg": s.best_unary_neg,
+                "trials_per_s": tps
+            }]),
+        );
+        ds.insert(
+            "opt-kpis-v1".into(),
+            json!([{
+                "best_total": s.best_total,
+                "best_adds": s.best_adds,
+                "best_shifts": s.best_shifts,
+                "best_scalings": s.best_scalings,
+                "best_unary_neg": s.best_unary_neg,
+                "trials_done": s.trials_done,
+                "trials_per_phase": s.trials_per_phase,
+                "trials_per_s": tps,
+                "phase": s.phase,
+                "ring": s.ring_label,
+                "shape": s.shape_label,
+                "verified": s.verified,
+                "a2_run_id": a2_run_id
+            }]),
+        );
+        ds.insert(
+            "opt-breakdown-v1".into(),
+            json!([
+                {"op_kind": "Add/Sub", "count": s.best_adds},
+                {"op_kind": "Shifts", "count": s.best_shifts},
+                {"op_kind": "Scalings", "count": s.best_scalings},
+                {"op_kind": "Unary neg", "count": s.best_unary_neg}
+            ]),
+        );
+        self.send_datasets(ds, s.status);
+    }
+
     fn finish(&mut self, status: &str) {
         if !self.finished {
             self.send_datasets(Map::new(), status);
@@ -730,6 +980,51 @@ mod tests {
         assert!(exp_dir.join("definitions/00000001.json").exists());
         let pending_count = fs::read_dir(exp_dir.join("pending")).unwrap().count();
         assert_eq!(pending_count, 2); // initial running + completed
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn opt_spool_atomic_roundtrip() {
+        let root = std::env::temp_dir().join(format!("recta-vis-opt-test-{}", fresh_uuid_hex()));
+        fs::create_dir_all(&root).unwrap();
+        let def = opt_definition("recta-opt-test-1", "Test OPT", "Q", "48x16", 1000, "test.sms");
+        {
+            let mut sink = VisualisSink::open(&root, def).unwrap();
+            sink.emit_opt(&OptSample {
+                status: "running",
+                phase: "direct",
+                elapsed_s: 0.25,
+                trials_done: 500,
+                trials_per_phase: 1000,
+                best_total: 105,
+                best_adds: 90,
+                best_shifts: 12,
+                best_scalings: 0,
+                best_unary_neg: 3,
+                ring_label: "Q".into(),
+                shape_label: "48x16".into(),
+                verified: false,
+            });
+            sink.emit_opt(&OptSample {
+                status: "completed",
+                phase: "verified",
+                elapsed_s: 0.80,
+                trials_done: 1000,
+                trials_per_phase: 1000,
+                best_total: 98,
+                best_adds: 88,
+                best_shifts: 10,
+                best_scalings: 0,
+                best_unary_neg: 0,
+                ring_label: "Q".into(),
+                shape_label: "48x16".into(),
+                verified: true,
+            });
+        }
+        let exp_dir = root.join("recta-opt-test-1");
+        assert!(exp_dir.join("definitions/00000001.json").exists());
+        let pending_count = fs::read_dir(exp_dir.join("pending")).unwrap().count();
+        assert_eq!(pending_count, 3); // initial running + progress + completed
         let _ = fs::remove_dir_all(&root);
     }
 }
