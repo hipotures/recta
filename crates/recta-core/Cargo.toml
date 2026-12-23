@@ -1,0 +1,11 @@
+[package]
+name = "recta-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Pure-Rust exact linear SLP synthesis, alternative-basis (CoB) search, Tellegen transposition, and verification"
+
+[dependencies]
+anyhow.workspace = true
+libc.workspace = true

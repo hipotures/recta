@@ -1,0 +1,38 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/recta-core",
+    "crates/recta-telemetry",
+    "crates/recta-cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "CC0-1.0"
+repository = "https://github.com/hipotures/recta"
+authors = ["recta contributors"]
+
+[workspace.dependencies]
+anyhow = "1"
+clap = { version = "4", default-features = false, features = ["std", "derive", "help", "usage", "error-context"] }
+libc = { version = "0.2", default-features = false, features = ["std"] }
+serde = { version = "1", default-features = false, features = ["std", "derive"] }
+serde_json = { version = "1", default-features = false, features = ["std"] }
+
+[profile.dev]
+debug = 0
+incremental = true
+
+[profile.test]
+debug = 0
+opt-level = 1
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+debug = false
+strip = "symbols"
+overflow-checks = false

@@ -1,0 +1,12 @@
+/target/
+*.tmp
+*.tmp.*
+.a2/
+spool/
+outbox/
+bench-out/
+perf.data*
+*.profraw
+*.profdata
+flamegraph.svg
+/tmp/

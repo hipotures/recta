@@ -1,0 +1,18 @@
+[package]
+name = "recta-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "CLI frontend for recta linear straight-line program synthesis and verification"
+
+[[bin]]
+name = "recta"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+recta-core = { path = "../recta-core" }
+recta-telemetry = { path = "../recta-telemetry" }
+serde_json.workspace = true
