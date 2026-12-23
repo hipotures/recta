@@ -38,6 +38,10 @@ pub fn use_avx512() -> bool {
 /// Vectorized `F_2` exact distance-table update using Zen 4 AVX-512:
 /// - For `s < 64`: intra-ZMM permutation via `_mm512_permutexvar_epi8` (VBMI) + `_mm512_adds_epu8` + `_mm512_min_epu8`.
 /// - For `s >= 64`: paired 64-byte block loads/stores via `_mm512_adds_epu8` + `_mm512_min_epu8`.
+///
+/// # Safety
+/// Caller must verify `avx512f`, `avx512bw`, `avx512vl`, and `avx512vbmi` support at runtime,
+/// and ensure `dist.len()` is a power of two `>= 64` with `0 < s < dist.len()`.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi")]
 pub unsafe fn update_dist_inplace_avx512(dist: &mut [u8], s: usize) {
@@ -123,6 +127,9 @@ pub unsafe fn update_dist_inplace_avx512(dist: &mut [u8], s: usize) {
 }
 
 /// Vectorized `basis_swap_weight` using `_mm512_popcnt_epi16` (`vpopcntw`) over `u16` rows.
+///
+/// # Safety
+/// Caller must verify `avx512f`, `avx512bw`, `avx512vl`, and `avx512bitalg` support at runtime.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512bitalg")]
 pub unsafe fn basis_swap_weight_avx512(m_alt: &[u16], slot: usize, r_idx: usize) -> usize {
@@ -173,6 +180,9 @@ pub unsafe fn basis_swap_weight_avx512(m_alt: &[u16], slot: usize, r_idx: usize)
 }
 
 /// Vectorized `apply_basis_swap` using AVX-512 masked XOR.
+///
+/// # Safety
+/// Caller must verify `avx512f`, `avx512bw`, and `avx512vl` support at runtime.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx512f,avx512bw,avx512vl")]
 pub unsafe fn apply_basis_swap_avx512(
@@ -209,6 +219,9 @@ pub unsafe fn apply_basis_swap_avx512(
 }
 
 /// Vectorized `cob_metrics_f2` using `_mm512_popcnt_epi16` (`vpopcntw`).
+///
+/// # Safety
+/// Caller must verify `avx512f`, `avx512bw`, `avx512vl`, and `avx512bitalg` support at runtime.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512bitalg")]
 pub unsafe fn cob_metrics_f2_avx512(rows: &[u16], m: &[u16; 16]) -> (usize, usize) {
@@ -248,7 +261,10 @@ pub unsafe fn cob_metrics_f2_avx512(rows: &[u16], m: &[u16; 16]) -> (usize, usiz
     (nnz, canon)
 }
 
-/// Compact `[i16; 16]` (32-byte) AVX-512 VL add/sub/l1/sign_norm helpers for Ambient BP.
+/// Compact `[i16; 16]` (32-byte) AVX-512 VL add helper with overflow guard.
+///
+/// # Safety
+/// Caller must verify `avx512f`, `avx512bw`, and `avx512vl` support at runtime.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx512f,avx512bw,avx512vl")]
 pub unsafe fn add_i16_16_avx512(a: &[i16; 16], b: &[i16; 16]) -> Option<[i16; 16]> {
@@ -267,6 +283,10 @@ pub unsafe fn add_i16_16_avx512(a: &[i16; 16], b: &[i16; 16]) -> Option<[i16; 16
     }
 }
 
+/// Compact `[i16; 16]` (32-byte) AVX-512 VL sub helper with overflow guard.
+///
+/// # Safety
+/// Caller must verify `avx512f`, `avx512bw`, and `avx512vl` support at runtime.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx512f,avx512bw,avx512vl")]
 pub unsafe fn sub_i16_16_avx512(a: &[i16; 16], b: &[i16; 16]) -> Option<[i16; 16]> {
@@ -285,6 +305,10 @@ pub unsafe fn sub_i16_16_avx512(a: &[i16; 16], b: &[i16; 16]) -> Option<[i16; 16
     }
 }
 
+/// Compact `[i16; 16]` (32-byte) AVX-512 VL L1-norm helper.
+///
+/// # Safety
+/// Caller must verify `avx512f`, `avx512bw`, and `avx512vl` support at runtime.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx512f,avx512bw,avx512vl")]
 pub unsafe fn l1_i16_16_avx512(a: &[i16; 16]) -> i32 {
@@ -298,7 +322,10 @@ pub unsafe fn l1_i16_16_avx512(a: &[i16; 16]) -> i32 {
     }
 }
 
-/// Compact `[i16; 32]` (64-byte ZMM) AVX-512 add/sub/l1 helpers for Ambient BP.
+/// Compact `[i16; 32]` (64-byte ZMM) AVX-512 add helper with overflow guard.
+///
+/// # Safety
+/// Caller must verify `avx512f` and `avx512bw` support at runtime.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx512f,avx512bw")]
 pub unsafe fn add_i16_32_avx512(a: &[i16; 32], b: &[i16; 32]) -> Option<[i16; 32]> {
@@ -317,6 +344,10 @@ pub unsafe fn add_i16_32_avx512(a: &[i16; 32], b: &[i16; 32]) -> Option<[i16; 32
     }
 }
 
+/// Compact `[i16; 32]` (64-byte ZMM) AVX-512 sub helper with overflow guard.
+///
+/// # Safety
+/// Caller must verify `avx512f` and `avx512bw` support at runtime.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx512f,avx512bw")]
 pub unsafe fn sub_i16_32_avx512(a: &[i16; 32], b: &[i16; 32]) -> Option<[i16; 32]> {
@@ -335,6 +366,10 @@ pub unsafe fn sub_i16_32_avx512(a: &[i16; 32], b: &[i16; 32]) -> Option<[i16; 32
     }
 }
 
+/// Compact `[i16; 32]` (64-byte ZMM) AVX-512 L1-norm helper.
+///
+/// # Safety
+/// Caller must verify `avx512f` and `avx512bw` support at runtime.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx512f,avx512bw")]
 pub unsafe fn l1_i16_32_avx512(a: &[i16; 32]) -> i32 {
@@ -350,7 +385,10 @@ pub unsafe fn l1_i16_32_avx512(a: &[i16; 32]) -> i32 {
 
 /// Vectorized signed-BP L1-drop candidate scoring for compact `[i16; 16]` vectors
 /// streamed sequentially over packed unsolved target vectors.
-/// Caller guarantees `|t[c]| <= 8191` and `|cand[c]| <= 8191` so `|t ± cand|` fits in `i16`.
+///
+/// # Safety
+/// Caller must verify `avx512f`, `avx512bw`, and `avx512vl` support at runtime, and guarantee
+/// `|t[c]| <= 8191`, `|cand[c]| <= 8191`, and `unsolved_vecs.len() == unsolved_l1.len()`.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx512f,avx512bw,avx512vl")]
 pub unsafe fn score_signed_bp_i16_16_avx512(
@@ -432,7 +470,10 @@ pub unsafe fn score_signed_bp_i16_16_avx512(
 }
 
 /// Vectorized signed-BP L1-drop candidate scoring for compact `[i16; 32]` vectors (512-bit ZMM).
-/// Caller guarantees `|t[c]| <= 8191` and `|cand[c]| <= 8191`.
+///
+/// # Safety
+/// Caller must verify `avx512f` and `avx512bw` support at runtime, and guarantee
+/// `|t[c]| <= 8191`, `|cand[c]| <= 8191`, and `unsolved_vecs.len() == unsolved_l1.len()`.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx512f,avx512bw")]
 pub unsafe fn score_signed_bp_i16_32_avx512(

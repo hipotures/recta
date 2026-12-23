@@ -100,8 +100,8 @@ fn build_h_vectors(m_int: &[Vec<i64>]) -> Vec<(Vec<i64>, usize)> {
                         nz = true;
                     }
                 }
-                if nz {
-                    if let Some(first) = tmp.iter().find(|&&x| x != 0).copied() {
+                if nz
+                    && let Some(first) = tmp.iter().find(|&&x| x != 0).copied() {
                         let mut g = 0i64;
                         for &x in &tmp {
                             if x != 0 {
@@ -112,7 +112,6 @@ fn build_h_vectors(m_int: &[Vec<i64>]) -> Vec<(Vec<i64>, usize)> {
                         let cv: Vec<i64> = tmp.iter().map(|&x| (x / g) * sg).collect();
                         *map.entry(cv).or_insert(0) += 1;
                     }
-                }
             }
         }
     }

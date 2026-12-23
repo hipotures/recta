@@ -828,7 +828,7 @@ pub fn run_cob_f2(
         );
     }
     let d = cfg.d;
-    if d < 16 || d > KernelBounds::COB_F2_RECT_MAX_DIM || d >= rank {
+    if !(16..=KernelBounds::COB_F2_RECT_MAX_DIM).contains(&d) || d >= rank {
         bail!(
             "--d must be in 16..=min({},{}) (rank={rank}), got {d}",
             KernelBounds::COB_F2_RECT_MAX_DIM,

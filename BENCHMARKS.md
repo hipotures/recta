@@ -114,3 +114,26 @@ Reference comparison tools (read-only, never committed to this repo):
 | `32` | `0.02 s` (`CORE=157`) | — | — | — |
 
 For L2-resident workloads (`< 1 MiB/thread`), pinning to high-clock CCD1 gives a consistent `~12%` speedup over CCD0 and avoids SMT contention (32T is slower than 8T/16T on `48_201_L`).
+
+## Phase 3 — Final Summary & Verification Matrix
+
+Final `--release` single-thread results (Zen 4 AVX-512 vs. portable vs. ATS Rust vs. native C++ PLinOpt):
+
+| Case | Ring | PLinOpt (`-O 100`) | ATS Rust (`1T`) | `recta` Portable (`1T`) | `recta` Zen 4 AVX-512 (`1T`) | Quality / Speed Summary |
+| :--- | :---: | :--- | :--- | :--- | :--- | :--- |
+| `47_166_L` | `F_2` | `56` (`38 ms`) | `49` (in `652 ms` triple) | `48` (`157.6 ms`) | **`48` (`17.4 ms`)** | **`2.18x` faster** than PLinOpt, **`-8` XORs** (`12.6x` vs P1) |
+| `47_166_R` | `F_2` | `56` (`23 ms`) | `51` (in `652 ms` triple) | `51` (`166.3 ms`) | **`51` (`19.5 ms`)** | **`1.18x` faster** than PLinOpt, **`-5` XORs** (`10.8x` vs P1) |
+| `48_201_L` | `Z[1/2]` | `73+4=77` (`11 ms`) | `79+16+10u=105` (`4654 ms`) | `71+4+2u=77` (`1083.8 ms`) | **`71+4+2u=77` (`548.8 ms`)** | **`-2` adds** vs PLinOpt, **`-28` ops / `8.5x` faster** than ATS |
+| `48_203_16CoB_L` | `Z[1/2]` | `14+2=16` (`22 ms`) | — | `14+2=16` (`53.3 ms`) | **`14+2=16` (`30.6 ms`)** | exact tie (`7.6x` vs P1) |
+| `48_203_16CoB_R` | `Z[1/2]` | `14+2=16` (`6 ms`) | — | `14+2=16` (`53.7 ms`) | **`14+2=16` (`31.2 ms`)** | exact tie (`7.6x` vs P1) |
+| `49_156_L` | `Z` | `44` (`28 ms`) | `42+5u=47` (`313 ms`) | `42+0u=42` (`79.4 ms`) | **`42+0u=42` (`68.3 ms`)** | **beats PLinOpt (`-2`) and ATS (`-5` ops, `4.6x` faster)** |
+| `Toom4_P` | `Q` | `21+17=38` (`24 ms`) | unsupported | `37+8=45` (`311.3 ms`) | **`37+8=45` (`153.7 ms`)** | **`-9` mults** vs PLinOpt (`8.5x` vs P1) |
+| `cob_f2_47_d16` | `F_2` | — | `116 ms` (`162`/`77`) | `95.7 ms` (`2,006 b/s`) | **`14.8 ms` (`13,013 b/s`)** | **`7.8x` faster** than ATS (`7.8x` vs P1) |
+| `ambient_48_d16` | `Z[1/2]` | — | — | `64.3 ms` (`3,110 e/s`) | **`62.9 ms` (`3,178 e/s`)** | **`5.1x` faster** than Phase 2 baseline (`320 ms`) |
+
+### Cross-Verification & Telemetry Overhead
+
+- **PLinOpt `SLPchecker` cross-check:** `rc=0` on `47_166_L` (`48` add, `0` mult), `48_201_L` (`71` add, `4` mult), `49_156_L` (`42` add, `0` mult), and `Toom4_P` (`37` add, `8` mult).
+- **Additional witness checks:** `recta transpose` (`16x48 -> 48x16`, `Z[1/2]`), `recta compact` (`peak_live_temps=16`, `Z[1/2]`), and sparse `32x32` `Z` (`148` add, `0` uneg, `77.4 ms`) all passed exact AST verification.
+- **Visualis v1 telemetry overhead (`4T cob_f2_47_d16`, 3-run median):** `--no-telemetry` **`13.63 ms`** vs. `--visualis-spool` **`13.71 ms`** (`+0.08 ms`, `< 0.6%`), validated cleanly with `visualis validate --check-layout` (`definitions/00000001.json` + 7 pending measurement files).
+- **Build footprint:** standalone binary **`2.1 MB`**, `target/` **`355 MB`**.

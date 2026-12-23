@@ -900,13 +900,12 @@ pub fn verify_slp_text_opts(
                         bail!("row {name} is non-integer for ring Z");
                     }
                 }
-                if ring == RingKind::ZHalf && !is_zero_row {
-                    if want.iter().any(|x| {
+                if ring == RingKind::ZHalf && !is_zero_row
+                    && want.iter().any(|x| {
                         !x.den.is_one() && !x.den.to_u128().is_some_and(u128::is_power_of_two)
                     }) {
                         bail!("row {name} is non-dyadic for ring Z[1/2]");
                     }
-                }
             }
             Ok(stats)
         }

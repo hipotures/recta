@@ -1177,17 +1177,15 @@ fn try_cancel_add(
     ops: &[LinearOp],
 ) -> Option<(usize, BigRat)> {
     // (x - b) + b -> x
-    if let Some(LinearOp::Sub(x, y)) = def_of(a, ops) {
-        if y == b {
+    if let Some(LinearOp::Sub(x, y)) = def_of(a, ops)
+        && y == b {
             return Some((x, BigRat::one()));
         }
-    }
     // a + (x - a) -> x
-    if let Some(LinearOp::Sub(x, y)) = def_of(b, ops) {
-        if y == a {
+    if let Some(LinearOp::Sub(x, y)) = def_of(b, ops)
+        && y == a {
             return Some((x, BigRat::one()));
         }
-    }
     None
 }
 

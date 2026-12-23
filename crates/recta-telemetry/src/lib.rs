@@ -74,7 +74,7 @@ pub fn fresh_uuid_hex() -> String {
             .map(|d| d.as_nanos())
             .unwrap_or(0);
         let mut x = (nanos as u64) ^ ((std::process::id() as u64).rotate_left(17));
-        for chunk in b.chunks_exact_mut(8) {
+        for chunk in b.as_chunks_mut::<8>().0 {
             x = x.wrapping_add(0x9E37_79B9_7F4A_7C15);
             let mut z = x;
             z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);

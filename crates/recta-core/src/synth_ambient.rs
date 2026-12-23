@@ -461,7 +461,7 @@ where
                     sc.scored.push((cnt, k, kh));
                 }
             }
-            sc.scored.sort_unstable_by(|x, y| y.0.cmp(&x.0));
+            sc.scored.sort_unstable_by_key(|x| std::cmp::Reverse(x.0));
             let best_sc = sc.scored[0].0;
             let min_sc = if allow_subopt {
                 best_sc.saturating_sub(1).max(1)
@@ -573,9 +573,7 @@ pub(crate) fn solve_once_ambient_32d(
     let mut outputs: Vec<(usize, i8)> = vec![(0, 1); m];
     let mut unsolved: HashMap<Vec32, Vec<(usize, i8)>> = HashMap::with_capacity(m);
     for (r, &t) in targets.iter().enumerate() {
-        let Some((nt, tsgn)) = sign_norm32(t) else {
-            return None;
-        };
+        let (nt, tsgn) = sign_norm32(t)?;
         if let Some(&idx) = vset.get(&nt) {
             outputs[r] = (idx, tsgn * vec_sign[idx]);
         } else {
@@ -719,7 +717,7 @@ pub(crate) fn solve_once_ambient_32d(
         }
         if !hits.is_empty() {
             let mut scored: Vec<(usize, Vec32)> = hits.iter().map(|(&k, &sc)| (sc, k)).collect();
-            scored.sort_unstable_by(|x, y| y.0.cmp(&x.0));
+            scored.sort_unstable_by_key(|x| std::cmp::Reverse(x.0));
             let best_sc = scored[0].0;
             let min_sc = if allow_subopt {
                 best_sc.saturating_sub(1).max(1)

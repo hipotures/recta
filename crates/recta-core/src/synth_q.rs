@@ -385,8 +385,8 @@ pub(crate) fn solve_once_signed_gi(
             }
         }
 
-        if let Some((r, a, sgn)) = single_two {
-            if pair_tbl.max_score() < 2 {
+        if let Some((r, a, sgn)) = single_two
+            && pair_tbl.max_score() < 2 {
                 let new_id = n_in + gates.len();
                 gates.push(IntGate { a, b: a, sign: 1 });
                 done[r] = Some((new_id, sgn));
@@ -411,7 +411,6 @@ pub(crate) fn solve_once_signed_gi(
                 }
                 direct_done = true;
             }
-        }
         if direct_done {
             continue;
         }
@@ -946,25 +945,23 @@ where
         let vw = sc.base[wid];
         for j in 0..=wid {
             let vj = sc.base[j];
-            if let Some(mut sum) = vw.add_bounded(&vj, cap_abs) {
-                if sum.sign_norm_inplace() != 0 {
+            if let Some(mut sum) = vw.add_bounded(&vj, cap_abs)
+                && sum.sign_norm_inplace() != 0 {
                     let h = sum.hash_fast();
                     if sc.t_lookup.contains_key(&sum, h) {
                         sc.d1_queue.push((wid, j, 1, sum, h));
                     }
                 }
-            }
             if j == wid {
                 continue;
             }
-            if let Some(mut diff) = vw.sub_bounded(&vj, cap_abs) {
-                if diff.sign_norm_inplace() != 0 {
+            if let Some(mut diff) = vw.sub_bounded(&vj, cap_abs)
+                && diff.sign_norm_inplace() != 0 {
                     let h = diff.hash_fast();
                     if sc.t_lookup.contains_key(&diff, h) {
                         sc.d1_queue.push((wid, j, -1, diff, h));
                     }
                 }
-            }
         }
     };
 
@@ -1077,10 +1074,10 @@ where
                     if score > 0 {
                         if sc.best_cands.len() < k_lim {
                             sc.best_cands.push((score, i, j, sgn, ck));
-                            sc.best_cands.sort_unstable_by(|x, y| y.0.cmp(&x.0));
+                            sc.best_cands.sort_unstable_by_key(|x| std::cmp::Reverse(x.0));
                         } else if score > sc.best_cands[k_lim - 1].0 {
                             sc.best_cands[k_lim - 1] = (score, i, j, sgn, ck);
-                            sc.best_cands.sort_unstable_by(|x, y| y.0.cmp(&x.0));
+                            sc.best_cands.sort_unstable_by_key(|x| std::cmp::Reverse(x.0));
                         }
                     }
                     tried += 1;
@@ -1412,10 +1409,10 @@ fn solve_once_signed_bp_general(
                     if score > 0 {
                         if best_cands.len() < top_k {
                             best_cands.push((score, i, j, sgn));
-                            best_cands.sort_unstable_by(|x, y| y.0.cmp(&x.0));
+                            best_cands.sort_unstable_by_key(|x| std::cmp::Reverse(x.0));
                         } else if score > best_cands[top_k - 1].0 {
                             best_cands[top_k - 1] = (score, i, j, sgn);
-                            best_cands.sort_unstable_by(|x, y| y.0.cmp(&x.0));
+                            best_cands.sort_unstable_by_key(|x| std::cmp::Reverse(x.0));
                         }
                     }
                     tried += 1;

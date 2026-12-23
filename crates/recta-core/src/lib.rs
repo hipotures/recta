@@ -3,6 +3,13 @@
 //!
 //! Zero telemetry or CLI coupling. Supports `F_2`, `F_p`, `Z`, `Z[1/2]`, and general `Q`.
 
+#![allow(
+    clippy::needless_range_loop,
+    clippy::too_many_arguments,
+    clippy::type_complexity,
+    clippy::unnecessary_unwrap
+)]
+
 pub mod algebra;
 pub mod backend;
 pub mod circuit;
