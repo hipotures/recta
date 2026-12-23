@@ -6,6 +6,7 @@
 use crate::algebra::{exact_leading_constant};
 use crate::backend::KernelBounds;
 use crate::circuit::F2Circuit;
+use crate::fast_hash::CachePaddedAtomicUsize;
 use crate::format::{SmsMatrix, verify_brent_f2, verify_slp_text_f2, write_atomic_text};
 use crate::rng::Rng;
 use crate::synth_f2::{BpConfig, bp_optimize_f2, greedy_xor_f2};
@@ -13,7 +14,7 @@ use crate::topology::{PinMode, pin_current_thread, worker_pin_list};
 use anyhow::{Context, Result, bail};
 use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -309,13 +310,13 @@ fn search_sq_chunk(
 ) -> (Option<SqLegBest>, usize) {
     let r = m_rows.len();
     let threads = threads.max(1).min(batch_restarts.max(1));
-    let next = AtomicUsize::new(0);
+    let next = CachePaddedAtomicUsize::new(0);
     let pins = worker_pin_list(pin, threads, 64 * 1024);
 
     let results: Vec<(Option<SqLegBest>, usize)> = thread::scope(|scope| {
         let mut handles = Vec::with_capacity(threads);
         for tid in 0..threads {
-            let next = &next;
+            let next = &next.inner;
             let pin_cpu = pins[tid];
             handles.push(scope.spawn(move || {
                 if let Some(cpu) = pin_cpu {
@@ -546,13 +547,13 @@ fn search_rect_chunk(
     let r = m_rows.len();
     let extra_k = d - 16;
     let threads = threads.max(1).min(batch_restarts.max(1));
-    let next = AtomicUsize::new(0);
+    let next = CachePaddedAtomicUsize::new(0);
     let pins = worker_pin_list(pin, threads, 64 * 1024);
 
     let results: Vec<(Option<RectLegBest>, usize)> = thread::scope(|scope| {
         let mut handles = Vec::with_capacity(threads);
         for tid in 0..threads {
-            let next = &next;
+            let next = &next.inner;
             let pin_cpu = pins[tid];
             handles.push(scope.spawn(move || {
                 if let Some(cpu) = pin_cpu {

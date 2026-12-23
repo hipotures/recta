@@ -8,8 +8,12 @@ use crate::format::{
     SmsMatrix, parse_zt_scheme_4x4, verify_alt_cob_exact_q, verify_brent_4x4_int,
     verify_slp_text, verify_slp_text_opts, write_atomic_text,
 };
+use crate::fast_hash::CachePaddedAtomicUsize;
 use crate::rng::Rng;
-use crate::synth_ambient::{Vec32, add32, circuit_to_alt_sms, l1_32, sign_norm32, solve_once_ambient_32d, sub32, to_vec32};
+use crate::synth_ambient::{
+    AmbientScratchPool, Vec32, add32, circuit_to_alt_sms, l1_32, sign_norm32,
+    solve_once_ambient_with_pool, sub32, to_vec32,
+};
 use crate::synth_q::{IntCircuit, find_exact_triangles, opt_cob_mat_q, solve_once_signed_bp, solve_once_signed_gi};
 use crate::topology::{PinMode, pin_current_thread, worker_pin_list};
 use anyhow::{Context, Result, bail};
@@ -641,7 +645,7 @@ pub fn run_cob_ambient_q(
     if cfg.eval_only {
         let ci = cob_init.as_ref().context("--eval-only requires --cob-init")?;
         let t0 = Instant::now();
-        let best_q = AtomicUsize::new(usize::MAX);
+        let best_q = CachePaddedAtomicUsize::new(usize::MAX);
         let best_circ: Mutex<Option<IntCircuit>> = Mutex::new(None);
         let nt = cfg.threads.max(1).min(cfg.trials.max(1));
         let per = cfg.trials.max(1).div_ceil(nt);
@@ -649,16 +653,19 @@ pub fn run_cob_ambient_q(
         thread::scope(|s| {
             let mut hs = Vec::new();
             for tid in 0..nt {
-                let bq = &best_q;
+                let bq = &best_q.inner;
                 let bc = &best_circ;
                 let m_ref = &m_v32;
                 let pin_cpu = pins[tid];
                 hs.push(s.spawn(move || {
                     if let Some(cpu) = pin_cpu { pin_current_thread(cpu); }
                     let mut rng = Rng::stream(cfg.seed, tid as u64, 0);
+                    let mut pool = AmbientScratchPool::new(d, m_rows);
                     for t in 0..per {
                         let cur = bq.load(Ordering::Relaxed);
-                        if let Some(c) = solve_once_ambient_32d(ci, m_ref, &mut rng, [1, 2, 3, 5, 8, 12][t % 6], (t & 1) == 0, cur) {
+                        if let Some(c) = solve_once_ambient_with_pool(
+                            ci, m_ref, k, &mut rng, [1, 2, 3, 5, 8, 12][t % 6], (t & 1) == 0, cur, &mut pool,
+                        ) {
                             let q = c.gates.len();
                             if q < bq.load(Ordering::Relaxed) {
                                 let mut g = bc.lock().unwrap();
@@ -734,12 +741,12 @@ pub fn run_cob_ambient_q(
         }
     }
 
-    let best_q = AtomicUsize::new(usize::MAX);
+    let best_q = CachePaddedAtomicUsize::new(usize::MAX);
     let best_adds = AtomicUsize::new(0);
     let best_shifts = AtomicUsize::new(0);
     let best_uneg = AtomicUsize::new(0);
     let best_canon = AtomicUsize::new(0);
-    let total_eval = AtomicUsize::new(0);
+    let total_eval = CachePaddedAtomicUsize::new(0);
     let stop_local = AtomicBool::new(false);
     let save_lock = Mutex::new(());
     let start = Instant::now();
@@ -747,20 +754,21 @@ pub fn run_cob_ambient_q(
 
     if let Some(ref ci) = cob_init {
         let mut rng = Rng::from_seed(cfg.seed);
+        let mut amb_pool = AmbientScratchPool::new(d, m_rows);
         let mut init_best: Option<IntCircuit> = None;
         for t in 0..32 {
-            let cur = best_q.load(Ordering::Relaxed);
-            if let Some(c) = solve_once_ambient_32d(ci, &m_v32, &mut rng, [1, 2, 3, 5, 8][t % 5], (t & 1) == 0, cur) {
+            let cur = best_q.inner.load(Ordering::Relaxed);
+            if let Some(c) = solve_once_ambient_with_pool(ci, &m_v32, k, &mut rng, [1, 2, 3, 5, 8][t % 5], (t & 1) == 0, cur, &mut amb_pool) {
                 let q = c.gates.len();
                 if q < cur {
-                    best_q.store(q, Ordering::Relaxed);
+                    best_q.inner.store(q, Ordering::Relaxed);
                     init_best = Some(c);
                 }
             }
         }
         if let Some(c) = init_best {
             let (a, sh, u, canon) = save_best(&c, ci)?;
-            best_q.store(a + sh, Ordering::Relaxed);
+            best_q.inner.store(a + sh, Ordering::Relaxed);
             best_adds.store(a, Ordering::Relaxed);
             best_shifts.store(sh, Ordering::Relaxed);
             best_uneg.store(u, Ordering::Relaxed);
@@ -776,18 +784,19 @@ pub fn run_cob_ambient_q(
             let m_ref = &m_v32;
             let pool_ref = &pool;
             let ci_ref = &cob_init;
-            let bq_ref = &best_q;
+            let bq_ref = &best_q.inner;
             let ba_ref = &best_adds;
             let bs_ref = &best_shifts;
             let bu_ref = &best_uneg;
             let bc_ref = &best_canon;
-            let te_ref = &total_eval;
+            let te_ref = &total_eval.inner;
             let stop_ref = &stop_local;
             let lock_ref = &save_lock;
             let pin_cpu = pins[tid];
             hs.push(s.spawn(move || {
                 if let Some(cpu) = pin_cpu { pin_current_thread(cpu); }
                 let mut rng = Rng::stream(cfg.seed, tid as u64, 0);
+                let mut amb_pool = AmbientScratchPool::new(d, m_rows);
                 let mut cur_cob: Vec<Vec32> = if let Some(ci) = ci_ref {
                     ci.clone()
                 } else {
@@ -844,12 +853,12 @@ pub fn run_cob_ambient_q(
                     if cfg.fixed_cob {
                         let tie_k = [1, 2, 3, 5, 8, 13][rng.gen_range_usize(6)];
                         let allow_sub = rng.gen_bool(0.5);
-                        best_c = solve_once_ambient_32d(&cand, m_ref, &mut rng, tie_k, allow_sub, cur_bq);
+                        best_c = solve_once_ambient_with_pool(&cand, m_ref, k, &mut rng, tie_k, allow_sub, cur_bq, &mut amb_pool);
                     } else {
                         let mut best_g = usize::MAX;
                         let cutoff = cur_bq.saturating_add(4);
                         for t in 0..4 {
-                            if let Some(c) = solve_once_ambient_32d(&cand, m_ref, &mut rng, [1, 2, 3, 5][t], (t & 1) == 0, best_g.min(cutoff)) {
+                            if let Some(c) = solve_once_ambient_with_pool(&cand, m_ref, k, &mut rng, [1, 2, 3, 5][t], (t & 1) == 0, best_g.min(cutoff), &mut amb_pool) {
                                 let g = c.gates.len();
                                 if g < best_g { best_g = g; best_c = Some(c); }
                             }
@@ -866,7 +875,7 @@ pub fn run_cob_ambient_q(
                             let mut win_g = g;
                             if !cfg.fixed_cob {
                                 for t in 0..16 {
-                                    if let Some(c2) = solve_once_ambient_32d(&cand, m_ref, &mut rng, [1, 2, 3, 5, 8][t % 5], (t & 1) == 0, win_g)
+                                    if let Some(c2) = solve_once_ambient_with_pool(&cand, m_ref, k, &mut rng, [1, 2, 3, 5, 8][t % 5], (t & 1) == 0, win_g, &mut amb_pool)
                                         && c2.gates.len() < win_g
                                     {
                                         win_g = c2.gates.len();
@@ -893,9 +902,9 @@ pub fn run_cob_ambient_q(
         for h in hs { h.join().unwrap(); }
     });
 
-    let evals = total_eval.load(Ordering::Relaxed);
+    let evals = total_eval.inner.load(Ordering::Relaxed);
     let elapsed_s = start.elapsed().as_secs_f64();
-    let bq = best_q.load(Ordering::Relaxed);
+    let bq = best_q.inner.load(Ordering::Relaxed);
     let interrupted = stop.load(Ordering::Relaxed);
     on_progress(&CobQProgress {
         status: if interrupted { "interrupted" } else { "completed" },

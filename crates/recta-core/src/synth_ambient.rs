@@ -1,13 +1,16 @@
 //! Ambient-space signed Boyar-Peralta (exact `dist=1` closure + `dist=2` diff-frequency scoring).
 //! Never freezes `ker(CoB^T)`.
 //!
-//! Phase 1 uses a clean portable `[i64; 32]` specialization (for `dim <= 32`) with a
-//! general `Vec<i64>` fallback for larger dimensions. Phase 2 adds compact `[i16; 16]` /
-//! `[i16; 32]` SIMD AVX-512 kernels and flat epoch-stamped open-addressing hash tables.
+//! Fast paths use compact `[i16; 16]` (32 B, `cols <= 16`) and `[i16; 32]` (64 B, `cols <= 32`)
+//! vectors backed by O(1)-clear `EpochMap` open-addressing hash tables and reusable per-thread
+//! `AmbientScratch` (zero heap allocations per trial, with Zen 4 AVX-512 overflow-checked ops).
+//! Inputs whose intermediate sums exceed `i16` range automatically fall back to the `[i64; 32]` path.
 
 use crate::algebra::BigRat;
+use crate::fast_hash::{EpochMap, hash_i16_16, hash_i16_32};
 use crate::format::SmsMatrix;
 use crate::rng::Rng;
+use crate::simd;
 use crate::synth_q::{IntCircuit, IntGate};
 use std::collections::HashMap;
 
@@ -67,7 +70,482 @@ pub fn to_vec32(row: &[i64]) -> Vec32 {
     out
 }
 
-/// Ambient-32D signed BP solver (portable baseline; replaced in hot CoB loops by Zen 4 fast path).
+#[derive(Clone, Copy, Default)]
+struct PairInfo {
+    a: u16,
+    b: u16,
+    sgn: i8,
+}
+
+trait AmbientVec: Copy + Eq + Default {
+    fn from_vec32(src: &Vec32) -> Option<Self>;
+    fn hash_fast(&self) -> u64;
+    fn sign_norm(self) -> Option<(Self, i8)>;
+    fn add_checked(&self, b: &Self) -> Option<Self>;
+    fn sub_checked(&self, b: &Self) -> Option<Self>;
+    fn l1(&self) -> i32;
+}
+
+impl AmbientVec for [i16; 16] {
+    #[inline(always)]
+    fn from_vec32(src: &Vec32) -> Option<Self> {
+        if src[16..].iter().any(|&x| x != 0) {
+            return None;
+        }
+        let mut out = [0i16; 16];
+        for c in 0..16 {
+            if src[c].abs() > 4096 {
+                return None;
+            }
+            out[c] = src[c] as i16;
+        }
+        Some(out)
+    }
+
+    #[inline(always)]
+    fn hash_fast(&self) -> u64 {
+        hash_i16_16(self)
+    }
+
+    #[inline(always)]
+    fn sign_norm(mut self) -> Option<(Self, i8)> {
+        for &x in &self {
+            if x != 0 {
+                if x > 0 {
+                    return Some((self, 1));
+                }
+                for v in &mut self {
+                    *v = -*v;
+                }
+                return Some((self, -1));
+            }
+        }
+        None
+    }
+
+    #[inline(always)]
+    fn add_checked(&self, b: &Self) -> Option<Self> {
+        simd::add_i16_16_portable(self, b)
+    }
+
+    #[inline(always)]
+    fn sub_checked(&self, b: &Self) -> Option<Self> {
+        simd::sub_i16_16_portable(self, b)
+    }
+
+    #[inline(always)]
+    fn l1(&self) -> i32 {
+        simd::l1_i16_16_portable(self)
+    }
+}
+
+impl AmbientVec for [i16; 32] {
+    #[inline(always)]
+    fn from_vec32(src: &Vec32) -> Option<Self> {
+        let mut out = [0i16; 32];
+        for c in 0..32 {
+            if src[c].abs() > 4096 {
+                return None;
+            }
+            out[c] = src[c] as i16;
+        }
+        Some(out)
+    }
+
+    #[inline(always)]
+    fn hash_fast(&self) -> u64 {
+        hash_i16_32(self)
+    }
+
+    #[inline(always)]
+    fn sign_norm(mut self) -> Option<(Self, i8)> {
+        for &x in &self {
+            if x != 0 {
+                if x > 0 {
+                    return Some((self, 1));
+                }
+                for v in &mut self {
+                    *v = -*v;
+                }
+                return Some((self, -1));
+            }
+        }
+        None
+    }
+
+    #[inline(always)]
+    fn add_checked(&self, b: &Self) -> Option<Self> {
+        simd::add_i16_32_portable(self, b)
+    }
+
+    #[inline(always)]
+    fn sub_checked(&self, b: &Self) -> Option<Self> {
+        simd::sub_i16_32_portable(self, b)
+    }
+
+    #[inline(always)]
+    fn l1(&self) -> i32 {
+        simd::l1_i16_32_portable(self)
+    }
+}
+
+/// Reusable per-thread scratchpad for zero-allocation ambient BP evaluations.
+pub struct AmbientScratchPool {
+    s16: AmbientScratch<[i16; 16]>,
+    s32: AmbientScratch<[i16; 32]>,
+}
+
+impl AmbientScratchPool {
+    pub fn new(d: usize, m: usize) -> Self {
+        Self {
+            s16: AmbientScratch::new(d, m),
+            s32: AmbientScratch::new(d, m),
+        }
+    }
+}
+
+struct AmbientScratch<V: Copy + Eq + Default> {
+    vecs: Vec<V>,
+    vec_zero: Vec<bool>,
+    vec_sign: Vec<i8>,
+    vset: EpochMap<V, u32>,
+    unsolved_map: EpochMap<V, u32>,
+    target_next: Vec<u32>,
+    target_sgn: Vec<i8>,
+    unsolved_list: Vec<(V, u64)>,
+    pair_map: EpochMap<V, PairInfo>,
+    hits: EpochMap<V, u32>,
+    hit_keys: Vec<(V, u64)>,
+    d1_buf: Vec<(V, u64)>,
+    scored: Vec<(u32, V, u64)>,
+    cands3: Vec<(i32, V, u64)>,
+    gates: Vec<IntGate>,
+    outputs: Vec<(usize, i8)>,
+}
+
+impl<V: Copy + Eq + Default> AmbientScratch<V> {
+    fn new(d: usize, m: usize) -> Self {
+        let pair_cap = ((d + 48) * (d + 48)).next_power_of_two().max(4096);
+        Self {
+            vecs: Vec::with_capacity(d + 128),
+            vec_zero: Vec::with_capacity(d + 128),
+            vec_sign: Vec::with_capacity(d + 128),
+            vset: EpochMap::with_capacity_pow2(512),
+            unsolved_map: EpochMap::with_capacity_pow2((m * 4).next_power_of_two().max(128)),
+            target_next: Vec::with_capacity(m),
+            target_sgn: Vec::with_capacity(m),
+            unsolved_list: Vec::with_capacity(m),
+            pair_map: EpochMap::with_capacity_pow2(pair_cap),
+            hits: EpochMap::with_capacity_pow2(2048),
+            hit_keys: Vec::with_capacity(512),
+            d1_buf: Vec::with_capacity(64),
+            scored: Vec::with_capacity(256),
+            cands3: Vec::with_capacity(512),
+            gates: Vec::with_capacity(128),
+            outputs: Vec::with_capacity(m),
+        }
+    }
+}
+
+/// Returns `None` if an entry overflows `i16` range (caller falls back to `[i64; 32]`).
+/// Returns `Some(None)` if the trial exceeded `cutoff` or encountered a zero target.
+fn solve_once_ambient_compact<const N: usize>(
+    cob_rows: &[Vec32],
+    targets: &[Vec32],
+    rng: &mut Rng,
+    top_k: usize,
+    allow_subopt: bool,
+    cutoff: usize,
+    sc: &mut AmbientScratch<[i16; N]>,
+) -> Option<Option<IntCircuit>>
+where
+    [i16; N]: AmbientVec,
+{
+    let d = cob_rows.len();
+    let m = targets.len();
+    sc.vecs.clear();
+    sc.vec_zero.clear();
+    sc.vec_sign.clear();
+    sc.vset.clear();
+    sc.unsolved_map.clear();
+    sc.target_next.clear();
+    sc.target_sgn.clear();
+    sc.unsolved_list.clear();
+    sc.pair_map.clear();
+    sc.hits.clear();
+    sc.hit_keys.clear();
+    sc.d1_buf.clear();
+    sc.scored.clear();
+    sc.cands3.clear();
+    sc.gates.clear();
+    sc.outputs.clear();
+
+    sc.target_next.resize(m, u32::MAX);
+    sc.target_sgn.resize(m, 1);
+    sc.outputs.resize(m, (0, 1));
+
+    for (j, r) in cob_rows.iter().enumerate() {
+        let v = <[i16; N] as AmbientVec>::from_vec32(r)?;
+        if let Some((nv, sgn)) = v.sign_norm() {
+            let h = nv.hash_fast();
+            sc.vset.insert_if_absent(nv, h, j as u32);
+            sc.vecs.push(nv);
+            sc.vec_zero.push(false);
+            sc.vec_sign.push(sgn);
+        } else {
+            sc.vecs.push([0i16; N]);
+            sc.vec_zero.push(true);
+            sc.vec_sign.push(1);
+        }
+    }
+
+    for (r, t) in targets.iter().enumerate() {
+        let tv = <[i16; N] as AmbientVec>::from_vec32(t)?;
+        let Some((nt, tsgn)) = tv.sign_norm() else {
+            return Some(None);
+        };
+        let h = nt.hash_fast();
+        if let Some(idx) = sc.vset.get(&nt, h) {
+            let i = idx as usize;
+            sc.outputs[r] = (i, tsgn * sc.vec_sign[i]);
+        } else {
+            sc.target_sgn[r] = tsgn;
+            if let Some(prev) = sc.unsolved_map.insert(nt, h, r as u32) {
+                sc.target_next[r] = prev;
+            } else {
+                sc.unsolved_list.push((nt, h));
+            }
+        }
+    }
+
+    let add_pair = |a: usize,
+                    b: usize,
+                    sgn: i8,
+                    sum_raw: Option<[i16; N]>,
+                    vset: &EpochMap<[i16; N], u32>,
+                    pair_map: &mut EpochMap<[i16; N], PairInfo>| {
+        if let Some(raw) = sum_raw
+            && let Some((nv, _)) = raw.sign_norm()
+        {
+            let h = nv.hash_fast();
+            if !vset.contains_key(&nv, h) {
+                pair_map.insert_if_absent(nv, h, PairInfo { a: a as u16, b: b as u16, sgn });
+            }
+        }
+    };
+
+    for i in 0..sc.vecs.len() {
+        if sc.vec_zero[i] {
+            continue;
+        }
+        let vi = sc.vecs[i];
+        for j in 0..i {
+            if sc.vec_zero[j] {
+                continue;
+            }
+            let vj = sc.vecs[j];
+            add_pair(i, j, 1, vi.add_checked(&vj), &sc.vset, &mut sc.pair_map);
+            add_pair(i, j, -1, vi.sub_checked(&vj), &sc.vset, &mut sc.pair_map);
+        }
+    }
+
+    let emit_wire = |nv: [i16; N],
+                     h: u64,
+                     pinfo: PairInfo,
+                     sc: &mut AmbientScratch<[i16; N]>|
+     -> Option<()> {
+        let a = pinfo.a as usize;
+        let b = pinfo.b as usize;
+        let sgn = pinfo.sgn;
+        let idx = sc.vecs.len();
+        let raw = if sgn >= 0 {
+            sc.vecs[a].add_checked(&sc.vecs[b])?
+        } else {
+            sc.vecs[a].sub_checked(&sc.vecs[b])?
+        };
+        let (_, rsgn) = raw.sign_norm()?;
+        let ca = rsgn * sc.vec_sign[a];
+        let cb = rsgn * sgn * sc.vec_sign[b];
+        let (ga, gb, gsign, wsgn) = match (ca, cb) {
+            (1, 1) => (a, b, 1i8, 1i8),
+            (1, -1) => (a, b, -1i8, 1i8),
+            (-1, 1) => (b, a, -1i8, 1i8),
+            (-1, -1) => (a, b, 1i8, -1i8),
+            _ => unreachable!(),
+        };
+        sc.gates.push(IntGate { a: ga, b: gb, sign: gsign });
+        sc.vecs.push(nv);
+        sc.vec_zero.push(false);
+        sc.vec_sign.push(wsgn);
+        sc.vset.insert(nv, h, idx as u32);
+        sc.pair_map.remove(&nv, h);
+        if let Some(mut r_u32) = sc.unsolved_map.remove(&nv, h) {
+            while r_u32 != u32::MAX {
+                let r = r_u32 as usize;
+                sc.outputs[r] = (idx, sc.target_sgn[r] * wsgn);
+                r_u32 = sc.target_next[r];
+            }
+            if let Some(pos) = sc.unsolved_list.iter().position(|&(v, _)| v == nv) {
+                sc.unsolved_list.swap_remove(pos);
+            }
+        }
+        for j in 0..idx {
+            if sc.vec_zero[j] {
+                continue;
+            }
+            let vj = sc.vecs[j];
+            add_pair(idx, j, 1, nv.add_checked(&vj), &sc.vset, &mut sc.pair_map);
+            add_pair(idx, j, -1, nv.sub_checked(&vj), &sc.vset, &mut sc.pair_map);
+        }
+        Some(())
+    };
+
+    while !sc.unsolved_list.is_empty() {
+        if sc.gates.len() >= cutoff {
+            return Some(None);
+        }
+        sc.d1_buf.clear();
+        for &(tv, th) in &sc.unsolved_list {
+            if sc.pair_map.contains_key(&tv, th) {
+                sc.d1_buf.push((tv, th));
+            }
+        }
+        if !sc.d1_buf.is_empty() {
+            let (pick, ph) = if sc.d1_buf.len() == 1 {
+                sc.d1_buf[0]
+            } else {
+                sc.d1_buf[rng.gen_range_usize(sc.d1_buf.len())]
+            };
+            let pinfo = sc.pair_map.get(&pick, ph)?;
+            emit_wire(pick, ph, pinfo, sc)?;
+            continue;
+        }
+
+        sc.hits.clear();
+        sc.hit_keys.clear();
+        for &(tv, _) in &sc.unsolved_list {
+            for (j, vj) in sc.vecs.iter().enumerate() {
+                if sc.vec_zero[j] {
+                    continue;
+                }
+                if let Some(sp_raw) = tv.add_checked(vj)
+                    && let Some((dp, _)) = sp_raw.sign_norm()
+                {
+                    let dh = dp.hash_fast();
+                    if sc.pair_map.contains_key(&dp, dh) {
+                        let cnt = sc.hits.get_mut_or_insert(dp, dh, 0);
+                        if *cnt == 0 {
+                            sc.hit_keys.push((dp, dh));
+                        }
+                        *cnt += 1;
+                    }
+                }
+                if let Some(sm_raw) = tv.sub_checked(vj)
+                    && let Some((dm, _)) = sm_raw.sign_norm()
+                {
+                    let dh = dm.hash_fast();
+                    if sc.pair_map.contains_key(&dm, dh) {
+                        let cnt = sc.hits.get_mut_or_insert(dm, dh, 0);
+                        if *cnt == 0 {
+                            sc.hit_keys.push((dm, dh));
+                        }
+                        *cnt += 1;
+                    }
+                }
+            }
+        }
+        if !sc.hit_keys.is_empty() {
+            sc.scored.clear();
+            for &(k, kh) in &sc.hit_keys {
+                if let Some(cnt) = sc.hits.get(&k, kh) {
+                    sc.scored.push((cnt, k, kh));
+                }
+            }
+            sc.scored.sort_unstable_by(|x, y| y.0.cmp(&x.0));
+            let best_sc = sc.scored[0].0;
+            let min_sc = if allow_subopt {
+                best_sc.saturating_sub(1).max(1)
+            } else {
+                best_sc
+            };
+            let mut end = 0usize;
+            while end < sc.scored.len() && end < top_k.max(1) && sc.scored[end].0 >= min_sc {
+                end += 1;
+            }
+            let (_, chosen, ch) = if end <= 1 {
+                sc.scored[0]
+            } else {
+                sc.scored[rng.gen_range_usize(end)]
+            };
+            let pinfo = sc.pair_map.get(&chosen, ch)?;
+            emit_wire(chosen, ch, pinfo, sc)?;
+            continue;
+        }
+
+        let (best_tv, _) = *sc.unsolved_list.iter().min_by_key(|(v, _)| v.l1())?;
+        let best_l1 = best_tv.l1();
+        sc.cands3.clear();
+        for (&pk, _) in sc.pair_map.iter() {
+            if pk.l1() > best_l1 + 6 {
+                continue;
+            }
+            let dm = best_tv.sub_checked(&pk)?.l1();
+            let dp = best_tv.add_checked(&pk)?.l1();
+            let d1v = dm.min(dp);
+            if d1v < best_l1 {
+                sc.cands3.push((d1v, pk, pk.hash_fast()));
+            }
+        }
+        if sc.cands3.is_empty() {
+            return Some(None);
+        }
+        sc.cands3.sort_unstable_by_key(|x| x.0);
+        let lim = top_k.max(1).min(sc.cands3.len());
+        let (_, chosen, ch) = if lim == 1 {
+            sc.cands3[0]
+        } else {
+            sc.cands3[rng.gen_range_usize(lim)]
+        };
+        let pinfo = sc.pair_map.get(&chosen, ch)?;
+        emit_wire(chosen, ch, pinfo, sc)?;
+    }
+
+    Some(Some(IntCircuit {
+        n_in: d,
+        gates: sc.gates.clone(),
+        outputs: sc.outputs.clone(),
+        out_scales: vec![BigRat::one(); m],
+    }))
+}
+
+/// Zero-allocation fast ambient BP solver with automatic `[i64; 32]` overflow fallback.
+pub(crate) fn solve_once_ambient_with_pool(
+    cob_rows: &[Vec32],
+    targets: &[Vec32],
+    cols: usize,
+    rng: &mut Rng,
+    top_k: usize,
+    allow_subopt: bool,
+    cutoff: usize,
+    pool: &mut AmbientScratchPool,
+) -> Option<IntCircuit> {
+    if cols <= 16 {
+        if let Some(res) = solve_once_ambient_compact::<16>(
+            cob_rows, targets, rng, top_k, allow_subopt, cutoff, &mut pool.s16,
+        ) {
+            return res;
+        }
+    } else if cols <= 32
+        && let Some(res) = solve_once_ambient_compact::<32>(
+            cob_rows, targets, rng, top_k, allow_subopt, cutoff, &mut pool.s32,
+        )
+    {
+        return res;
+    }
+    solve_once_ambient_32d(cob_rows, targets, rng, top_k, allow_subopt, cutoff)
+}
+
+/// General `[i64; 32]` ambient-32D signed BP solver (overflow fallback for compact `i16` path).
 pub(crate) fn solve_once_ambient_32d(
     cob_rows: &[Vec32],
     targets: &[Vec32],

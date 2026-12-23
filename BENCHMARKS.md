@@ -70,3 +70,19 @@ Reference comparison tools (read-only, never committed to this repo):
 | `48_203_16CoB_R` (`Z[1/2]`, 100t, 1T) | `221.69 ms` | `58.06 ms` | **`32.20 ms`** | **`6.88x`** (`7.38x` vs P1) | `14+2sh=16` (tie PLinOpt) |
 | `49_156_L` (`Z`, 100t, 1T) | `177.31 ms` | `72.43 ms` | **`70.44 ms`** | **`2.52x`** (`2.54x` vs P1) | **`42+0u=42`** (beats PLinOpt `44` & ATS `47`) |
 | `Toom4_P` (`Q`, 100t, 1T) | `1408.37 ms` | `337.14 ms` | **`159.30 ms`** | **`8.84x`** (`8.18x` vs P1) | `37+3sh+5sc=45` (`-9` mults vs PLinOpt) |
+
+### Step 2.2c — Compact Ambient-BP Scratchpad, Parallel WyHash-Style Vector Hashing & Cache-Line-Padded Atomics
+
+- Replaced `[i64; 32]` (256 B) and per-trial `HashMap` allocations in `synth_ambient.rs` with compact `[i16; 16]` (32 B) / `[i16; 32]` (64 B) backed by O(1)-clear `EpochMap` and reusable per-thread `AmbientScratchPool` (with automatic fallback to `[i64; 32]` on overflow).
+- Removed per-vector `#[target_feature]` call boundaries from `AmbientVec` ops (avoiding call-overhead regression vs. outer-loop SIMD dispatch).
+- Replaced sequential 4x/8x `mix64` chains in `hash_i16_16` / `hash_i16_32` with ILP-friendly parallel multiply-xor mixing.
+- Converted hot shared atomics in `cob_f2.rs` and `cob_q.rs` to `#[repr(align(64))] CachePaddedAtomicUsize` to eliminate cross-CCD false sharing.
+
+| Case | Before 2.2c | Step 2.2c Portable | Step 2.2c AVX-512 | Speedup |
+| :--- | ---: | ---: | ---: | :---: |
+| `ambient_48_d16` (200 evals, 1T) | `320.00 ms` (`625 evals/s`) | `64.31 ms` (`3,110 evals/s`) | **`62.92 ms`** (`3,178 evals/s`) | **`5.09x`** |
+| `48_203_16CoB_L` (`Z[1/2]`, 100t, 1T) | `33.73 ms` | `53.28 ms` | **`30.49 ms`** | **`1.11x`** (`7.61x` vs P1) |
+| `48_203_16CoB_R` (`Z[1/2]`, 100t, 1T) | `33.55 ms` | `53.72 ms` | **`31.02 ms`** | **`1.08x`** (`7.66x` vs P1) |
+| `Toom4_P` (`Q`, 100t, 1T) | `173.97 ms` | `311.26 ms` | **`153.58 ms`** | **`1.13x`** (`8.48x` vs P1) |
+| `48_201_L` (`Z[1/2]`, 100t, 1T) | `576.37 ms` | `1083.79 ms` | **`568.19 ms`** | **`12.42x`** vs P1 |
+| `49_156_L` (`Z`, 100t, 1T) | `70.40 ms` | `79.40 ms` | **`69.26 ms`** | **`2.58x`** vs P1 |

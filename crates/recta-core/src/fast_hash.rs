@@ -28,27 +28,39 @@ pub fn hash_i64_slice(slice: &[i64]) -> u64 {
 
 #[inline(always)]
 pub fn hash_i16_16(v: &[i16; 16]) -> u64 {
-    let mut h = 0x9E37_79B9_7F4A_7C15u64;
     unsafe {
         let p = v.as_ptr() as *const u64;
-        h = mix64(h ^ p.read_unaligned());
-        h = mix64(h ^ p.add(1).read_unaligned().rotate_left(17));
-        h = mix64(h ^ p.add(2).read_unaligned().rotate_left(31));
-        h = mix64(h ^ p.add(3).read_unaligned().rotate_left(47));
+        let a = p.read_unaligned();
+        let b = p.add(1).read_unaligned();
+        let c = p.add(2).read_unaligned();
+        let d = p.add(3).read_unaligned();
+        let h1 = (a ^ 0x9E37_79B9_7F4A_7C15).wrapping_mul(b ^ 0xBF58_476D_1CE4_E5B9);
+        let h2 = (c ^ 0x517C_C1B7_2722_0A95).wrapping_mul(d ^ 0x94D0_49BB_1331_11EB);
+        let x = h1 ^ h2.rotate_left(29) ^ a.wrapping_add(c).rotate_left(13) ^ b.wrapping_add(d).rotate_left(43);
+        mix64(x)
     }
-    h
 }
 
 #[inline(always)]
 pub fn hash_i16_32(v: &[i16; 32]) -> u64 {
-    let mut h = 0x9E37_79B9_7F4A_7C15u64;
     unsafe {
         let p = v.as_ptr() as *const u64;
-        for i in 0..8 {
-            h = mix64(h ^ p.add(i).read_unaligned().wrapping_add((i as u64).wrapping_mul(0xD1B5_4A32_D192_ED03)));
-        }
+        let mut h1 = 0x9E37_79B9_7F4A_7C15u64;
+        let mut h2 = 0x517C_C1B7_2722_0A95u64;
+        let a0 = p.read_unaligned();
+        let a1 = p.add(1).read_unaligned();
+        let a2 = p.add(2).read_unaligned();
+        let a3 = p.add(3).read_unaligned();
+        let a4 = p.add(4).read_unaligned();
+        let a5 = p.add(5).read_unaligned();
+        let a6 = p.add(6).read_unaligned();
+        let a7 = p.add(7).read_unaligned();
+        h1 ^= (a0 ^ 0xBF58_476D_1CE4_E5B9).wrapping_mul(a1 ^ 0x94D0_49BB_1331_11EB);
+        h2 ^= (a2 ^ 0xD1B5_4A32_D192_ED03).wrapping_mul(a3 ^ 0x9E37_79B9_7F4A_7C15);
+        h1 = h1.rotate_left(23) ^ (a4 ^ 0x94D0_49BB_1331_11EB).wrapping_mul(a5 ^ 0x517C_C1B7_2722_0A95);
+        h2 = h2.rotate_left(31) ^ (a6 ^ 0xBF58_476D_1CE4_E5B9).wrapping_mul(a7 ^ 0xD1B5_4A32_D192_ED03);
+        mix64(h1 ^ h2.rotate_left(17))
     }
-    h
 }
 
 /// Cache-line-padded atomic counter to eliminate false sharing between CCD0 and CCD1.

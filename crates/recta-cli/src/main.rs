@@ -890,6 +890,48 @@ fn run_bench(
             );
         }
     }
+    // Also benchmark Ambient-BP Z[1/2] throughput if 48_203_L and 48_203-16CoB_L are present.
+    let m48 = data_dir.join("4x4x4_48_203_L.sms");
+    let c48 = data_dir.join("4x4x4_48_203-16CoB_L.sms");
+    if m48.exists() && c48.exists() {
+        let mut times = Vec::with_capacity(repeats);
+        let mut last_q = 0usize;
+        let stop = AtomicBool::new(false);
+        let amb_trials = 200usize;
+        for _ in 0..repeats {
+            let cfg = CobQConfig {
+                matrix_path: m48.clone(),
+                transpose: false,
+                cob_init_path: Some(c48.clone()),
+                fixed_cob: true,
+                d: 16,
+                eval_only: true,
+                trials: amb_trials,
+                time_budget_s: 30,
+                threads,
+                seed: 42,
+                bp_mode: false,
+                ambient: true,
+                out_prefix: None,
+                pin,
+            };
+            let s = run_cob_q(&cfg, &stop, |_| {})?;
+            times.push(s.elapsed_s * 1000.0);
+            last_q = s.best_q;
+        }
+        let med_ms = median_f64(times);
+        let eps = amb_trials as f64 / (med_ms / 1000.0).max(1e-6);
+        rows.push(serde_json::json!({
+            "case": "ambient_48_d16", "ring": "Z[1/2]", "shape": "48x16",
+            "median_ms": med_ms, "q": last_q, "evals": amb_trials, "evals_per_s": eps,
+        }));
+        if !as_json {
+            println!(
+                "{:<16} {:<6} {:>6} | {med_ms:>7.2}ms | q={last_q} evals={amb_trials} ({eps:.0} evals/s)",
+                "ambient_48_d16", "Z[1/2]", "48x16",
+            );
+        }
+    }
     if as_json {
         println!(
             "{}",
