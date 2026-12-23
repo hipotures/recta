@@ -8,7 +8,7 @@ use crate::backend::KernelBounds;
 use crate::circuit::F2Circuit;
 use crate::format::{SmsMatrix, verify_brent_f2, verify_slp_text_f2, write_atomic_text};
 use crate::rng::Rng;
-use crate::synth_f2::{BpConfig, bp_once_f2, bp_optimize_f2, greedy_xor_f2};
+use crate::synth_f2::{BpConfig, bp_optimize_f2, greedy_xor_f2};
 use crate::topology::{PinMode, pin_current_thread, worker_pin_list};
 use anyhow::{Context, Result, bail};
 use std::collections::{BTreeSet, HashMap};
@@ -264,6 +264,40 @@ struct RectLegBest {
     alt_circ: F2Circuit,
 }
 
+#[inline]
+pub(crate) fn basis_swap_weight(m_alt: &[u16], slot: usize, r_idx: usize) -> usize {
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    {
+        if crate::simd::use_avx512() && m_alt.len() >= 16 {
+            return unsafe { crate::simd::basis_swap_weight_avx512(m_alt, slot, r_idx) };
+        }
+    }
+    basis_swap_weight_portable(m_alt, slot, r_idx)
+}
+
+#[inline]
+pub(crate) fn apply_basis_swap(m_alt: &mut [u16], basis_rows: &mut [usize; 16], slot: usize, r_idx: usize) {
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    {
+        if crate::simd::use_avx512() && m_alt.len() >= 16 {
+            unsafe { crate::simd::apply_basis_swap_avx512(m_alt, basis_rows, slot, r_idx); }
+            return;
+        }
+    }
+    apply_basis_swap_portable(m_alt, basis_rows, slot, r_idx);
+}
+
+#[inline]
+pub(crate) fn cob_metrics_f2(rows: &[u16], m: &[u16; 16]) -> (usize, usize) {
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    {
+        if crate::simd::use_avx512() {
+            return unsafe { crate::simd::cob_metrics_f2_avx512(rows, m) };
+        }
+    }
+    cob_metrics_f2_portable(rows, m)
+}
+
 fn search_sq_chunk(
     m_rows: &[u16],
     batch_restarts: usize,
@@ -296,6 +330,10 @@ fn search_sq_chunk(
                     }
                     let mut rng = Rng::stream(seed, tid as u64, id as u64);
                     let (mut basis_rows, b_inv) = random_invertible_basis(m_rows, &mut rng);
+                    let mut basis_mask = 0u64;
+                    for &br in &basis_rows {
+                        basis_mask |= 1u64 << br;
+                    }
                     let mut m_alt = matmul_f2_m16(m_rows, &b_inv);
                     let mut cur_w = naive_excess_u16(&m_alt);
                     let mut stagnant = 0usize;
@@ -304,10 +342,10 @@ fn search_sq_chunk(
                         let mut best_r = None;
                         let mut best_w = cur_w;
                         for cand in 0..r {
-                            if basis_rows.contains(&cand) || (m_alt[cand] >> slot) & 1 == 0 {
+                            if (basis_mask >> cand) & 1 != 0 || (m_alt[cand] >> slot) & 1 == 0 {
                                 continue;
                             }
-                            let nw = basis_swap_weight_portable(&m_alt, slot, cand);
+                            let nw = basis_swap_weight(&m_alt, slot, cand);
                             if nw < best_w || (nw == best_w && rng.gen_bool(0.05)) {
                                 best_w = nw;
                                 best_r = Some(cand);
@@ -315,7 +353,10 @@ fn search_sq_chunk(
                         }
                         if let Some(cand) = best_r {
                             let improved = best_w < cur_w;
-                            apply_basis_swap_portable(&mut m_alt, &mut basis_rows, slot, cand);
+                            let old_r = basis_rows[slot];
+                            basis_mask &= !(1u64 << old_r);
+                            basis_mask |= 1u64 << cand;
+                            apply_basis_swap(&mut m_alt, &mut basis_rows, slot, cand);
                             cur_w = best_w;
                             if improved {
                                 stagnant = 0;
@@ -338,13 +379,14 @@ fn search_sq_chunk(
                 }
                 let mut best: Option<SqLegBest> = None;
                 let mut rng = Rng::from_seed(seed ^ 0xBEEF_CAFE ^ (tid as u64));
+                let mut bp_sc = crate::synth_f2::BpScratch::new(16);
                 let bp_det = BpConfig { runs: 1, slack: 0, prob: 0.0, seed: 0, threads: 1, pin: PinMode::Off };
                 let bp_rnd = BpConfig { runs: 1, slack: 1, prob: 0.4, seed: 0, threads: 1, pin: PinMode::Off };
                 for (_, basis_rows, m_alt) in local_top {
                     let targets_u64: Vec<u64> = m_alt.iter().map(|&x| x as u64).collect();
-                    let mut best_c = bp_once_f2(16, &targets_u64, &bp_det, &mut rng);
+                    let mut best_c = crate::synth_f2::bp_once_f2_with_scratch(16, &targets_u64, &bp_det, &mut rng, &mut bp_sc);
                     for _ in 0..2 {
-                        let c = bp_once_f2(16, &targets_u64, &bp_rnd, &mut rng);
+                        let c = crate::synth_f2::bp_once_f2_with_scratch(16, &targets_u64, &bp_rnd, &mut rng, &mut bp_sc);
                         if c.gate_count() < best_c.gate_count() {
                             best_c = c;
                         }
@@ -1632,22 +1674,22 @@ pub fn run_cob_iso_f2(
                                     0 => {
                                         let ml = kron_4x4_f2(m, cur_y);
                                         let mp = kron_4x4_f2(transp_gl4_f2(mi), tx_zi);
-                                        let (nl, cnl) = cob_metrics_f2_portable(cl_ref, &ml);
-                                        let (np, cnp) = cob_metrics_f2_portable(cp_ref, &mp);
+                                        let (nl, cnl) = cob_metrics_f2(cl_ref, &ml);
+                                        let (np, cnp) = cob_metrics_f2(cp_ref, &mp);
                                         (3 * (np - cnp) + (nl - cnl), np - cnp, nl - cnl)
                                     }
                                     1 => {
                                         let mr = kron_4x4_f2(tx_yi, m);
                                         let mp = kron_4x4_f2(tx_xi, transp_gl4_f2(mi));
-                                        let (nr, cnr) = cob_metrics_f2_portable(cr_ref, &mr);
-                                        let (np, cnp) = cob_metrics_f2_portable(cp_ref, &mp);
+                                        let (nr, cnr) = cob_metrics_f2(cr_ref, &mr);
+                                        let (np, cnp) = cob_metrics_f2(cp_ref, &mp);
                                         (3 * (np - cnp) + (nr - cnr), np - cnp, nr - cnr)
                                     }
                                     _ => {
                                         let ml = kron_4x4_f2(cur_x, m);
                                         let mr = kron_4x4_f2(transp_gl4_f2(mi), cur_z);
-                                        let (nl, cnl) = cob_metrics_f2_portable(cl_ref, &ml);
-                                        let (nr, cnr) = cob_metrics_f2_portable(cr_ref, &mr);
+                                        let (nl, cnl) = cob_metrics_f2(cl_ref, &ml);
+                                        let (nr, cnr) = cob_metrics_f2(cr_ref, &mr);
                                         ((nl - cnl) + (nr - cnr), nl - cnl, nr - cnr)
                                     }
                                 };

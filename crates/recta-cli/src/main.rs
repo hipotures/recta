@@ -353,6 +353,7 @@ fn main() -> Result<()> {
     let cli = Cli::parse();
     let req_backend = BackendKind::parse(&cli.backend).map_err(anyhow::Error::msg)?;
     let (backend, note) = CpuBackend::select(req_backend);
+    recta_core::simd::set_force_portable(backend.resolved_kind() == recta_core::backend::ResolvedBackend::Portable);
     if let Some(msg) = note {
         eprintln!("[recta] {msg}");
     }

@@ -36,3 +36,22 @@ Reference comparison tools (read-only, never committed to this repo):
 | `49_156_L` | `Z` | `49x16` | `178.65 ms` | `48` add + `1` uneg = `49` | `+4` adds (target for Phase 2) |
 | `Toom4_P` | `Q` | `7x7` | `1302.48 ms` | `39` add + `3` sh + `5` sc + `0` uneg = `47` | **`-9` mults** (`+18` adds) |
 | `cob_f2_47_d16` | `F_2` | `4x4:47` | `115.14 ms` | `core=165`, `cob=74`, `192` evals (`1668 bases/s`) | — |
+
+## Phase 2 — Iterative Zen 4 (Ryzen 9 7950X3D) Optimization Log
+
+### Step 2.2a — Zero-Alloc `BpScratch` + `[u64; 1024]` Bitmap + `FlatPairTable` + AVX-512 `F_2` Kernels
+
+- Replaced per-trial `HashMap`/`HashSet`/64 KiB `Vec<u8>` allocations in `bp_once_f2` with reusable per-thread `BpScratch` (`[u64; 1024]` bitmap dedup, direct `u16[65536]` lookup table, `init_dist` copy).
+- Added runtime-dispatched Zen 4 AVX-512 kernels (`crates/recta-core/src/simd.rs`):
+  - `update_dist_inplace_avx512` (`_mm512_permutexvar_epi8` VBMI + `_mm512_adds_epu8` + `_mm512_min_epu8`).
+  - `basis_swap_weight_avx512`, `apply_basis_swap_avx512`, and `cob_metrics_f2_avx512` (`_mm512_popcnt_epi16` `vpopcntw`).
+- Replaced `basis_rows.contains(&cand)` with `basis_mask: u64` in `cob_f2`.
+- Replaced per-gate SipHash `HashMap` in `solve_once_signed_gi` with O(1)-clear epoch-stamped `FlatPairTable`.
+
+| Case | Phase 1 Portable | Step 2.2a Portable | Step 2.2a AVX-512 | Speedup vs Phase 1 |
+| :--- | ---: | ---: | ---: | :---: |
+| `47_166_L` (`F_2`, 100r, 1T) | `218.28 ms` | `158.01 ms` | **`17.24 ms`** (`48` XORs) | **`12.66x`** (`2.20x` faster than PLinOpt `38 ms`, `-8` XORs) |
+| `47_166_R` (`F_2`, 100r, 1T) | `211.43 ms` | `167.79 ms` | **`15.33 ms`** (`51` XORs) | **`13.79x`** (`1.50x` faster than PLinOpt `23 ms`, `-5` XORs) |
+| `cob_f2_47_d16` (64r, 1T) | `115.14 ms` | `95.31 ms` | **`14.52 ms`** (`13,220 bases/s`) | **`7.93x`** (`7.99x` faster than ATS `116 ms`) |
+| `49_156_L` (`Z`, 100t, 1T) | `178.65 ms` | `166.52 ms` | `177.31 ms` (`46` add, `0` uneg) | improved `-3` ops |
+| `Toom4_P` (`Q`, 100t, 1T) | `1302.48 ms` | `1407.59 ms` | `1408.37 ms` (`38` add, `8` mult, `0` uneg) | improved `-1` op |

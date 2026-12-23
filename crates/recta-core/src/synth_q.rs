@@ -3,12 +3,13 @@
 
 use crate::algebra::{BigRat, BigUint, RingKind, mod_add_u64, mod_centered, mod_inv_u64, mod_mul_u64, mod_norm_i128};
 use crate::circuit::{Circuit, LinearOp};
+use crate::fast_hash::{CachePaddedAtomicUsize, FlatPairTable};
 use crate::format::SmsMatrix;
 use crate::rng::Rng;
 use crate::topology::{PinMode, pin_current_thread, worker_pin_list};
 use anyhow::{Context, Result};
 use std::collections::{BTreeMap, HashMap};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::Ordering;
 use std::thread;
 
 #[derive(Clone, Debug)]
@@ -340,8 +341,7 @@ pub(crate) fn solve_once_signed_gi(
     }
 
     let mut gates: Vec<IntGate> = Vec::with_capacity(64);
-    let mut pair_scores: HashMap<(usize, usize, i8), i64> = HashMap::with_capacity(1024);
-    let mut finish_hits: HashMap<(usize, usize, i8), i64> = HashMap::with_capacity(128);
+    let mut pair_tbl = FlatPairTable::with_capacity_pow2(1024);
     let mut cands: Vec<(i64, u32, usize, usize, i8)> = Vec::with_capacity(256);
 
     while remaining > 0 {
@@ -350,8 +350,7 @@ pub(crate) fn solve_once_signed_gi(
         }
         let mut direct_done = false;
         let mut single_two: Option<(usize, usize, i8)> = None;
-        pair_scores.clear();
-        finish_hits.clear();
+        pair_tbl.clear();
 
         for (r, row) in rows.iter().enumerate() {
             if !active_flag[r] || done[r].is_some() {
@@ -368,9 +367,8 @@ pub(crate) fn solve_once_signed_gi(
                 let (a, ca) = row[0];
                 let (b, cb) = row[1];
                 let sign = if (ca > 0) == (cb > 0) { 1i8 } else { -1i8 };
-                let key = (a, b, sign);
-                *pair_scores.entry(key).or_insert(0) += 1;
-                *finish_hits.entry(key).or_insert(0) += 1;
+                let (lo, hi) = if a < b { (a, b) } else { (b, a) };
+                pair_tbl.add(lo, hi, sign, 1, 1);
                 continue;
             }
             let m = row.len();
@@ -380,15 +378,14 @@ pub(crate) fn solve_once_signed_gi(
                     let (b, cb) = row[j];
                     let sign = if (ca > 0) == (cb > 0) { 1i8 } else { -1i8 };
                     let gain = ca.abs().min(cb.abs());
-                    let key = if a < b { (a, b, sign) } else { (b, a, sign) };
-                    *pair_scores.entry(key).or_insert(0) += gain;
+                    let (lo, hi) = if a < b { (a, b) } else { (b, a) };
+                    pair_tbl.add(lo, hi, sign, gain, 0);
                 }
             }
         }
 
         if let Some((r, a, sgn)) = single_two {
-            let max_pair = pair_scores.values().copied().max().unwrap_or(0);
-            if max_pair < 2 {
+            if pair_tbl.max_score() < 2 {
                 let new_id = n_in + gates.len();
                 gates.push(IntGate { a, b: a, sign: 1 });
                 done[r] = Some((new_id, sgn));
@@ -419,8 +416,7 @@ pub(crate) fn solve_once_signed_gi(
         }
 
         cands.clear();
-        for (&(a, b, sign), &sc) in &pair_scores {
-            let fh = finish_hits.get(&(a, b, sign)).copied().unwrap_or(0);
+        for (a, b, sign, sc, fh) in pair_tbl.iter() {
             let total = sc * 100 + fh * (finish_bonus as i64);
             if total > 0 {
                 cands.push((total, rng.next_u32(), a, b, sign));
@@ -1139,7 +1135,7 @@ fn synthesize_q_matrix_direct(mat: &SmsMatrix, ring: RingKind, cfg: &OptQConfig)
     let (int_rows, out_scales) = mat.to_scaled_int_rows()?;
     let n_in = mat.cols;
     let adj = find_exact_triangles(&int_rows);
-    let best_score = AtomicUsize::new(usize::MAX);
+    let best_score = CachePaddedAtomicUsize::new(usize::MAX);
     let trials = cfg.trials.max(1);
     let nt = cfg.threads.max(1).min(trials);
     let per_thread = trials.div_ceil(nt);
@@ -1153,7 +1149,7 @@ fn synthesize_q_matrix_direct(mat: &SmsMatrix, ring: RingKind, cfg: &OptQConfig)
             let rows_ref = &int_rows;
             let scales_ref = &out_scales;
             let adj_ref = &adj;
-            let best_ref = &best_score;
+            let best_ref = &best_score.inner;
             let pin_cpu = pins[tid];
             handles.push(s.spawn(move || {
                 if let Some(cpu) = pin_cpu {
@@ -1162,6 +1158,7 @@ fn synthesize_q_matrix_direct(mat: &SmsMatrix, ring: RingKind, cfg: &OptQConfig)
                 let mut rng = Rng::stream(cfg.seed, tid as u64, 0);
                 let mut local_best: Option<Circuit> = None;
                 let mut local_key = (usize::MAX, usize::MAX, usize::MAX);
+                let mut local_best_gates = usize::MAX;
                 for t in start..end {
                     let top_k = [1, 2, 3, 5, 8][t % 5];
                     let finish_bonus = [0, 25, 80, 150][(t / 5) % 4];
@@ -1193,6 +1190,10 @@ fn synthesize_q_matrix_direct(mat: &SmsMatrix, ring: RingKind, cfg: &OptQConfig)
                         )
                     };
                     if let Some(ic) = cand {
+                        // Only pay for BigRat `optimize_peephole` when raw gate count is competitive!
+                        if ic.gates.len() > local_best_gates.saturating_add(3) {
+                            continue;
+                        }
                         let circ = ic.to_circuit(ring).optimize_peephole();
                         let st = circ.stats();
                         let u = if cfg.allow_row_sign { 0 } else { st.unary_neg };
@@ -1200,6 +1201,7 @@ fn synthesize_q_matrix_direct(mat: &SmsMatrix, ring: RingKind, cfg: &OptQConfig)
                         let key = (tot, st.mult_like(), u);
                         if key < local_key {
                             local_key = key;
+                            local_best_gates = st.add_sub;
                             best_ref.fetch_min(tot, Ordering::Relaxed);
                             local_best = Some(circ);
                         }

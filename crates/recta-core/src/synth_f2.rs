@@ -1,12 +1,15 @@
 //! Boyar-Peralta randomized XOR-SLP synthesis (exact `2^n_in` distance table for `n_in <= 16`)
 //! plus portable greedy-intersection fallback for arbitrary `n_in`.
+//!
+//! Uses a reusable per-thread `BpScratch` with zero hot-loop heap allocations,
+//! direct `u16` lookup tables, and `[u64; 1024]` bitmaps for `O(1)` candidate dedup.
 
 use crate::backend::{KernelBounds, ResourceLimitNotice};
 use crate::circuit::F2Circuit;
 use crate::format::SmsMatrix;
 use crate::rng::Rng;
 use crate::topology::{PinMode, pin_current_thread, worker_pin_list};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
 
@@ -33,8 +36,110 @@ impl Default for BpConfig {
     }
 }
 
+/// Reusable per-thread scratchpad for exact `n_in <= 16` Boyar-Peralta synthesis.
+pub struct BpScratch {
+    init_dist: Vec<u8>,
+    dist: Vec<u8>,
+    /// Direct lookup: `sig_present[v]` bit is 1 iff `v` is currently in `base`.
+    sig_present: Box<[u64; 1024]>,
+    sig_idx: Box<[u16; 65536]>,
+    /// Candidate dedup bitmap (8 KiB, stays in L1d).
+    seen_cand: Box<[u64; 1024]>,
+    base: Vec<u16>,
+    gates: Vec<(usize, usize)>,
+    rem_targets: Vec<u16>,
+    tdist: Vec<u8>,
+    candidates: Vec<(usize, usize, usize, u16)>,
+    seen_words_dirty: Vec<u16>,
+    sig_words_dirty: Vec<u16>,
+}
+
+impl BpScratch {
+    pub fn new(n_in: usize) -> Self {
+        let tbl_len = 1usize << n_in.min(16);
+        let mut init_dist = vec![0u8; tbl_len];
+        for (v, d) in init_dist.iter_mut().enumerate().skip(1) {
+            *d = (v.count_ones() as u8).saturating_sub(1);
+        }
+        Self {
+            init_dist,
+            dist: vec![0u8; tbl_len],
+            sig_present: Box::new([0u64; 1024]),
+            sig_idx: Box::new([0u16; 65536]),
+            seen_cand: Box::new([0u64; 1024]),
+            base: Vec::with_capacity(128),
+            gates: Vec::with_capacity(128),
+            rem_targets: Vec::with_capacity(64),
+            tdist: Vec::with_capacity(64),
+            candidates: Vec::with_capacity(256),
+            seen_words_dirty: Vec::with_capacity(256),
+            sig_words_dirty: Vec::with_capacity(128),
+        }
+    }
+
+    #[inline]
+    fn ensure_n_in(&mut self, n_in: usize) {
+        let tbl_len = 1usize << n_in;
+        if self.init_dist.len() != tbl_len {
+            self.init_dist.resize(tbl_len, 0);
+            self.init_dist[0] = 0;
+            for (v, d) in self.init_dist.iter_mut().enumerate().skip(1) {
+                *d = (v.count_ones() as u8).saturating_sub(1);
+            }
+            self.dist.resize(tbl_len, 0);
+        }
+    }
+
+    #[inline]
+    fn mark_sig(&mut self, v: u16, idx: usize) {
+        let w = (v >> 6) as usize;
+        let b = 1u64 << (v & 63);
+        if self.sig_present[w] == 0 {
+            self.sig_words_dirty.push(w as u16);
+        }
+        self.sig_present[w] |= b;
+        self.sig_idx[v as usize] = idx as u16;
+    }
+
+    #[inline]
+    fn has_sig(&self, v: u16) -> bool {
+        (self.sig_present[(v >> 6) as usize] >> (v & 63)) & 1 != 0
+    }
+
+    #[inline]
+    fn clear_sigs(&mut self) {
+        for &w in &self.sig_words_dirty {
+            self.sig_present[w as usize] = 0;
+        }
+        self.sig_words_dirty.clear();
+    }
+
+    #[inline]
+    fn clear_seen(&mut self) {
+        for &w in &self.seen_words_dirty {
+            self.seen_cand[w as usize] = 0;
+        }
+        self.seen_words_dirty.clear();
+    }
+
+    #[inline]
+    fn insert_seen(&mut self, v: u16) -> bool {
+        let w = (v >> 6) as usize;
+        let b = 1u64 << (v & 63);
+        let old = self.seen_cand[w];
+        if old & b != 0 {
+            return false;
+        }
+        if old == 0 {
+            self.seen_words_dirty.push(w as u16);
+        }
+        self.seen_cand[w] = old | b;
+        true
+    }
+}
+
 /// Update exact XOR distance table in place after adding signal `s`.
-/// Portable scalar implementation (vectorized AVX-512 path lives in `simd.rs` in Phase 2).
+/// Portable scalar implementation (vectorized AVX-512 path lives in `simd.rs`).
 #[inline]
 pub fn update_dist_inplace_portable(dist: &mut [u8], s: usize) {
     debug_assert!(s != 0 && s < dist.len());
@@ -60,92 +165,130 @@ pub fn update_dist_inplace_portable(dist: &mut [u8], s: usize) {
     }
 }
 
-pub fn bp_once_f2(n_in: usize, targets: &[u64], cfg: &BpConfig, rng: &mut Rng) -> F2Circuit {
+#[inline]
+pub(crate) fn update_dist_inplace(dist: &mut [u8], s: usize) {
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    {
+        if crate::simd::use_avx512() && dist.len() >= 64 {
+            unsafe {
+                crate::simd::update_dist_inplace_avx512(dist, s);
+            }
+            return;
+        }
+    }
+    update_dist_inplace_portable(dist, s);
+}
+
+pub fn bp_once_f2_with_scratch(
+    n_in: usize,
+    targets: &[u64],
+    cfg: &BpConfig,
+    rng: &mut Rng,
+    sc: &mut BpScratch,
+) -> F2Circuit {
     assert!(
         n_in <= KernelBounds::BP_F2_EXACT_MAX_INPUTS,
         "exact BP distance table requires n_in <= {}",
         KernelBounds::BP_F2_EXACT_MAX_INPUTS
     );
-    let tbl_len = 1usize << n_in;
-    let mut dist = vec![0u8; tbl_len];
-    for (v, d) in dist.iter_mut().enumerate().skip(1) {
-        *d = (v.count_ones() as u8).saturating_sub(1);
-    }
-    let mut base: Vec<u16> = (0..n_in).map(|i| 1u16 << i).collect();
-    let mut gates: Vec<(usize, usize)> = Vec::new();
-    let mut sig_idx: HashMap<u16, usize> = HashMap::with_capacity(n_in + 64);
-    for (i, &b) in base.iter().enumerate() {
-        sig_idx.insert(b, i);
+    sc.ensure_n_in(n_in);
+    sc.dist.copy_from_slice(&sc.init_dist);
+    sc.clear_sigs();
+    sc.base.clear();
+    sc.gates.clear();
+    sc.rem_targets.clear();
+    sc.tdist.clear();
+
+    for i in 0..n_in {
+        let b = 1u16 << i;
+        sc.base.push(b);
+        sc.mark_sig(b, i);
     }
 
-    let mut rem_targets: Vec<u16> = Vec::new();
-    let mut seen_t: HashSet<u16> = HashSet::new();
+    // Deduplicate nonzero targets using `seen_cand` bitmap.
+    sc.clear_seen();
     for &t in targets {
         let t16 = t as u16;
-        if t16 != 0 && !sig_idx.contains_key(&t16) && seen_t.insert(t16) {
-            rem_targets.push(t16);
+        if t16 != 0 && !sc.has_sig(t16) && sc.insert_seen(t16) {
+            sc.rem_targets.push(t16);
+            sc.tdist.push(sc.dist[t16 as usize]);
         }
     }
 
-    let mut tdist: Vec<u8> = rem_targets.iter().map(|&t| dist[t as usize]).collect();
-
-    while !rem_targets.is_empty() {
-        if let Some(pos) = tdist.iter().position(|&d| d == 1) {
-            let t = rem_targets[pos];
+    while !sc.rem_targets.is_empty() {
+        if let Some(pos) = sc.tdist.iter().position(|&d| d == 1) {
+            let t = sc.rem_targets[pos];
             let mut found = None;
-            for (i, &bi) in base.iter().enumerate() {
-                let need = t ^ bi;
-                if let Some(&j) = sig_idx.get(&need)
-                    && i != j
-                {
-                    found = Some((i, j));
-                    break;
+            for i in 0..sc.base.len() {
+                let need = t ^ sc.base[i];
+                if sc.has_sig(need) {
+                    let j = sc.sig_idx[need as usize] as usize;
+                    if i != j {
+                        found = Some((i, j));
+                        break;
+                    }
                 }
             }
             let (i, j) = found.expect("distance 1 target must be a pair sum");
-            let new_idx = base.len();
-            base.push(t);
-            gates.push((i, j));
-            sig_idx.insert(t, new_idx);
-            update_dist_inplace_portable(&mut dist, t as usize);
-            rem_targets.swap_remove(pos);
-            tdist.swap_remove(pos);
-            for (k, &rt) in rem_targets.iter().enumerate() {
-                tdist[k] = dist[rt as usize];
+            let new_idx = sc.base.len();
+            sc.base.push(t);
+            sc.gates.push((i, j));
+            sc.mark_sig(t, new_idx);
+            update_dist_inplace(&mut sc.dist, t as usize);
+            sc.rem_targets.swap_remove(pos);
+            sc.tdist.swap_remove(pos);
+            for k in 0..sc.rem_targets.len() {
+                sc.tdist[k] = sc.dist[sc.rem_targets[k] as usize];
             }
             continue;
         }
 
-        let cur_sum: usize = tdist.iter().map(|&d| d as usize).sum();
+        let cur_sum: usize = sc.tdist.iter().map(|&d| d as usize).sum();
         let mut best_sum = usize::MAX;
         let mut best_sq = 0usize;
         let mut best_pair = (0usize, 1usize, 0u16);
-        let mut candidates: Vec<(usize, usize, usize, u16)> = Vec::new();
         let use_rand = cfg.slack > 0 && cfg.prob > 0.0 && rng.gen_bool(cfg.prob);
-        let mut seen_cand: HashSet<u16> = HashSet::with_capacity(base.len() * 4);
+        if use_rand {
+            sc.candidates.clear();
+        }
+        sc.clear_seen();
 
-        for i in 0..base.len() {
-            for j in (i + 1)..base.len() {
-                let s = base[i] ^ base[j];
-                if s == 0 || sig_idx.contains_key(&s) || !seen_cand.insert(s) {
+        let blen = sc.base.len();
+        let rlen = sc.rem_targets.len();
+        for i in 0..blen {
+            let bi = sc.base[i];
+            for j in (i + 1)..blen {
+                let s = bi ^ sc.base[j];
+                if s == 0 || sc.has_sig(s) || !sc.insert_seen(s) {
                     continue;
                 }
                 let mut nsum = 0usize;
                 let mut nsq = 0usize;
                 let su = s as usize;
-                for k in 0..rem_targets.len() {
-                    let old_d = tdist[k];
-                    let alt_d = dist[(rem_targets[k] as usize) ^ su].saturating_add(1);
+                let mut k = 0usize;
+                // Early exit when deterministic if nsum already exceeds best_sum (with slack).
+                let limit = if use_rand {
+                    best_sum.saturating_add(cfg.slack as usize)
+                } else {
+                    best_sum
+                };
+                while k < rlen {
+                    let old_d = sc.tdist[k];
+                    let alt_d = unsafe { *sc.dist.get_unchecked((sc.rem_targets[k] as usize) ^ su) }.saturating_add(1);
                     let nd = old_d.min(alt_d) as usize;
                     nsum += nd;
                     nsq += nd * nd;
+                    if nsum > limit {
+                        break;
+                    }
+                    k += 1;
                 }
-                if nsum >= cur_sum {
+                if k < rlen || nsum >= cur_sum {
                     continue;
                 }
                 if use_rand {
                     if nsum <= best_sum.saturating_add(cfg.slack as usize) {
-                        candidates.push((nsum, i, j, s));
+                        sc.candidates.push((nsum, i, j, s));
                     }
                     if nsum < best_sum {
                         best_sum = nsum;
@@ -159,43 +302,47 @@ pub fn bp_once_f2(n_in: usize, targets: &[u64], cfg: &BpConfig, rng: &mut Rng) -
             }
         }
 
-        let (i, j, s) = if use_rand && !candidates.is_empty() {
+        let (i, j, s) = if use_rand && !sc.candidates.is_empty() {
             let cutoff = best_sum + cfg.slack as usize;
-            let good: Vec<_> = candidates.into_iter().filter(|c| c.0 <= cutoff).collect();
-            let pick = &good[rng.gen_range_usize(good.len())];
+            let mut n_good = 0usize;
+            for idx in 0..sc.candidates.len() {
+                if sc.candidates[idx].0 <= cutoff {
+                    sc.candidates.swap(n_good, idx);
+                    n_good += 1;
+                }
+            }
+            let pick = sc.candidates[rng.gen_range_usize(n_good)];
             (pick.1, pick.2, pick.3)
         } else if best_sum < usize::MAX {
             best_pair
         } else {
-            let pos = tdist
+            let pos = sc
+                .tdist
                 .iter()
                 .enumerate()
                 .max_by_key(|&(_, &d)| d)
                 .unwrap()
                 .0;
-            let t = rem_targets[pos];
-            let mut bits = Vec::new();
-            for b in 0..n_in {
-                if (t >> b) & 1 == 1 {
-                    bits.push(b);
-                }
-            }
-            let s = base[bits[0]] ^ base[bits[1]];
-            (bits[0], bits[1], s)
+            let t = sc.rem_targets[pos];
+            let b0 = t.trailing_zeros() as usize;
+            let rem = t & (t - 1);
+            let b1 = rem.trailing_zeros() as usize;
+            let s = sc.base[b0] ^ sc.base[b1];
+            (b0, b1, s)
         };
 
-        let new_idx = base.len();
-        base.push(s);
-        gates.push((i, j));
-        sig_idx.insert(s, new_idx);
-        update_dist_inplace_portable(&mut dist, s as usize);
+        let new_idx = sc.base.len();
+        sc.base.push(s);
+        sc.gates.push((i, j));
+        sc.mark_sig(s, new_idx);
+        update_dist_inplace(&mut sc.dist, s as usize);
         let mut k = 0;
-        while k < rem_targets.len() {
-            if rem_targets[k] == s {
-                rem_targets.swap_remove(k);
-                tdist.swap_remove(k);
+        while k < sc.rem_targets.len() {
+            if sc.rem_targets[k] == s {
+                sc.rem_targets.swap_remove(k);
+                sc.tdist.swap_remove(k);
             } else {
-                tdist[k] = dist[rem_targets[k] as usize];
+                sc.tdist[k] = sc.dist[sc.rem_targets[k] as usize];
                 k += 1;
             }
         }
@@ -203,9 +350,19 @@ pub fn bp_once_f2(n_in: usize, targets: &[u64], cfg: &BpConfig, rng: &mut Rng) -
 
     let outputs = targets
         .iter()
-        .map(|&t| if t == 0 { None } else { Some(sig_idx[&(t as u16)]) })
+        .map(|&t| if t == 0 { None } else { Some(sc.sig_idx[t as usize] as usize) })
         .collect();
-    F2Circuit { n_in, gates, outputs }.prune()
+    F2Circuit {
+        n_in,
+        gates: sc.gates.clone(),
+        outputs,
+    }
+    .prune()
+}
+
+pub fn bp_once_f2(n_in: usize, targets: &[u64], cfg: &BpConfig, rng: &mut Rng) -> F2Circuit {
+    let mut sc = BpScratch::new(n_in);
+    bp_once_f2_with_scratch(n_in, targets, cfg, rng, &mut sc)
 }
 
 pub fn bp_optimize_f2(n_in: usize, targets: &[u64], cfg: &BpConfig) -> F2Circuit {
@@ -225,6 +382,7 @@ pub fn bp_optimize_f2(n_in: usize, targets: &[u64], cfg: &BpConfig) -> F2Circuit
                 if let Some(cpu) = pin_cpu {
                     pin_current_thread(cpu);
                 }
+                let mut sc = BpScratch::new(n_in);
                 let mut best: Option<F2Circuit> = None;
                 loop {
                     let id = next.fetch_add(1, Ordering::Relaxed);
@@ -237,7 +395,7 @@ pub fn bp_optimize_f2(n_in: usize, targets: &[u64], cfg: &BpConfig) -> F2Circuit
                     } else {
                         BpConfig { runs: 1, ..*cfg }
                     };
-                    let c = bp_once_f2(n_in, targets, &run_cfg, &mut rng);
+                    let c = bp_once_f2_with_scratch(n_in, targets, &run_cfg, &mut rng, &mut sc);
                     if best.as_ref().is_none_or(|b| c.gate_count() < b.gate_count()) {
                         best = Some(c);
                     }
@@ -268,7 +426,6 @@ pub fn greedy_xor_f2(n_in: usize, targets: &[u64], runs: usize, seed: u64) -> F2
                 uniq.push(t);
             }
         }
-        // Represent each target as a bitmask over active signals (`Vec<bool>` when > 128 signals).
         let mut cur: Vec<Vec<usize>> = uniq
             .iter()
             .map(|&t| {
@@ -376,7 +533,6 @@ pub fn synthesize_f2_matrix(mat: &SmsMatrix, cfg: &BpConfig) -> (F2Circuit, Opti
         };
         return (greedy_xor_f2(mat.cols, &rows, cfg.runs, cfg.seed), Some(notice));
     }
-    // Wide arbitrary-dimension portable greedy XOR synthesizer.
     let notice = ResourceLimitNotice {
         kernel: "bp_f2_u64_bitmask",
         reason: format!("n_in={} exceeds 64-bit word limit", mat.cols),
@@ -507,7 +663,6 @@ mod tests {
         assert_eq!(st.scalings, 0);
         assert_eq!(st.unary_neg, 0);
 
-        // Wide 70-col matrix check
         let mut wide_mat = SmsMatrix::zeros(4, 70, 'M');
         wide_mat.data[0] = crate::algebra::BigRat::one();
         wide_mat.data[69] = crate::algebra::BigRat::one();
