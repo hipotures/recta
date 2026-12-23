@@ -339,6 +339,8 @@ where
             continue;
         }
         let vi = sc.vecs[i];
+        // Include self-doubling (j == i) so targets with ±2 coefficients remain reachable.
+        add_pair(i, i, 1, vi.add_checked(&vi), &sc.vset, &mut sc.pair_map);
         for j in 0..i {
             if sc.vec_zero[j] {
                 continue;
@@ -389,6 +391,7 @@ where
                 sc.unsolved_list.swap_remove(pos);
             }
         }
+        add_pair(idx, idx, 1, nv.add_checked(&nv), &sc.vset, &mut sc.pair_map);
         for j in 0..idx {
             if sc.vec_zero[j] {
                 continue;
@@ -489,11 +492,30 @@ where
             if pk.l1() > best_l1 + 6 {
                 continue;
             }
-            let dm = best_tv.sub_checked(&pk)?.l1();
-            let dp = best_tv.add_checked(&pk)?.l1();
-            let d1v = dm.min(dp);
+            let (Some(sm), Some(sp)) = (best_tv.sub_checked(&pk), best_tv.add_checked(&pk)) else {
+                continue;
+            };
+            let d1v = sm.l1().min(sp.l1());
             if d1v < best_l1 {
                 sc.cands3.push((d1v, pk, pk.hash_fast()));
+            }
+        }
+        // If the smallest-L1 target stalled, scan remaining unsolved targets before giving up.
+        if sc.cands3.is_empty() {
+            for &(tv, _) in &sc.unsolved_list {
+                let tl1 = tv.l1();
+                for (&pk, _) in sc.pair_map.iter() {
+                    let (Some(sm), Some(sp)) = (tv.sub_checked(&pk), tv.add_checked(&pk)) else {
+                        continue;
+                    };
+                    let d1v = sm.l1().min(sp.l1());
+                    if d1v < tl1 {
+                        sc.cands3.push((d1v - tl1, pk, pk.hash_fast()));
+                    }
+                }
+                if !sc.cands3.is_empty() {
+                    break;
+                }
             }
         }
         if sc.cands3.is_empty() {
@@ -945,5 +967,27 @@ mod tests {
         tg2[1][2] = -40000;
         let circ2 = solve_once_ambient_with_pool(&cob2, &tg2, 3, &mut Rng::from_seed(7), 1, false, 64, &mut pool).unwrap();
         verify_ambient_circ(&circ2, &cob2, &tg2, 3, 3);
+    }
+
+    #[test]
+    fn ambient_handles_doubled_coefficients_like_48_201_pt() {
+        // Regression test: targets with ±2 coefficients (as in 48_201_P^T) require self-doubling.
+        let mut cob = Vec::new();
+        for j in 0..4 {
+            let mut v = [0i64; 32];
+            v[j] = 1;
+            cob.push(v);
+        }
+        let mut t0 = [0i64; 32];
+        t0[0] = 2;
+        t0[1] = 1;
+        let mut t1 = [0i64; 32];
+        t1[2] = -2;
+        t1[3] = 1;
+        t1[0] = 2;
+        let targets = vec![t0, t1];
+        let mut pool = AmbientScratchPool::new(4, 2);
+        let circ = solve_once_ambient_with_pool(&cob, &targets, 4, &mut Rng::from_seed(42), 2, false, 64, &mut pool).unwrap();
+        verify_ambient_circ(&circ, &cob, &targets, 4, 4);
     }
 }

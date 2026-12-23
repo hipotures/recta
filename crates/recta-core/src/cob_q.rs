@@ -543,6 +543,21 @@ pub fn run_cob_q(
     let elapsed_s = start.elapsed().as_secs_f64();
     let bq = best_q.load(Ordering::Relaxed);
     let interrupted = stop.load(Ordering::Relaxed);
+    if bq == usize::MAX {
+        on_progress(&CobQProgress {
+            status: if interrupted { "interrupted" } else { "failed" },
+            elapsed_s,
+            d,
+            rows: m_rows,
+            cols: k,
+            rem_dim,
+            best_q: 0,
+            best_canon: 0,
+            evals,
+            ring_label,
+        });
+        bail!("no valid CoB factorization found within budget (evals={evals})");
+    }
     on_progress(&CobQProgress {
         status: if interrupted { "interrupted" } else { "completed" },
         elapsed_s,
@@ -905,6 +920,21 @@ pub fn run_cob_ambient_q(
     let elapsed_s = start.elapsed().as_secs_f64();
     let bq = best_q.inner.load(Ordering::Relaxed);
     let interrupted = stop.load(Ordering::Relaxed);
+    if bq == usize::MAX {
+        on_progress(&CobQProgress {
+            status: if interrupted { "interrupted" } else { "failed" },
+            elapsed_s,
+            d,
+            rows: m_rows,
+            cols: k,
+            rem_dim,
+            best_q: 0,
+            best_canon: 0,
+            evals,
+            ring_label,
+        });
+        bail!("no valid ambient CoB circuit found within budget (evals={evals})");
+    }
     on_progress(&CobQProgress {
         status: if interrupted { "interrupted" } else { "completed" },
         elapsed_s,
