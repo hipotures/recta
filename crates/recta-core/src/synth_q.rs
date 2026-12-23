@@ -1018,8 +1018,9 @@ where
         push_d1_for_wire(wid, sc);
     };
 
+    let max_gates = cutoff.min(m.saturating_mul(16).saturating_add(128));
     while !sc.unsolved_vecs.is_empty() {
-        if sc.gates.len() >= cutoff {
+        if sc.gates.len() >= max_gates {
             return Some(None);
         }
         sc.d1_queue.retain(|e| sc.t_lookup.contains_key(&e.3, e.4));
@@ -1110,9 +1111,17 @@ where
                     sc.base[c0].sub_bounded(&sc.base[c1], cap_abs)?
                 };
                 let wsgn = ck.sign_norm_inplace();
+                let h = ck.hash_fast();
+                if sc.base_map.contains_key(&ck, h) {
+                    return Some(None);
+                }
                 add_wire(c0, c1, sgn, ck, if wsgn == 0 { 1 } else { wsgn }, sc);
             } else {
                 let ck = <[i16; N] as SignedBpVec>::double_unit(c0);
+                let h = ck.hash_fast();
+                if sc.base_map.contains_key(&ck, h) {
+                    return Some(None);
+                }
                 add_wire(c0, c0, 1, ck, 1, sc);
             }
         } else {
@@ -1257,8 +1266,9 @@ fn solve_once_signed_bp_general(
         }
     };
 
+    let max_gates = cutoff.min(m.saturating_mul(16).saturating_add(128));
     while rem_targets > 0 {
-        if gates.len() >= cutoff {
+        if gates.len() >= max_gates {
             return None;
         }
         let nb = base.len();
@@ -1422,6 +1432,9 @@ fn solve_once_signed_bp_general(
             } else if nz_cols.len() < 2 {
                 let c0 = nz_cols[0];
                 let v: Vec<i64> = (0..n_in).map(|c| if c == c0 { 2 } else { 0 }).collect();
+                if base_map.contains_key(&v) {
+                    return None;
+                }
                 add_wire(
                     v,
                     c0,
@@ -1441,6 +1454,10 @@ fn solve_once_signed_bp_general(
                 let v: Vec<i64> = (0..n_in)
                     .map(|c| base[c0][c] + (sgn as i64) * base[c1][c])
                     .collect();
+                let (ck, _) = vec_key(&v);
+                if base_map.contains_key(&ck) {
+                    return None;
+                }
                 add_wire(
                     v,
                     c0,
@@ -2004,5 +2021,15 @@ mod tests {
         let st = verify_slp_text(&slp, &m, RingKind::ZHalf).unwrap();
         assert_eq!(st.shifts, 1, "expected 1 hoisted /2 shift, got {st:?}\n{slp}");
         assert_eq!(st.unary_neg, 0, "expected 0 uneg, got {st:?}\n{slp}");
+    }
+
+    #[test]
+    fn signed_bp_terminates_with_unbounded_cutoff() {
+        // Regression test: previously a worker starting on an odd BP trial before any thread
+        // populated `best_ref` saw `cutoff = usize::MAX` and could loop forever if fallback fired.
+        let rows = vec![vec![5i64, -3, 2, 7], vec![11, 0, -4, 1], vec![0, 9, -8, 3]];
+        let scales = vec![BigRat::one(); rows.len()];
+        let mut rng = Rng::from_seed(17);
+        let _ = solve_once_signed_bp(4, &rows, &scales, false, &mut rng, 1, usize::MAX);
     }
 }
