@@ -804,21 +804,21 @@ fn run_bench(
     backend_name: &str,
     as_json: bool,
 ) -> Result<()> {
-    let cases: &[(&str, &str, RingKind)] = &[
-        ("47_166_L", "4x4x4_47_mod_2_166_L.sms", RingKind::F2),
-        ("47_166_R", "4x4x4_47_mod_2_166_R.sms", RingKind::F2),
-        ("48_201_L", "4x4x4_48_201_L.sms", RingKind::ZHalf),
-        ("48_203_16CoB_L", "4x4x4_48_203-16CoB_L.sms", RingKind::ZHalf),
-        ("48_203_16CoB_R", "4x4x4_48_203-16CoB_R.sms", RingKind::ZHalf),
-        ("49_156_L", "4x4x4_49_156_L.sms", RingKind::Z),
-        ("Toom4_P", "3o3o6_Toom4_P.sms", RingKind::Q),
+    let cases: &[(&str, &[&str], RingKind)] = &[
+        ("47_166_L", &["4x4x4_47_mod_2_166_L.sms"], RingKind::F2),
+        ("47_166_R", &["4x4x4_47_mod_2_166_R.sms"], RingKind::F2),
+        ("48_201_L", &["4x4x4_48_201_L.sms"], RingKind::ZHalf),
+        ("48_203_16CoB_L", &["4x4x4_48_203-16CoB_L.sms"], RingKind::ZHalf),
+        ("48_203_16CoB_R", &["4x4x4_48_203-16CoB_R.sms"], RingKind::ZHalf),
+        ("48_203_d18_CoB_L", &["48_203-d18-CoB_L.sms", "4x4x4_48_203-d18-CoB_L.sms"], RingKind::ZHalf),
+        ("49_156_L", &["4x4x4_49_156_L.sms"], RingKind::Z),
+        ("Toom4_P", &["3o3o6_Toom4_P.sms"], RingKind::Q),
     ];
     let mut rows = Vec::new();
-    for &(name, fname, rk) in cases {
-        let p = data_dir.join(fname);
-        if !p.exists() {
+    for &(name, fnames, rk) in cases {
+        let Some(p) = fnames.iter().map(|f| data_dir.join(f)).find(|p| p.exists()) else {
             continue;
-        }
+        };
         let mat = SmsMatrix::from_file(&p)?;
         let mut times = Vec::with_capacity(repeats);
         let mut last_st = recta_core::format::SlpStats::default();

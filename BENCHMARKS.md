@@ -108,32 +108,44 @@ Dynamic chunked work-stealing via a cache-line-padded `next_trial` atomic (separ
 
 *Remaining `2` unary negations on `48_201_L`:* row 43 (`-i2 - i3/2 - i7/2`) is strictly all-negative on primary inputs (eliminating it requires cancelling against an extra positive sub-expression, e.g. `(i3+i7)/2 - (i2+i3+i7)` as PLinOpt does), and row 31 (`-(t11 + o21)`) shares `t11` (used by `o10`/`o19`) and direct output `o21`, so sign-flipping either gate in-place forces a negation elsewhere without rewriting the DAG topology. With `--allow-row-sign`, both rows absorb their sign into the tensor factorization (`0` unary negations).
 
-`cob_f2_47_d16` (`F_2`, `4x4:47`, `512` restarts, `1536` bases evaluated):
+#### Multi-Second (5.0 s) Search Engine Scaling (`1T / 8T / 16T`)
 
-| Threads | `--pin off` | `--pin physical` | `--pin ccd0` | `--pin ccd1` |
-| :---: | ---: | ---: | ---: | ---: |
-| `1` | `0.04 s` (`CORE=164`) | `0.04 s` (`CORE=164`) | `0.04 s` (`CORE=164`) | `0.04 s` (`CORE=164`) |
-| `8` | `0.01 s` (`CORE=161`) | `0.02 s` (`CORE=160`) | `0.02 s` (`CORE=160`) | `0.02 s` (`CORE=159`) |
-| `16` | `0.01 s` (`CORE=159`) | `0.02 s` (`CORE=160`) | — | — |
-| `32` | `0.02 s` (`CORE=157`) | — | — | — |
+| Engine | Metric | `1T (ccd1)` | `8T (ccd1)` | `8T (ccd0)` | `16T (physical)` |
+| :--- | :--- | ---: | ---: | ---: | ---: |
+| `cob_f2_47_d16` (`F_2`, `4x4:47`) | `bases/s` (5s) | `5,453` (`1.00x`, `27,264`) | `39,629` (`7.27x`, `198,144`) | `34,721` (`6.37x`, `173,952`) | **`65,303` (`11.98x`, `327,168`)** |
+| `ambient_48_d16` (`Z[1/2]`, `48x16`) | `evals/s` (5s) | `3,382` (`1.00x`, `16,912`) | `25,804` (`7.63x`, `129,020`) | `23,686` (`7.00x`, `118,668`) | **`48,191` (`14.25x`, `240,953`)** |
 
-For L2-resident workloads (`< 1 MiB/thread`), pinning to high-clock CCD1 gives a consistent `~12%` speedup over CCD0 and avoids SMT contention (32T is slower than 8T/16T on `48_201_L`).
+For L2-resident workloads (`< 1 MiB/thread`), CCD1 runs `~9–14%` faster than CCD0 at 8T, and `16T (physical)` scales strongly with zero cross-CCD stall (**`11.98x`** for `F_2 CoB`, **`14.25x`** for `Ambient BP`).
 
 ## Phase 3 — Final Summary & Verification Matrix
 
-Final `--release` single-thread results (Zen 4 AVX-512 vs. portable vs. ATS Rust vs. native C++ PLinOpt):
+> **Op-counting convention:** PLinOpt `SLPchecker` reports `additions` (add/sub) + `multiplications` (shifts/scalings) and **excludes unary negations (`uneg`)**. `recta` uses stricter accounting: `total = add_sub + shifts + scalings + unary_neg` (every number below shows the full breakdown explicitly).
+
+Final `--release` single-thread results (`100` trials, 3-run median portable / 5-run median AVX-512):
 
 | Case | Ring | PLinOpt (`-O 100`) | ATS Rust (`1T`) | `recta` Portable (`1T`) | `recta` Zen 4 AVX-512 (`1T`) | Quality / Speed Summary |
 | :--- | :---: | :--- | :--- | :--- | :--- | :--- |
-| `47_166_L` | `F_2` | `56` (`38 ms`) | `49` (in `652 ms` triple) | `48` (`157.6 ms`) | **`48` (`17.4 ms`)** | **`2.18x` faster** than PLinOpt, **`-8` XORs** (`12.6x` vs P1) |
-| `47_166_R` | `F_2` | `56` (`23 ms`) | `51` (in `652 ms` triple) | `51` (`166.3 ms`) | **`51` (`19.5 ms`)** | **`1.18x` faster** than PLinOpt, **`-5` XORs** (`10.8x` vs P1) |
-| `48_201_L` | `Z[1/2]` | `73+4=77` (`11 ms`) | `79+16+10u=105` (`4654 ms`) | `71+4+2u=77` (`1083.8 ms`) | **`71+4+2u=77` (`548.8 ms`)** | **`-2` adds** vs PLinOpt, **`-28` ops / `8.5x` faster** than ATS |
-| `48_203_16CoB_L` | `Z[1/2]` | `14+2=16` (`22 ms`) | — | `14+2=16` (`53.3 ms`) | **`14+2=16` (`30.6 ms`)** | exact tie (`7.6x` vs P1) |
-| `48_203_16CoB_R` | `Z[1/2]` | `14+2=16` (`6 ms`) | — | `14+2=16` (`53.7 ms`) | **`14+2=16` (`31.2 ms`)** | exact tie (`7.6x` vs P1) |
-| `49_156_L` | `Z` | `44` (`28 ms`) | `42+5u=47` (`313 ms`) | `42+0u=42` (`79.4 ms`) | **`42+0u=42` (`68.3 ms`)** | **beats PLinOpt (`-2`) and ATS (`-5` ops, `4.6x` faster)** |
-| `Toom4_P` | `Q` | `21+17=38` (`24 ms`) | unsupported | `37+8=45` (`311.3 ms`) | **`37+8=45` (`153.7 ms`)** | **`-9` mults** vs PLinOpt (`8.5x` vs P1) |
-| `cob_f2_47_d16` | `F_2` | — | `116 ms` (`162`/`77`) | `95.7 ms` (`2,006 b/s`) | **`14.8 ms` (`13,013 b/s`)** | **`7.8x` faster** than ATS (`7.8x` vs P1) |
-| `ambient_48_d16` | `Z[1/2]` | — | — | `64.3 ms` (`3,110 e/s`) | **`62.9 ms` (`3,178 e/s`)** | **`5.1x` faster** than Phase 2 baseline (`320 ms`) |
+| `47_166_L` | `F_2` | `56` (`38 ms`) | `49` (in `652 ms` triple) | `48` (`168.4 ms`) | **`48` (`16.0 ms`)** | **`2.38x` faster** than PLinOpt, **`-8` XORs** (`13.6x` vs P1) |
+| `47_166_R` | `F_2` | `56` (`23 ms`) | `51` (in `652 ms` triple) | `51` (`182.7 ms`) | **`51` (`15.5 ms`)** | **`1.48x` faster** than PLinOpt, **`-5` XORs** (`13.6x` vs P1) |
+| `48_201_L` | `Z[1/2]` | `73+4=77` (`11 ms`) | `79+16+10u=105` (`4654 ms`) | `71+4+2u=77` (`1075.0 ms`) | **`71+4+2u=77` (`540.7 ms`)** | **`-2` adds** vs PLinOpt (`75` excl. `uneg`), **`-28` ops / `8.6x` faster** than ATS |
+| `48_203_16CoB_L` | `Z[1/2]` | `14+2=16` (`22 ms`) | — | `14+2=16` (`53.1 ms`) | **`14+2=16` (`31.5 ms`)** | exact tie (`7.4x` vs P1) |
+| `48_203_16CoB_R` | `Z[1/2]` | `14+2=16` (`6 ms`) | — | `14+2=16` (`52.4 ms`) | **`14+2=16` (`31.7 ms`)** | exact tie (`7.5x` vs P1) |
+| `48_203_d18_CoB_L` | `Z[1/2]` | aborted (`rc=134`) | `35+4=39` (`637 ms`, 200t) | `35+4=39` (`150.5 ms`, 100t; `297.6 ms`, 200t) | **`35+4=39` (`78.6 ms`, 100t; `154.7 ms`, 200t)** | **`4.12x` faster** than ATS at 200t (`0` `uneg`) |
+| `49_156_L` | `Z` | `44` (`28 ms`) | `42+5u=47` (`313 ms`) | `41+0u=41` (`53.0 ms`) | **`41+0u=41` (`50.0 ms`)** | **beats PLinOpt (`-3`) and ATS (`-6` ops, `6.3x` faster)** |
+| `Toom4_P` | `Q` | `21+17=38` (`24 ms`) | unsupported | `37+8=45` (`298.3 ms`) | **`37+8=45` (`149.0 ms`)** | **`-9` mults, `+16` adds** (`45` total vs PLinOpt `38` total; trades scalar mults for cheaper adds) |
+| `cob_f2_47_d16` | `F_2` | — | `116 ms` (`162`/`77`, 64r) | `96.8 ms` (`1,984 b/s`, 64r) | **`14.5 ms` (`13,250 b/s`, 64r)** | **`8.0x` faster** than ATS (`7.9x` vs P1); **`65,303 b/s`** at 16T (5s) |
+| `ambient_48_d16` | `Z[1/2]` | — | — | `63.9 ms` (`3,128 e/s`, 200e) | **`63.3 ms` (`3,159 e/s`, 200e)** | **`5.1x` faster** than baseline (`320 ms`); **`48,191 e/s`** at 16T (5s) |
+
+#### Equal-Wall-Time Comparison on `48_201_L` (`1T ccd1`)
+
+Because `recta` runs three passes on dyadic rational matrices (direct, fractional-coset hoist, and column-scale hoist), low trial budgets include all three passes:
+
+| Solver & Budget | Wall Time | Verified Ops (`recta` accounting) | Excl. `uneg` (`SLPchecker` accounting) |
+| :--- | ---: | :--- | :--- |
+| PLinOpt (`-O 100 -s 42`) | `11 ms` | `73 add + 4 sh` (+ uncounted `uneg`) | `77` |
+| `recta` (`2` trials, 1T ccd1) | `37.7 ms` | `76 add + 4 sh + 1 uneg = 81` | `80` |
+| `recta` (`4` trials, 1T ccd1) | `52.5 ms` | `76 add + 4 sh + 1 uneg = 81` | `80` |
+| `recta` (`20` trials, 1T ccd1) | `157.6 ms` | **`71 add + 4 sh + 2 uneg = 77`** | **`75`** (`-2` adds vs PLinOpt) |
 
 ### Cross-Verification & Telemetry Overhead
 
