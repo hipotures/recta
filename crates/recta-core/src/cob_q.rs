@@ -14,7 +14,7 @@ use crate::synth_ambient::{
     AmbientScratchPool, Vec32, add32, circuit_to_alt_sms, l1_32, sign_norm32,
     solve_once_ambient_with_pool, sub32, to_vec32,
 };
-use crate::synth_q::{IntCircuit, find_exact_triangles, opt_cob_mat_q, solve_once_signed_bp, solve_once_signed_gi};
+use crate::synth_q::{IntCircuit, find_exact_triangles, local_search_int_circuit_opts, opt_cob_mat_q, solve_once_signed_bp, solve_once_signed_gi};
 use crate::topology::{PinMode, pin_current_thread, worker_pin_list};
 use anyhow::{Context, Result, bail};
 use std::collections::{HashMap, HashSet};
@@ -280,6 +280,68 @@ pub fn factor_alt_fast_int(m_int: &[Vec<i64>], cob_int: &[Vec<i64>], k: usize) -
     Some(alt)
 }
 
+fn alt_metrics(alt: &[Vec<i64>]) -> (usize, i64, i64) {
+    let mut nnz = 0usize;
+    let mut l1 = 0i64;
+    let mut max_abs = 0i64;
+    for r in alt {
+        for &v in r {
+            if v != 0 {
+                nnz += 1;
+                let a = v.abs();
+                l1 += a;
+                if a > max_abs {
+                    max_abs = a;
+                }
+            }
+        }
+    }
+    (nnz, l1, max_abs)
+}
+
+fn apply_unimodular_step(
+    cob: &mut [Vec<i64>],
+    alt: &mut [Vec<i64>],
+    i: usize,
+    j: usize,
+    s: i64,
+    max_cob_abs: i64,
+    max_alt_abs: i64,
+) -> bool {
+    let k = cob[0].len();
+    for c in 0..k {
+        let nv = cob[i][c].saturating_add(s * cob[j][c]);
+        if nv.abs() > max_cob_abs {
+            return false;
+        }
+    }
+    for r in alt.iter() {
+        let nv = r[j].saturating_sub(s * r[i]);
+        if nv.abs() > max_alt_abs {
+            return false;
+        }
+    }
+    for c in 0..k {
+        cob[i][c] += s * cob[j][c];
+    }
+    let mut col_j_even = true;
+    for r in alt.iter_mut() {
+        r[j] -= s * r[i];
+        if (r[j] & 1) != 0 {
+            col_j_even = false;
+        }
+    }
+    if col_j_even && cob[j].iter().all(|&v| v.abs() * 2 <= max_cob_abs) {
+        for r in alt.iter_mut() {
+            r[j] /= 2;
+        }
+        for c in 0..k {
+            cob[j][c] *= 2;
+        }
+    }
+    true
+}
+
 pub fn run_cob_q(
     cfg: &CobQConfig,
     stop: &AtomicBool,
@@ -297,12 +359,25 @@ pub fn run_cob_q(
     if d < k || d >= m_rows {
         bail!("require {k} <= d < {m_rows}, got d={d}");
     }
+    let scale_int = 1i64 << scale_exp;
     let scale_rat = BigRat::from_i128(1i128 << scale_exp);
     let ring_label = if scale_exp == 0 { "Z" } else { "Z[1/2]" }.to_string();
     let h_vecs = build_h_vectors(&m_int);
     let h4_count = h_vecs.iter().filter(|(_, c)| *c >= 4).count();
-    let mut pool: Vec<Vec<i64>> = Vec::with_capacity(m_rows + h_vecs.len());
+    let mut pool: Vec<Vec<i64>> = Vec::with_capacity(m_rows + k + h_vecs.len());
     pool.extend(m_int.iter().cloned());
+    // Standard unit vectors (both primitive 1/scale_int and integer 1) for sparse bases.
+    for j in 0..k {
+        let mut e = vec![0i64; k];
+        e[j] = 1;
+        pool.push(e);
+        if scale_int > 1 {
+            let mut es = vec![0i64; k];
+            es[j] = scale_int;
+            pool.push(es);
+        }
+    }
+    let h_start = pool.len();
     pool.extend(h_vecs.into_iter().map(|(v, _)| v));
 
     let cob_init: Option<Vec<Vec<i64>>> = if let Some(ref cp) = cfg.cob_init_path {
@@ -313,7 +388,11 @@ pub fn run_cob_q(
         let mut rows = vec![vec![0i64; k]; d];
         for r in 0..d {
             for c in 0..k {
-                rows[r][c] = cm.at(r, c).mul(&scale_rat).to_i64().context("cob_init entry not integer at matrix scale")?;
+                rows[r][c] = cm
+                    .at(r, c)
+                    .mul(&scale_rat)
+                    .to_i64()
+                    .context("cob_init entry not integer at matrix scale")?;
             }
         }
         Some(rows)
@@ -330,9 +409,9 @@ pub fn run_cob_q(
     let total_eval = AtomicUsize::new(0);
     let stop_local = AtomicBool::new(false);
     let save_lock = Mutex::new(());
+    let best_pair: Mutex<Option<(Vec<Vec<i64>>, Vec<Vec<i64>>)>> = Mutex::new(None);
     let start = Instant::now();
     let deadline = start + Duration::from_secs(cfg.time_budget_s.max(1));
-    let last_emit_ms = std::sync::atomic::AtomicU64::new(0);
 
     let save_best = |alt_i: &[Vec<i64>], cob_i: &[Vec<i64>], ic: &IntCircuit| -> Result<(usize, usize, usize, usize)> {
         let alt_sms = SmsMatrix::from_i64_rows(alt_i);
@@ -359,8 +438,11 @@ pub fn run_cob_q(
         Ok((st.add_sub, st.shifts + st.scalings, st.unary_neg, canon))
     };
 
+    let mut init_alt_pair: Option<(Vec<Vec<i64>>, Vec<Vec<i64>>)> = None;
     if let Some(ref ci) = cob_init {
         let alt_i = factor_alt_fast_int(&m_int, ci, k).context("cob_init failed exact integer factorization ALT*CoB==M")?;
+        init_alt_pair = Some((ci.clone(), alt_i.clone()));
+        *best_pair.lock().unwrap() = Some((ci.clone(), alt_i.clone()));
         let zero_scales = vec![BigRat::one(); m_rows];
         let adj = find_exact_triangles(&alt_i);
         let mut rng = Rng::from_seed(cfg.seed);
@@ -389,6 +471,7 @@ pub fn run_cob_q(
             }
         }
         if let Some(ic) = best_ic {
+            let ic = local_search_int_circuit_opts(&ic, true, cfg.seed, cfg.threads.max(1), 64);
             let (a, sh, u, canon) = save_best(&alt_i, ci, &ic)?;
             best_q.store(a + sh, Ordering::Relaxed);
             best_adds.store(a, Ordering::Relaxed);
@@ -401,13 +484,17 @@ pub fn run_cob_q(
     let nt = cfg.threads.max(1);
     let pins = worker_pin_list(cfg.pin, nt, 64 * 1024);
     let zero_scales = vec![BigRat::one(); m_rows];
+    let emit_every_s = 5.0;
+    let square_cob = d == k;
+    let max_cob_abs = (16 * scale_int).clamp(16, 256);
 
     thread::scope(|s| {
         let mut hs = Vec::with_capacity(nt);
         for tid in 0..nt {
             let m_ref = &m_int;
             let pool_ref = &pool;
-            let ci_ref = &cob_init;
+            let init_pair_ref = &init_alt_pair;
+            let bp_ref = &best_pair;
             let bq_ref = &best_q;
             let ba_ref = &best_adds;
             let bs_ref = &best_shifts;
@@ -417,77 +504,227 @@ pub fn run_cob_q(
             let stop_ref = &stop_local;
             let lock_ref = &save_lock;
             let zs_ref = &zero_scales;
-            let lmv_ref = &last_emit_ms;
             let pin_cpu = pins[tid];
             hs.push(s.spawn(move || {
                 if let Some(cpu) = pin_cpu { pin_current_thread(cpu); }
                 let mut rng = Rng::stream(cfg.seed, tid as u64, 0);
-                let mut cur_cob: Vec<Vec<i64>> = if let Some(ci) = ci_ref {
-                    ci.clone()
+                let make_identity = || -> (Vec<Vec<i64>>, Vec<Vec<i64>>) {
+                    let mut id = vec![vec![0i64; k]; k];
+                    let mut alt = m_ref.to_vec();
+                    for j in 0..k {
+                        let mut step = 1i64;
+                        while step < scale_int && alt.iter().all(|r| (r[j] & 1) == 0) {
+                            for r in alt.iter_mut() {
+                                r[j] /= 2;
+                            }
+                            step *= 2;
+                        }
+                        id[j][j] = step;
+                    }
+                    (id, alt)
+                };
+                let mut cur_cob: Vec<Vec<i64>>;
+                let mut cur_alt: Option<Vec<Vec<i64>>>;
+                if let Some((ci, ai)) = init_pair_ref {
+                    cur_cob = ci.clone();
+                    cur_alt = Some(ai.clone());
                 } else {
                     let mut idxs: Vec<usize> = (0..m_rows).collect();
                     rng.shuffle(&mut idxs);
-                    idxs.into_iter().take(d).map(|i| pool_ref[i].clone()).collect()
-                };
+                    let c: Vec<Vec<i64>> = idxs.into_iter().take(d).map(|i| pool_ref[i].clone()).collect();
+                    if let Some(a) = factor_alt_fast_int(m_ref, &c, k) {
+                        cur_cob = c;
+                        cur_alt = Some(a);
+                    } else if square_cob {
+                        let (id, ma) = make_identity();
+                        cur_cob = id;
+                        cur_alt = Some(ma);
+                    } else {
+                        cur_cob = c;
+                        cur_alt = None;
+                    }
+                }
                 let mut local_eval = 0usize;
+                let mut stagnant = 0usize;
                 let mut local_best_q = bq_ref.load(Ordering::Relaxed);
                 while !stop_ref.load(Ordering::Relaxed) {
-                    if (local_eval & 0x3f) == 0 {
-                        if Instant::now() >= deadline || stop.load(Ordering::Relaxed) {
-                            stop_ref.store(true, Ordering::Relaxed);
-                            break;
-                        }
-                        if tid == 0 {
-                            let now_ms = start.elapsed().as_millis() as u64;
-                            if now_ms.saturating_sub(lmv_ref.load(Ordering::Relaxed)) >= 30_000 {
-                                lmv_ref.store(now_ms, Ordering::Relaxed);
+                    if (local_eval & 0x1f) == 0 && (Instant::now() >= deadline || stop.load(Ordering::Relaxed)) {
+                        stop_ref.store(true, Ordering::Relaxed);
+                        break;
+                    }
+
+                    let mut cand_cob: Vec<Vec<i64>>;
+                    let mut cand_alt: Option<Vec<Vec<i64>>> = None;
+
+                    if square_cob && cur_alt.is_some() {
+                        // Intensify around global best or diversify when stuck.
+                        if stagnant >= 96 {
+                            stagnant = 0;
+                            let use_best = rng.gen_bool(if init_pair_ref.is_some() { 0.85 } else { 0.65 });
+                            if use_best && let Some((bc, ba)) = bp_ref.lock().unwrap().clone() {
+                                cur_cob = bc;
+                                cur_alt = Some(ba);
+                                local_best_q = bq_ref.load(Ordering::Relaxed);
+                                let kicks = rng.gen_range_inclusive_usize(2, 4);
+                                if let Some(ref mut a) = cur_alt {
+                                    for _ in 0..kicks {
+                                        let i = rng.gen_range_usize(d);
+                                        let mut j = rng.gen_range_usize(d - 1);
+                                        if j >= i { j += 1; }
+                                        let s = if rng.gen_bool(0.5) { 1 } else { -1 };
+                                        apply_unimodular_step(&mut cur_cob, a, i, j, s, max_cob_abs, 16);
+                                    }
+                                }
+                            } else {
+                                let mut idxs: Vec<usize> = (0..h_start).collect();
+                                rng.shuffle(&mut idxs);
+                                let c: Vec<Vec<i64>> = idxs.into_iter().take(d).map(|i| pool_ref[i].clone()).collect();
+                                if let Some(a) = factor_alt_fast_int(m_ref, &c, k) {
+                                    cur_cob = c;
+                                    cur_alt = Some(a);
+                                    local_best_q = usize::MAX;
+                                }
                             }
                         }
-                    }
-                    let cand = if (local_eval & 0x1ff) == 0 {
-                        let mut idxs: Vec<usize> = (0..m_rows).collect();
+
+                        let roll = rng.gen_range_usize(100);
+                        if roll < 50 {
+                            // Guided unimodular move: sample 16 elementary moves and pick one with low L1 / high canon.
+                            let base_a = cur_alt.as_ref().unwrap();
+                            let alt_cap = base_a
+                                .iter()
+                                .flat_map(|r| r.iter())
+                                .map(|v| v.abs())
+                                .max()
+                                .unwrap_or(1)
+                                .clamp(6, 32);
+                            let mut picks: Vec<(i64, usize, usize, i64)> = Vec::with_capacity(16);
+                            for _ in 0..16 {
+                                let i = rng.gen_range_usize(d);
+                                let mut j = rng.gen_range_usize(d - 1);
+                                if j >= i { j += 1; }
+                                let s = if rng.gen_bool(0.5) { 1i64 } else { -1i64 };
+                                if (0..k).any(|c| (cur_cob[i][c] + s * cur_cob[j][c]).abs() > max_cob_abs) {
+                                    continue;
+                                }
+                                let mut dl1 = 0i64;
+                                let mut ok = true;
+                                let mut all_even = true;
+                                for r in base_a {
+                                    let nv = r[j] - s * r[i];
+                                    let na = nv.abs();
+                                    if na > alt_cap {
+                                        ok = false;
+                                        break;
+                                    }
+                                    if (nv & 1) != 0 {
+                                        all_even = false;
+                                    }
+                                    dl1 += na - r[j].abs();
+                                }
+                                if ok {
+                                    let score = if all_even { dl1 - 24 } else { dl1 };
+                                    picks.push((score, i, j, s));
+                                }
+                            }
+                            cand_cob = cur_cob.clone();
+                            let mut a = base_a.clone();
+                            if !picks.is_empty() {
+                                picks.sort_unstable_by_key(|x| x.0);
+                                let idx = rng.gen_range_usize(picks.len().min(3));
+                                let (_, i, j, s) = picks[idx];
+                                if apply_unimodular_step(&mut cand_cob, &mut a, i, j, s, max_cob_abs, alt_cap) {
+                                    cand_alt = Some(a);
+                                }
+                            }
+                        } else if roll < 80 {
+                            // Random 1-2 step unimodular kick to escape L1 local minima.
+                            cand_cob = cur_cob.clone();
+                            let mut a = cur_alt.as_ref().unwrap().clone();
+                            let steps = rng.gen_range_inclusive_usize(1, 2);
+                            let mut moved = false;
+                            for _ in 0..steps {
+                                let i = rng.gen_range_usize(d);
+                                let mut j = rng.gen_range_usize(d - 1);
+                                if j >= i { j += 1; }
+                                let s = if rng.gen_bool(0.5) { 1 } else { -1 };
+                                if apply_unimodular_step(&mut cand_cob, &mut a, i, j, s, max_cob_abs, 32) {
+                                    moved = true;
+                                }
+                            }
+                            if moved {
+                                cand_alt = Some(a);
+                            }
+                        } else {
+                            // Pool row swap (M rows, unit vectors, H vectors).
+                            cand_cob = cur_cob.clone();
+                            let swaps = rng.gen_range_inclusive_usize(1, 2);
+                            for _ in 0..swaps {
+                                let pos = rng.gen_range_usize(d);
+                                let ni = if rng.gen_bool(0.30) && pool_ref.len() > h_start {
+                                    let lim = if rng.gen_bool(0.7) && h4_count > 0 { h4_count } else { pool_ref.len() - h_start };
+                                    h_start + rng.gen_range_usize(lim)
+                                } else {
+                                    rng.gen_range_usize(h_start)
+                                };
+                                cand_cob[pos] = pool_ref[ni].clone();
+                            }
+                        }
+                    } else if (local_eval & 0x1ff) == 0 && init_pair_ref.is_none() {
+                        let mut idxs: Vec<usize> = (0..h_start).collect();
                         rng.shuffle(&mut idxs);
                         let mut c: Vec<Vec<i64>> = idxs.into_iter().take(d).map(|i| pool_ref[i].clone()).collect();
                         let kh = rng.gen_range_inclusive_usize(0, (d - k).min(6).min(h4_count.max(1)));
                         for slot in 0..kh {
-                            let hi = m_rows + rng.gen_range_usize(h4_count.max(1));
+                            let hi = h_start + rng.gen_range_usize(h4_count.max(1));
                             if hi < pool_ref.len() {
                                 c[d - 1 - slot] = pool_ref[hi].clone();
                             }
                         }
-                        c
+                        cand_cob = c;
                     } else {
-                        let mut c = cur_cob.clone();
+                        cand_cob = cur_cob.clone();
                         let swaps = rng.gen_range_inclusive_usize(1, 3);
                         for _ in 0..swaps {
                             let pos = rng.gen_range_usize(d);
-                            let pick_h = rng.gen_bool(0.35) && pool_ref.len() > m_rows;
+                            let pick_h = rng.gen_bool(0.35) && pool_ref.len() > h_start;
                             let ni = if pick_h {
-                                let lim = if rng.gen_bool(0.7) && h4_count > 0 { h4_count } else { pool_ref.len() - m_rows };
-                                m_rows + rng.gen_range_usize(lim)
+                                let lim = if rng.gen_bool(0.7) && h4_count > 0 { h4_count } else { pool_ref.len() - h_start };
+                                h_start + rng.gen_range_usize(lim)
                             } else {
-                                rng.gen_range_usize(m_rows)
+                                rng.gen_range_usize(h_start)
                             };
-                            c[pos] = pool_ref[ni].clone();
+                            cand_cob[pos] = pool_ref[ni].clone();
                         }
-                        c
-                    };
+                    }
+
                     local_eval += 1;
-                    if (local_eval & 0xff) == 0 {
-                        te_ref.fetch_add(0x100, Ordering::Relaxed);
+                    if (local_eval & 0x3f) == 0 {
+                        te_ref.fetch_add(0x40, Ordering::Relaxed);
                     }
-                    let mut dup = false;
-                    for i in 0..d {
-                        for j in (i + 1)..d {
-                            if cand[i] == cand[j] { dup = true; break; }
+
+                    let alt_i = if let Some(a) = cand_alt {
+                        a
+                    } else {
+                        let mut dup = false;
+                        for i in 0..d {
+                            for j in (i + 1)..d {
+                                if cand_cob[i] == cand_cob[j] { dup = true; break; }
+                            }
+                            if dup { break; }
                         }
-                        if dup { break; }
-                    }
-                    if dup { continue; }
-                    let Some(alt_i) = factor_alt_fast_int(m_ref, &cand, k) else { continue };
-                    let nnz: usize = alt_i.iter().flat_map(|r| r.iter()).filter(|&&x| x != 0).count();
+                        if dup { continue; }
+                        let Some(a) = factor_alt_fast_int(m_ref, &cand_cob, k) else { continue };
+                        a
+                    };
+
+                    let (nnz, l1, max_abs) = alt_metrics(&alt_i);
                     let cur_bq = bq_ref.load(Ordering::Relaxed);
-                    if nnz > 240 && cur_bq < usize::MAX / 2 { continue; }
+                    if cur_bq <= 65 && (nnz > 310 || l1 > 440 || max_abs > 8) {
+                        stagnant += 1;
+                        continue;
+                    }
+
                     let adj = find_exact_triangles(&alt_i);
                     let mut best_local_c: Option<IntCircuit> = None;
                     let mut best_local_g = usize::MAX;
@@ -513,28 +750,75 @@ pub fn run_cob_q(
                             }
                         }
                     }
-                    if let Some(c) = best_local_c {
-                        let g = c.gates.len();
-                        if g <= local_best_q + 2 {
-                            cur_cob = cand.clone();
-                            if g < local_best_q { local_best_q = g; }
+                    if let Some(mut c) = best_local_c {
+                        let mut g = c.gates.len();
+                        let cur_global = bq_ref.load(Ordering::Relaxed);
+                        if cur_global < usize::MAX / 2 && g <= cur_global.saturating_add(2) {
+                            let polished = local_search_int_circuit_opts(&c, true, rng.next_u64(), 1, 24);
+                            if polished.gates.len() < g {
+                                g = polished.gates.len();
+                                c = polished;
+                            }
+                        }
+                        if g < local_best_q {
+                            local_best_q = g;
+                            cur_cob = cand_cob.clone();
+                            cur_alt = Some(alt_i.clone());
+                            stagnant = 0;
+                        } else if g <= local_best_q.saturating_add(2) || (g <= local_best_q.saturating_add(3) && rng.gen_bool(0.08)) {
+                            cur_cob = cand_cob.clone();
+                            cur_alt = Some(alt_i.clone());
+                            stagnant += 1;
+                        } else {
+                            stagnant += 1;
                         }
                         if g < bq_ref.load(Ordering::Relaxed) {
                             let _guard = lock_ref.lock().unwrap();
                             if g < bq_ref.load(Ordering::Relaxed)
-                                && let Ok((a, sh, u, canon)) = save_best(&alt_i, &cand, &c)
+                                && let Ok((a, sh, u, canon)) = save_best(&alt_i, &cand_cob, &c)
                             {
                                 bq_ref.store(a + sh, Ordering::Relaxed);
                                 ba_ref.store(a, Ordering::Relaxed);
                                 bs_ref.store(sh, Ordering::Relaxed);
                                 bu_ref.store(u, Ordering::Relaxed);
                                 bc_ref.store(canon, Ordering::Relaxed);
+                                *bp_ref.lock().unwrap() = Some((cand_cob.clone(), alt_i.clone()));
                             }
                         }
+                    } else {
+                        stagnant += 1;
                     }
                 }
-                te_ref.fetch_add(local_eval & 0xff, Ordering::Relaxed);
+                te_ref.fetch_add(local_eval & 0x3f, Ordering::Relaxed);
             }));
+        }
+
+        // Main thread emits live Visualis telemetry without requiring `on_progress: Send`.
+        let mut last_reported_q = usize::MAX;
+        let mut last_emit = Instant::now();
+        while !stop_local.load(Ordering::Relaxed) {
+            thread::sleep(Duration::from_millis(250));
+            if Instant::now() >= deadline || stop.load(Ordering::Relaxed) {
+                stop_local.store(true, Ordering::Relaxed);
+                break;
+            }
+            let bq = best_q.load(Ordering::Relaxed);
+            if bq < usize::MAX && (bq < last_reported_q || last_emit.elapsed().as_secs_f64() >= emit_every_s) {
+                last_reported_q = bq;
+                last_emit = Instant::now();
+                on_progress(&CobQProgress {
+                    status: "running",
+                    elapsed_s: start.elapsed().as_secs_f64(),
+                    d,
+                    rows: m_rows,
+                    cols: k,
+                    rem_dim,
+                    best_q: bq,
+                    best_canon: best_canon.load(Ordering::Relaxed),
+                    evals: total_eval.load(Ordering::Relaxed),
+                    ring_label: ring_label.clone(),
+                });
+            }
         }
         for h in hs { h.join().unwrap(); }
     });
@@ -629,6 +913,7 @@ pub fn run_cob_ambient_q(
         bail!("--fixed-cob requires --cob-init");
     }
     let rem_dim = m_rows - d;
+    let max_ambient_gates = (m_rows * 3).clamp(96, 256);
     let save_best = |ic: &IntCircuit, cob_rows: &[Vec32]| -> Result<(usize, usize, usize, usize)> {
         let alt_sms = circuit_to_alt_sms(ic, m_rows, d);
         let mut cob_data = vec![BigRat::zero(); d * k];
@@ -676,7 +961,7 @@ pub fn run_cob_ambient_q(
                     let mut rng = Rng::stream(cfg.seed, tid as u64, 0);
                     let mut pool = AmbientScratchPool::new(d, m_rows);
                     for t in 0..per {
-                        let cur = bq.load(Ordering::Relaxed);
+                        let cur = bq.load(Ordering::Relaxed).min(max_ambient_gates);
                         if let Some(c) = solve_once_ambient_with_pool(
                             ci, m_ref, k, &mut rng, [1, 2, 3, 5, 8, 12][t % 6], (t & 1) == 0, cur, &mut pool,
                         ) {
@@ -771,7 +1056,7 @@ pub fn run_cob_ambient_q(
         let mut amb_pool = AmbientScratchPool::new(d, m_rows);
         let mut init_best: Option<IntCircuit> = None;
         for t in 0..32 {
-            let cur = best_q.inner.load(Ordering::Relaxed);
+            let cur = best_q.inner.load(Ordering::Relaxed).min(max_ambient_gates);
             if let Some(c) = solve_once_ambient_with_pool(ci, &m_v32, k, &mut rng, [1, 2, 3, 5, 8][t % 5], (t & 1) == 0, cur, &mut amb_pool) {
                 let q = c.gates.len();
                 if q < cur {
@@ -821,7 +1106,7 @@ pub fn run_cob_ambient_q(
                 let mut local_eval = 0usize;
                 let mut local_best_q = bq_ref.load(Ordering::Relaxed);
                 while !stop_ref.load(Ordering::Relaxed) {
-                    if (local_eval & 0xf) == 0 && (Instant::now() >= deadline || stop.load(Ordering::Relaxed)) {
+                    if (local_eval & 0x3) == 0 && (Instant::now() >= deadline || stop.load(Ordering::Relaxed)) {
                         stop_ref.store(true, Ordering::Relaxed);
                         break;
                     }
@@ -849,8 +1134,8 @@ pub fn run_cob_ambient_q(
                         c
                     };
                     local_eval += 1;
-                    if (local_eval & 0x3ff) == 0 {
-                        te_ref.fetch_add(0x400, Ordering::Relaxed);
+                    if (local_eval & 0x3f) == 0 {
+                        te_ref.fetch_add(0x40, Ordering::Relaxed);
                     }
                     if !cfg.fixed_cob {
                         let mut dup = false;
@@ -867,11 +1152,12 @@ pub fn run_cob_ambient_q(
                     if cfg.fixed_cob {
                         let tie_k = [1, 2, 3, 5, 8, 13][rng.gen_range_usize(6)];
                         let allow_sub = rng.gen_bool(0.5);
-                        best_c = solve_once_ambient_with_pool(&cand, m_ref, k, &mut rng, tie_k, allow_sub, cur_bq, &mut amb_pool);
+                        best_c = solve_once_ambient_with_pool(&cand, m_ref, k, &mut rng, tie_k, allow_sub, cur_bq.min(max_ambient_gates), &mut amb_pool);
                     } else {
                         let mut best_g = usize::MAX;
-                        let cutoff = cur_bq.saturating_add(4);
+                        let cutoff = cur_bq.saturating_add(4).min(max_ambient_gates);
                         for t in 0..4 {
+                            if stop_ref.load(Ordering::Relaxed) { break; }
                             if let Some(c) = solve_once_ambient_with_pool(&cand, m_ref, k, &mut rng, [1, 2, 3, 5][t], (t & 1) == 0, best_g.min(cutoff), &mut amb_pool) {
                                 let g = c.gates.len();
                                 if g < best_g { best_g = g; best_c = Some(c); }
@@ -889,6 +1175,7 @@ pub fn run_cob_ambient_q(
                             let mut win_g = g;
                             if !cfg.fixed_cob {
                                 for t in 0..16 {
+                                    if stop_ref.load(Ordering::Relaxed) { break; }
                                     if let Some(c2) = solve_once_ambient_with_pool(&cand, m_ref, k, &mut rng, [1, 2, 3, 5, 8][t % 5], (t & 1) == 0, win_g, &mut amb_pool)
                                         && c2.gates.len() < win_g
                                     {
@@ -910,8 +1197,35 @@ pub fn run_cob_ambient_q(
                         }
                     }
                 }
-                te_ref.fetch_add(local_eval & 0x3ff, Ordering::Relaxed);
+                te_ref.fetch_add(local_eval & 0x3f, Ordering::Relaxed);
             }));
+        }
+        let emit_every_s = 2.0;
+        let mut last_reported_q = usize::MAX;
+        let mut last_emit = Instant::now();
+        while !stop_local.load(Ordering::Relaxed) {
+            thread::sleep(Duration::from_millis(250));
+            if Instant::now() >= deadline || stop.load(Ordering::Relaxed) {
+                stop_local.store(true, Ordering::Relaxed);
+                break;
+            }
+            let bq = best_q.inner.load(Ordering::Relaxed);
+            if bq < usize::MAX && (bq < last_reported_q || last_emit.elapsed().as_secs_f64() >= emit_every_s) {
+                last_reported_q = bq;
+                last_emit = Instant::now();
+                on_progress(&CobQProgress {
+                    status: "running",
+                    elapsed_s: start.elapsed().as_secs_f64(),
+                    d,
+                    rows: m_rows,
+                    cols: k,
+                    rem_dim,
+                    best_q: bq,
+                    best_canon: best_canon.load(Ordering::Relaxed),
+                    evals: total_eval.inner.load(Ordering::Relaxed),
+                    ring_label: ring_label.clone(),
+                });
+            }
         }
         for h in hs { h.join().unwrap(); }
     });

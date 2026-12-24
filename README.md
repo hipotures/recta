@@ -22,7 +22,7 @@ A standalone, single-binary, pure-Rust successor to **PLinOpt** for exact linear
 cargo build --release
 ```
 
-The workspace configures explicit profiles (`opt-level = 3`, `lto = "fat"`, `codegen-units = 1`, `panic = "abort"`, `strip = "symbols"`), producing a **`2.1 MB`** standalone binary.
+The workspace configures explicit profiles (`opt-level = 3`, `lto = "fat"`, `codegen-units = 1`, `panic = "abort"`, `strip = "symbols"`), producing a **`2.3 MB`** standalone binary.
 
 ## CLI Usage
 
@@ -33,6 +33,9 @@ recta info
 # Synthesize and exactly verify an SLP over F_2, F_p, Z, Z[1/2], or Q
 recta opt matrix.sms --ring zhalf --trials 200 --threads 8 --pin ccd1 --out matrix.slp
 recta opt matrix_f2.sms --ring f2 --trials 100 --out matrix_f2.slp
+
+# Interleave rational synthesis phases in 1000-trial batches (0 = sequential)
+recta opt matrix.sms --trials 100000 --phase-rotate 1000 --threads 8 --out matrix.slp
 
 # Alternative-basis (CoB) search over F_2 (square d=16 or rectangular d=17..=32) or Q/Z[1/2]
 recta cob --prefix path/to/4x4x4_47 --ring f2 --d 16 --restarts 512 --threads 8 --pin ccd1

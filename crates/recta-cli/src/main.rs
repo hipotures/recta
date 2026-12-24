@@ -13,12 +13,13 @@ use recta_core::format::{
     SmsMatrix, verify_brent_f2, verify_brent_fp, verify_brent_q, verify_slp_text,
     verify_slp_text_opts, write_atomic_text,
 };
-use recta_core::synth_f2::{BpConfig, synthesize_f2_matrix};
-use recta_core::synth_q::{OptQConfig, synthesize_matrix};
+use recta_core::synth_f2::{BpConfig, synthesize_f2_matrix, synthesize_f2_matrix_with_progress};
+use recta_core::synth_q::{OptQConfig, synthesize_matrix, synthesize_matrix_with_progress};
 use recta_core::topology::{CpuTopology, PinMode};
 use recta_telemetry::{
-    CobF2Sample, CobQSample, NoopSink, TelemetrySink, VisualisSink, a2_stop_requested,
-    cob_f2_definition, cob_q_definition, configured_spool, fresh_uuid_hex, register_a2_experiment,
+    CobF2Sample, CobQSample, NoopSink, OptSample, TelemetrySink, VisualisSink, a2_stop_requested,
+    cob_f2_definition, cob_q_definition, configured_spool, fresh_uuid_hex, opt_definition,
+    register_a2_experiment,
 };
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -85,6 +86,10 @@ enum Command {
         /// Randomized trials / BP runs.
         #[arg(long, default_value_t = 128)]
         trials: usize,
+
+        /// Rotate synthesis phases after N trials (0 runs each phase to completion).
+        #[arg(long, default_value_t = 0)]
+        phase_rotate: usize,
 
         /// Deterministic PRNG seed.
         #[arg(long, default_value_t = 42)]
@@ -281,6 +286,18 @@ enum Command {
         #[arg(long)]
         allow_row_sign: bool,
 
+        /// Number of primal/Tellegen-dual Ping-Pong LNS iterations (0 disables LNS).
+        #[arg(long, default_value_t = 0)]
+        lns: usize,
+
+        /// Worker threads for Ping-Pong LNS.
+        #[arg(long, default_value_t = 1)]
+        threads: usize,
+
+        /// Deterministic PRNG seed for Ping-Pong LNS.
+        #[arg(long, default_value_t = 42)]
+        seed: u64,
+
         /// Output `.slp` file (prints to stdout if omitted).
         #[arg(short, long)]
         out: Option<PathBuf>,
@@ -394,6 +411,7 @@ fn main() -> Result<()> {
             transpose,
             triple,
             trials,
+            phase_rotate,
             seed,
             allow_row_sign,
             no_hoist,
@@ -401,93 +419,283 @@ fn main() -> Result<()> {
             out,
         } => {
             let ring_kind = RingKind::parse(&ring)?;
+            let ring_label = ring_kind.to_string();
+            let src = input
+                .file_name()
+                .map(|s| s.to_string_lossy().to_string())
+                .unwrap_or_else(|| input.display().to_string());
             if triple {
                 let (l, r, p) = load_triple(&input)?;
                 let (m, k, pp) = dims_from_cols(l.cols)?;
                 let rank = l.rows;
                 let m_out = m * pp;
-                if ring_kind == RingKind::F2 {
-                    let lf = l.to_f2_rows()?;
-                    let rf = r.to_f2_rows()?;
-                    let pf = p.to_f2_rows()?;
-                    verify_brent_f2(&lf, &rf, &pf, m, k, pp)?;
-                    let bp_cfg = BpConfig { runs: trials, slack: 1, prob: 0.4, seed, threads: cli.threads, pin };
-                    let (cl, n1) = synthesize_f2_matrix(&l, &bp_cfg);
-                    let (cr, n2) = synthesize_f2_matrix(&r, &bp_cfg);
-                    let (cpt, n3) = synthesize_f2_matrix(&p.transpose(), &bp_cfg);
-                    for n in [n1, n2, n3].into_iter().flatten() {
-                        eprintln!("[recta] {n}");
+                let shape_label = format!("<{m},{k},{pp}:{rank}>");
+                let mut sink = open_sink(
+                    cli.no_telemetry,
+                    cli.visualis_spool.as_deref(),
+                    cli.experiment_id.as_deref(),
+                    |eid| {
+                        opt_definition(
+                            eid,
+                            &format!("{shape_label} {ring_label} opt triple · {src}"),
+                            &ring_label,
+                            &shape_label,
+                            trials,
+                            &src,
+                        )
+                    },
+                )?;
+                let t0 = Instant::now();
+                let mut last_trials_done = 0usize;
+                let run_res = (|| -> Result<_> {
+                    if ring_kind == RingKind::F2 {
+                        let lf = l.to_f2_rows()?;
+                        let rf = r.to_f2_rows()?;
+                        let pf = p.to_f2_rows()?;
+                        verify_brent_f2(&lf, &rf, &pf, m, k, pp)?;
+                        let bp_cfg = BpConfig { runs: trials, slack: 1, prob: 0.4, seed, threads: cli.threads, pin };
+                        let mut emit_leg = |phase: &'static str, offset: usize, pr: &recta_core::synth_q::OptProgress| {
+                            last_trials_done = offset + pr.trials_done;
+                            sink.emit_opt(&OptSample {
+                                status: "running",
+                                phase,
+                                elapsed_s: t0.elapsed().as_secs_f64(),
+                                trials_done: last_trials_done,
+                                trials_per_phase: trials,
+                                best_total: pr.best_total,
+                                best_adds: pr.best_adds,
+                                best_shifts: pr.best_shifts,
+                                best_scalings: pr.best_scalings,
+                                best_unary_neg: pr.best_unary_neg,
+                                ring_label: ring_label.clone(),
+                                shape_label: shape_label.clone(),
+                                verified: false,
+                            });
+                        };
+                        let (cl, n1) = synthesize_f2_matrix_with_progress(&l, &bp_cfg, "leg-L", t0, |pr| emit_leg("leg-L", 0, pr));
+                        let (cr, n2) = synthesize_f2_matrix_with_progress(&r, &bp_cfg, "leg-R", t0, |pr| emit_leg("leg-R", trials, pr));
+                        let (cpt, n3) = synthesize_f2_matrix_with_progress(&p.transpose(), &bp_cfg, "leg-P", t0, |pr| emit_leg("leg-P", 2 * trials, pr));
+                        for n in [n1, n2, n3].into_iter().flatten() {
+                            eprintln!("[recta] {n}");
+                        }
+                        let slp_l = cl.to_slp_string_compact(!no_compact);
+                        let slp_r = cr.to_slp_string_compact(!no_compact);
+                        let slp_p = cpt.transpose_to_slp();
+                        let st_l = verify_slp_text(&slp_l, &l, RingKind::F2)?;
+                        let st_r = verify_slp_text(&slp_r, &r, RingKind::F2)?;
+                        let st_p = verify_slp_text(&slp_p, &p, RingKind::F2)?;
+                        let tot = st_l.total() + st_r.total() + st_p.total();
+                        let adds = st_l.add_sub + st_r.add_sub + st_p.add_sub;
+                        let shifts = st_l.shifts + st_r.shifts + st_p.shifts;
+                        let scalings = st_l.scalings + st_r.scalings + st_p.scalings;
+                        let uneg = st_l.unary_neg + st_r.unary_neg + st_p.unary_neg;
+                        sink.emit_opt(&OptSample {
+                            status: "completed",
+                            phase: "verified",
+                            elapsed_s: t0.elapsed().as_secs_f64(),
+                            trials_done: last_trials_done,
+                            trials_per_phase: trials,
+                            best_total: tot,
+                            best_adds: adds,
+                            best_shifts: shifts,
+                            best_scalings: scalings,
+                            best_unary_neg: uneg,
+                            ring_label: ring_label.clone(),
+                            shape_label: shape_label.clone(),
+                            verified: true,
+                        });
+                        let (cn, cd, cf) = exact_leading_constant(&[(tot, rank - m_out)]);
+                        println!(
+                            "OPT-F2 <{m},{k},{pp}:{rank}> L={} R={} P={} (Pt={}) TOTAL={tot} C={cn}/{cd} ({cf:.6}) VERIFIED",
+                            st_l.total(), st_r.total(), st_p.total(), cpt.gate_count()
+                        );
+                        if let Some(op) = out {
+                            let base = op.to_string_lossy();
+                            write_atomic_text(Path::new(&format!("{base}_L.slp")), &slp_l)?;
+                            write_atomic_text(Path::new(&format!("{base}_R.slp")), &slp_r)?;
+                            write_atomic_text(Path::new(&format!("{base}_P.slp")), &slp_p)?;
+                        }
+                    } else {
+                        let q_cfg = OptQConfig { trials, phase_rotate, threads: cli.threads, seed, allow_row_sign, hoist_scales: !no_hoist, pin };
+                        let mut emit_leg = |leg: &'static str, offset: usize, pr: &recta_core::synth_q::OptProgress| {
+                            last_trials_done = offset + pr.trials_done;
+                            sink.emit_opt(&OptSample {
+                                status: "running",
+                                phase: leg,
+                                elapsed_s: t0.elapsed().as_secs_f64(),
+                                trials_done: last_trials_done,
+                                trials_per_phase: trials,
+                                best_total: pr.best_total,
+                                best_adds: pr.best_adds,
+                                best_shifts: pr.best_shifts,
+                                best_scalings: pr.best_scalings,
+                                best_unary_neg: pr.best_unary_neg,
+                                ring_label: ring_label.clone(),
+                                shape_label: shape_label.clone(),
+                                verified: false,
+                            });
+                            last_trials_done
+                        };
+                        let mut next_offset = 0;
+                        let cl = synthesize_matrix_with_progress(&l, ring_kind, &q_cfg, |pr| {
+                            next_offset = emit_leg("leg-L", 0, pr);
+                        })?;
+                        let r_offset = next_offset;
+                        let cr = synthesize_matrix_with_progress(&r, ring_kind, &q_cfg, |pr| {
+                            next_offset = emit_leg("leg-R", r_offset, pr);
+                        })?;
+                        let p_offset = next_offset;
+                        let cpt = synthesize_matrix_with_progress(&p.transpose(), ring_kind, &q_cfg, |pr| {
+                            emit_leg("leg-P", p_offset, pr);
+                        })?;
+                        let slp_l = cl.to_slp_string(!no_compact);
+                        let slp_r = cr.to_slp_string(!no_compact);
+                        let slp_p = cpt.transpose().to_slp_string(!no_compact);
+                        let st_l = verify_slp_text_opts(&slp_l, &l, ring_kind, allow_row_sign)?;
+                        let st_r = verify_slp_text_opts(&slp_r, &r, ring_kind, allow_row_sign)?;
+                        let st_p = verify_slp_text_opts(&slp_p, &p, ring_kind, allow_row_sign)?;
+                        let tot = st_l.total() + st_r.total() + st_p.total();
+                        let adds = st_l.add_sub + st_r.add_sub + st_p.add_sub;
+                        let shifts = st_l.shifts + st_r.shifts + st_p.shifts;
+                        let scalings = st_l.scalings + st_r.scalings + st_p.scalings;
+                        let uneg = st_l.unary_neg + st_r.unary_neg + st_p.unary_neg;
+                        sink.emit_opt(&OptSample {
+                            status: "completed",
+                            phase: "verified",
+                            elapsed_s: t0.elapsed().as_secs_f64(),
+                            trials_done: last_trials_done,
+                            trials_per_phase: trials,
+                            best_total: tot,
+                            best_adds: adds,
+                            best_shifts: shifts,
+                            best_scalings: scalings,
+                            best_unary_neg: uneg,
+                            ring_label: ring_label.clone(),
+                            shape_label: shape_label.clone(),
+                            verified: true,
+                        });
+                        println!(
+                            "OPT-{ring_kind} <{m},{k},{pp}:{rank}> L={} (sh={} u={}) R={} (sh={} u={}) P={} (sh={} u={}) TOTAL={tot} VERIFIED",
+                            st_l.total(), st_l.mult_like(), st_l.unary_neg,
+                            st_r.total(), st_r.mult_like(), st_r.unary_neg,
+                            st_p.total(), st_p.mult_like(), st_p.unary_neg,
+                        );
+                        if let Some(op) = out {
+                            let base = op.to_string_lossy();
+                            write_atomic_text(Path::new(&format!("{base}_L.slp")), &slp_l)?;
+                            write_atomic_text(Path::new(&format!("{base}_R.slp")), &slp_r)?;
+                            write_atomic_text(Path::new(&format!("{base}_P.slp")), &slp_p)?;
+                        }
                     }
-                    let slp_l = cl.to_slp_string_compact(!no_compact);
-                    let slp_r = cr.to_slp_string_compact(!no_compact);
-                    let slp_p = cpt.transpose_to_slp();
-                    let st_l = verify_slp_text(&slp_l, &l, RingKind::F2)?;
-                    let st_r = verify_slp_text(&slp_r, &r, RingKind::F2)?;
-                    let st_p = verify_slp_text(&slp_p, &p, RingKind::F2)?;
-                    let tot = st_l.total() + st_r.total() + st_p.total();
-                    let (cn, cd, cf) = exact_leading_constant(&[(tot, rank - m_out)]);
-                    println!(
-                        "OPT-F2 <{m},{k},{pp}:{rank}> L={} R={} P={} (Pt={}) TOTAL={tot} C={cn}/{cd} ({cf:.6}) VERIFIED",
-                        st_l.total(), st_r.total(), st_p.total(), cpt.gate_count()
-                    );
-                    if let Some(op) = out {
-                        let base = op.to_string_lossy();
-                        write_atomic_text(Path::new(&format!("{base}_L.slp")), &slp_l)?;
-                        write_atomic_text(Path::new(&format!("{base}_R.slp")), &slp_r)?;
-                        write_atomic_text(Path::new(&format!("{base}_P.slp")), &slp_p)?;
-                    }
-                } else {
-                    let q_cfg = OptQConfig { trials, threads: cli.threads, seed, allow_row_sign, hoist_scales: !no_hoist, pin };
-                    let cl = synthesize_matrix(&l, ring_kind, &q_cfg)?;
-                    let cr = synthesize_matrix(&r, ring_kind, &q_cfg)?;
-                    let cpt = synthesize_matrix(&p.transpose(), ring_kind, &q_cfg)?;
-                    let slp_l = cl.to_slp_string(!no_compact);
-                    let slp_r = cr.to_slp_string(!no_compact);
-                    let slp_p = cpt.transpose().to_slp_string(!no_compact);
-                    let st_l = verify_slp_text_opts(&slp_l, &l, ring_kind, allow_row_sign)?;
-                    let st_r = verify_slp_text_opts(&slp_r, &r, ring_kind, allow_row_sign)?;
-                    let st_p = verify_slp_text_opts(&slp_p, &p, ring_kind, allow_row_sign)?;
-                    let tot = st_l.total() + st_r.total() + st_p.total();
-                    println!(
-                        "OPT-{ring_kind} <{m},{k},{pp}:{rank}> L={} (sh={} u={}) R={} (sh={} u={}) P={} (sh={} u={}) TOTAL={tot} VERIFIED",
-                        st_l.total(), st_l.mult_like(), st_l.unary_neg,
-                        st_r.total(), st_r.mult_like(), st_r.unary_neg,
-                        st_p.total(), st_p.mult_like(), st_p.unary_neg,
-                    );
-                    if let Some(op) = out {
-                        let base = op.to_string_lossy();
-                        write_atomic_text(Path::new(&format!("{base}_L.slp")), &slp_l)?;
-                        write_atomic_text(Path::new(&format!("{base}_R.slp")), &slp_r)?;
-                        write_atomic_text(Path::new(&format!("{base}_P.slp")), &slp_p)?;
-                    }
+                    Ok(())
+                })();
+                if let Err(e) = run_res {
+                    sink.finish("failed");
+                    return Err(e);
                 }
             } else {
                 let raw = SmsMatrix::from_file(&input)?;
                 let mat = if transpose { raw.transpose() } else { raw };
+                let shape_label = format!("{}x{}", mat.rows, mat.cols);
                 if mat.rows.max(mat.cols) >= KernelBounds::HUGE_MATRIX_WARN_DIM {
                     eprintln!(
                         "[recta] matrix {}x{} exceeds fast specialized threshold ({}); using portable solver",
                         mat.rows, mat.cols, KernelBounds::HUGE_MATRIX_WARN_DIM
                     );
                 }
+                let mut sink = open_sink(
+                    cli.no_telemetry,
+                    cli.visualis_spool.as_deref(),
+                    cli.experiment_id.as_deref(),
+                    |eid| {
+                        opt_definition(
+                            eid,
+                            &format!("{shape_label} {ring_label} opt · {src}"),
+                            &ring_label,
+                            &shape_label,
+                            trials,
+                            &src,
+                        )
+                    },
+                )?;
                 let t0 = Instant::now();
-                let (slp_text, st) = if ring_kind == RingKind::F2 {
-                    let bp_cfg = BpConfig { runs: trials, slack: 1, prob: 0.4, seed, threads: cli.threads, pin };
-                    let (circ, notice) = synthesize_f2_matrix(&mat, &bp_cfg);
-                    if let Some(n) = notice {
-                        eprintln!("[recta] {n}");
+                let mut last_trials_done = 0usize;
+                let run_res = (|| -> Result<(String, recta_core::format::SlpStats)> {
+                    if ring_kind == RingKind::F2 {
+                        let bp_cfg = BpConfig { runs: trials, slack: 1, prob: 0.4, seed, threads: cli.threads, pin };
+                        let (circ, notice) = synthesize_f2_matrix_with_progress(&mat, &bp_cfg, "f2-bp", t0, |pr| {
+                            last_trials_done = pr.trials_done;
+                            sink.emit_opt(&OptSample {
+                                status: pr.status,
+                                phase: pr.phase,
+                                elapsed_s: pr.elapsed_s,
+                                trials_done: pr.trials_done,
+                                trials_per_phase: pr.trials_per_phase,
+                                best_total: pr.best_total,
+                                best_adds: pr.best_adds,
+                                best_shifts: pr.best_shifts,
+                                best_scalings: pr.best_scalings,
+                                best_unary_neg: pr.best_unary_neg,
+                                ring_label: ring_label.clone(),
+                                shape_label: shape_label.clone(),
+                                verified: false,
+                            });
+                        });
+                        if let Some(n) = notice {
+                            eprintln!("[recta] {n}");
+                        }
+                        let txt = circ.to_slp_string_compact(!no_compact);
+                        let st = verify_slp_text(&txt, &mat, RingKind::F2)?;
+                        Ok((txt, st))
+                    } else {
+                        let q_cfg = OptQConfig { trials, phase_rotate, threads: cli.threads, seed, allow_row_sign, hoist_scales: !no_hoist, pin };
+                        let circ = synthesize_matrix_with_progress(&mat, ring_kind, &q_cfg, |pr| {
+                            last_trials_done = pr.trials_done;
+                            sink.emit_opt(&OptSample {
+                                status: pr.status,
+                                phase: pr.phase,
+                                elapsed_s: pr.elapsed_s,
+                                trials_done: pr.trials_done,
+                                trials_per_phase: pr.trials_per_phase,
+                                best_total: pr.best_total,
+                                best_adds: pr.best_adds,
+                                best_shifts: pr.best_shifts,
+                                best_scalings: pr.best_scalings,
+                                best_unary_neg: pr.best_unary_neg,
+                                ring_label: ring_label.clone(),
+                                shape_label: shape_label.clone(),
+                                verified: false,
+                            });
+                        })?;
+                        let txt = circ.to_slp_string(!no_compact);
+                        let st = verify_slp_text_opts(&txt, &mat, ring_kind, allow_row_sign)?;
+                        Ok((txt, st))
                     }
-                    let txt = circ.to_slp_string_compact(!no_compact);
-                    let st = verify_slp_text(&txt, &mat, RingKind::F2)?;
-                    (txt, st)
-                } else {
-                    let q_cfg = OptQConfig { trials, threads: cli.threads, seed, allow_row_sign, hoist_scales: !no_hoist, pin };
-                    let circ = synthesize_matrix(&mat, ring_kind, &q_cfg)?;
-                    let txt = circ.to_slp_string(!no_compact);
-                    let st = verify_slp_text_opts(&txt, &mat, ring_kind, allow_row_sign)?;
-                    (txt, st)
+                })();
+                let (slp_text, st) = match run_res {
+                    Ok(v) => v,
+                    Err(e) => {
+                        sink.finish("failed");
+                        return Err(e);
+                    }
                 };
-                let ms = t0.elapsed().as_secs_f64() * 1000.0;
+                let elapsed = t0.elapsed();
+                let ms = elapsed.as_secs_f64() * 1000.0;
+                sink.emit_opt(&OptSample {
+                    status: "completed",
+                    phase: "verified",
+                    elapsed_s: elapsed.as_secs_f64(),
+                    trials_done: last_trials_done,
+                    trials_per_phase: trials,
+                    best_total: st.total(),
+                    best_adds: st.add_sub,
+                    best_shifts: st.shifts,
+                    best_scalings: st.scalings,
+                    best_unary_neg: st.unary_neg,
+                    ring_label: ring_label.clone(),
+                    shape_label: shape_label.clone(),
+                    verified: true,
+                });
                 println!(
                     "OPT {ring_kind} {} ({}x{}) adds={} shifts={} scalings={} unary_neg={} total={} ({ms:.1}ms) VERIFIED",
                     input.display(), mat.rows, mat.cols, st.add_sub, st.shifts, st.scalings, st.unary_neg, st.total()
@@ -712,13 +920,17 @@ fn main() -> Result<()> {
             }
         }
 
-        Command::Compact { slp, matrix, ring, allow_row_sign, out } => {
+        Command::Compact { slp, matrix, ring, allow_row_sign, lns, threads, seed, out } => {
             let rk = RingKind::parse(&ring)?;
             let mat = SmsMatrix::from_file(&matrix)?;
             let text = fs::read_to_string(&slp)?;
             let before = verify_slp_text_opts(&text, &mat, rk, allow_row_sign)?;
             let circ = Circuit::from_slp_text(&text, mat.cols, mat.rows, rk)?;
-            let opt = circ.optimize_peephole().eliminate_unary_negs(allow_row_sign, 42);
+            let opt = if lns > 0 {
+                recta_core::synth_q::ping_pong_lns_circuit(&circ, rk, allow_row_sign, lns, threads, seed)
+            } else {
+                circ.optimize_peephole().eliminate_unary_negs(allow_row_sign, seed)
+            };
             let peak = opt.peak_live_temps(true);
             let out_text = opt.to_slp_string(true);
             let after = verify_slp_text_opts(&out_text, &mat, rk, allow_row_sign)?;
@@ -831,7 +1043,7 @@ fn run_bench(
                 let st = verify_slp_text(&txt, &mat, rk)?;
                 (txt, st)
             } else {
-                let cfg = OptQConfig { trials, threads, seed: 42, allow_row_sign: false, hoist_scales: true, pin };
+                let cfg = OptQConfig { trials, phase_rotate: 0, threads, seed: 42, allow_row_sign: false, hoist_scales: true, pin };
                 let c = synthesize_matrix(&mat, rk, &cfg)?;
                 let txt = c.to_slp_string(true);
                 let st = verify_slp_text(&txt, &mat, rk)?;
