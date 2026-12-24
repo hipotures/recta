@@ -754,7 +754,9 @@ pub fn encode_window_f2<B: SatBackend + ?Sized>(
 
     // Exact target matching over F_2.
     let mut gate_matches: Vec<Vec<i32>> = vec![Vec::new(); q_rem];
-    for &tvec in &rem_targets {
+    let mut target_idx_map: HashMap<u64, usize> = HashMap::with_capacity(n_targets);
+    for (ti, &tvec) in rem_targets.iter().enumerate() {
+        target_idx_map.insert(tvec, ti);
         let mut t_lits = Vec::with_capacity(q_rem);
         for g in 0..q_rem {
             let m = backend.new_var();
@@ -766,6 +768,41 @@ pub fn encode_window_f2<B: SatBackend + ?Sized>(
             }
         }
         backend.add_clause(&t_lits);
+    }
+
+    // Sound symmetry-breaking & redundant-gate elimination:
+    // 1. Forbid zero outputs (val[g] != 0).
+    for row in &val {
+        backend.add_clause(row);
+    }
+    // 2. Forbid static pool pairs (a < b < n_pool) that produce 0 or duplicate an
+    //    existing pool vector, and eagerly link direct target hits to gate_matches.
+    let mut pool_set: HashSet<u64> = covered.clone();
+    pool_set.insert(0);
+    for a in 0..n_pool {
+        for b in (a + 1)..n_pool {
+            let x = pool_vecs[a] ^ pool_vecs[b];
+            if pool_set.contains(&x) {
+                for g in 0..q_rem {
+                    backend.add_clause(&[-sel_a[g][a], -sel_b[g][b]]);
+                }
+            } else if let Some(&ti) = target_idx_map.get(&x) {
+                for g in 0..q_rem {
+                    backend.add_clause(&[-sel_a[g][a], -sel_b[g][b], gate_matches[g][ti]]);
+                }
+            }
+        }
+    }
+    // 3. Forbid immediate self-cancellation: if g1 = x ^ y, no later g2 may compute g1 ^ x (= y)
+    //    or g1 ^ y (= x), because both operands already exist before g2.
+    for g1 in 0..q_rem {
+        let u1 = n_pool + g1;
+        for g2 in (g1 + 1)..q_rem {
+            for x in 0..u1 {
+                backend.add_clause(&[-sel_a[g1][x], -sel_b[g2][u1], -sel_a[g2][x]]);
+                backend.add_clause(&[-sel_b[g1][x], -sel_b[g2][u1], -sel_a[g2][x]]);
+            }
+        }
     }
 
     let mut not_tgt_lits = Vec::with_capacity(q_rem);
@@ -1576,5 +1613,65 @@ mod tests {
         assert_eq!(c2, 2, "small q_rem=2 bucket must not be starved");
         assert_eq!(c5, 5, "remaining budget split evenly");
         assert_eq!(c9, 5, "remaining budget split evenly");
+    }
+
+    #[test]
+    fn encoder_emits_all_gate_parities_via_add_xor() {
+        struct XorSpy {
+            n_vars: i32,
+            xor_calls: usize,
+            clauses: usize,
+        }
+        impl SatBackend for XorSpy {
+            fn new_var(&mut self) -> i32 {
+                self.n_vars += 1;
+                self.n_vars
+            }
+            fn add_clause(&mut self, _clause: &[i32]) {
+                self.clauses += 1;
+            }
+            fn add_xor(&mut self, _a: i32, _b: i32, _out: i32) {
+                self.xor_calls += 1;
+            }
+            fn solve(&mut self, _timeout_ms: u64) -> SatResult {
+                SatResult::Timeout
+            }
+        }
+        let n_in = 4;
+        let targets = [0b0111u64, 0b1011u64];
+        let gates = vec![(0, 1), (0, 2), (1, 4), (1, 3), (0, 7)];
+        let vals = eval_dag_f2(&gates, n_in);
+        let win = Window { kept_mask: vec![0], kept_old_ids: vec![], q_rem: 3, t_rem: 2 };
+        let mut spy = XorSpy { n_vars: 0, xor_calls: 0, clauses: 0 };
+        let _ = encode_window_f2(&mut spy, &win, &vals, n_in, &targets).unwrap();
+        assert_eq!(spy.xor_calls, 3 * n_in, "every gate bit parity must go through SatBackend::add_xor");
+    }
+
+    #[test]
+    fn symmetry_breaking_preserves_sat_and_unsat() {
+        // Test 1: {i0^i1^i2, i0^i1^i3, i1^i2^i3} over 4 inputs.
+        // Shared t0=i0^i1 gives i0^i1^i2 (2), i0^i1^i3 (3), and i1^i2^i3 needs i1^i2 (4) or i2^i3 (4) -> opt = 4 gates.
+        let n_in = 4;
+        let mat_rows = [0b0111u64, 0b1011u64, 0b1110u64];
+        let targets = mat_rows;
+        let gates = vec![(0, 1), (2, 4), (3, 4), (1, 2), (3, 7)];
+        let vals = eval_dag_f2(&gates, n_in);
+
+        // Kept prefix: [0] (t0 = i0^i1), remaining targets: 3, q_rem = 4 (SAT) vs q_rem = 3 (UNSAT? Wait: t0^i2, t0^i3, i1^i2^i3 needs 4 gates with t0 kept -> wait with t0 kept, q_rem=4 is SAT, q_rem=3 is UNSAT? Actually t0^i2=0111, t0^i3=1011, 0111^i0=0110 -> ^i3=1110 takes 4 gates total: 0111, 1011, 0110, 1110!).
+        let win_sat = Window { kept_mask: vec![1], kept_old_ids: vec![0], q_rem: 4, t_rem: 3 };
+        let mut s_sat = MiniDpll::new();
+        let enc = encode_window_f2(&mut s_sat, &win_sat, &vals, n_in, &targets).unwrap();
+        let model = match s_sat.solve(5000) {
+            SatResult::Sat(m) => m,
+            other => panic!("symmetry breaking rejected valid q_rem=4 circuit: {other:?}"),
+        };
+        let full = decode_window_model(&enc, &win_sat, &gates, &model).unwrap();
+        let circ = build_f2_circuit_from_gates(full, &mat_rows, n_in).unwrap();
+        verify_slp_text(&circ.to_slp_string(), &SmsMatrix::from_f2_rows(n_in, &mat_rows), RingKind::F2).unwrap();
+
+        let win_unsat = Window { kept_mask: vec![1], kept_old_ids: vec![0], q_rem: 3, t_rem: 3 };
+        let mut s_unsat = MiniDpll::new();
+        let _ = encode_window_f2(&mut s_unsat, &win_unsat, &vals, n_in, &targets).unwrap();
+        assert_eq!(s_unsat.solve(5000), SatResult::Unsat);
     }
 }

@@ -4,10 +4,11 @@ use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 use recta_core::algebra::{RingKind, exact_leading_constant};
 use recta_core::backend::{BackendKind, CpuBackend, KernelBounds, SearchBackend};
+use recta_core::bundle::{parse_dims_triple, verify_bundle};
 use recta_core::circuit::Circuit;
 use recta_core::cob_f2::{
     CobF2Config, CobF2Leg, dims_from_cols, load_triple, run_cob_exact_f2, run_cob_f2,
-    run_cob_iso_f2,
+    run_cob_iso_f2, verify_cob_factorization_f2,
 };
 use recta_core::cob_q::{CobQConfig, run_cob_exact_zt, run_cob_q};
 use recta_core::format::{
@@ -375,6 +376,18 @@ enum Command {
         #[arg(short, long)]
         out: Option<PathBuf>,
 
+        /// Candidate prefix from `recta cob --leg <l|r|p> --top-k K` (`<prefix>_top{i}_{ALT,CoB}_{L|R|P}.{sms,slp}`).
+        #[arg(long)]
+        candidates_prefix: Option<PathBuf>,
+
+        /// Leg selector (`l`, `r`, or `p`) used with `--candidates-prefix`.
+        #[arg(long)]
+        leg: Option<String>,
+
+        /// Output prefix for the winning verified `(ALT, CoB)` pair in `--candidates-prefix` mode.
+        #[arg(long)]
+        out_prefix: Option<PathBuf>,
+
         /// Transpose `M -> M^T`, grind on `M^T`, transpose back to `M`, and verify.
         #[arg(long)]
         transpose: bool,
@@ -414,6 +427,25 @@ enum Command {
         /// Temporary directory for ephemeral solver CNF files.
         #[arg(long)]
         tmp_dir: Option<PathBuf>,
+    },
+
+    /// Exact Brent tensor verification for 3-file (`{L,R,P}`) or 6-file CoB bundles over `F_2` or `Q`/`Z`.
+    VerifyBundle {
+        /// Directory containing the bundle files.
+        #[arg(long)]
+        dir: PathBuf,
+
+        /// Algebraic domain: f2, z, z[1/2], or q.
+        #[arg(long, default_value = "f2")]
+        ring: String,
+
+        /// Optional explicit matrix multiplication dimensions `MxKxN` (e.g. `4x4x4`).
+        #[arg(long)]
+        dims: Option<String>,
+
+        /// Emit a JSON entry matching `additive-catalog.json` schema.
+        #[arg(long)]
+        emit_catalog_json: bool,
     },
 }
 
@@ -1365,6 +1397,9 @@ fn main() -> Result<()> {
             bundle_dir,
             ring,
             out,
+            candidates_prefix,
+            leg,
+            out_prefix,
             transpose,
             grind,
             target_q,
@@ -1380,7 +1415,7 @@ fn main() -> Result<()> {
             if rk != RingKind::F2 {
                 bail!("sat-lns currently supports --ring f2, got {rk}");
             }
-            let solver_bin = if dump_cnfs.is_some() && bundle_dir.is_none() {
+            let solver_bin = if dump_cnfs.is_some() && bundle_dir.is_none() && candidates_prefix.is_none() {
                 solver.unwrap_or_else(|| PathBuf::from("kissat"))
             } else {
                 resolve_solver_bin(solver.as_deref())?
@@ -1388,7 +1423,61 @@ fn main() -> Result<()> {
             let tmp_dir = tmp_dir.unwrap_or_else(std::env::temp_dir);
             let stop = AtomicBool::new(false);
 
-            if let Some(bdir) = bundle_dir {
+            if let Some(cpfx) = candidates_prefix {
+                let leg_str = leg.context("--candidates-prefix requires --leg <l|r|p>")?;
+                let leg_kind = CobF2Leg::parse(&leg_str)?;
+                if leg_kind == CobF2Leg::All {
+                    bail!("--candidates-prefix requires --leg l, r, or p (not all)");
+                }
+                let src = cpfx
+                    .file_name()
+                    .map(|s| s.to_string_lossy().to_string())
+                    .unwrap_or_else(|| cpfx.display().to_string());
+                let mut sink = open_sink(
+                    cli.no_telemetry,
+                    cli.visualis_spool.as_deref(),
+                    cli.experiment_id.as_deref(),
+                    |eid| {
+                        sat_lns_definition(
+                            eid,
+                            &format!("F2 SAT-LNS top-K leg={} · {src}", leg_kind.label()),
+                            0,
+                            leg_kind.label(),
+                            leg_kind == CobF2Leg::P,
+                            &src,
+                        )
+                    },
+                )?;
+                let res = run_sat_lns_candidates(
+                    &cpfx,
+                    leg_kind,
+                    out_prefix.as_deref(),
+                    transpose,
+                    grind,
+                    min_q_rem,
+                    max_q_rem,
+                    max_windows,
+                    timeout_s.saturating_mul(1000).max(1),
+                    cli.threads,
+                    &solver_bin,
+                    &tmp_dir,
+                    cli.telemetry_interval_s,
+                    pin,
+                    &stop,
+                    sink.as_mut(),
+                );
+                match res {
+                    Ok(interrupted) => {
+                        if interrupted {
+                            std::process::exit(75);
+                        }
+                    }
+                    Err(e) => {
+                        sink.finish("failed");
+                        return Err(e);
+                    }
+                }
+            } else if let Some(bdir) = bundle_dir {
                 let src = bdir
                     .file_name()
                     .map(|s| s.to_string_lossy().to_string())
@@ -1533,6 +1622,154 @@ fn main() -> Result<()> {
                 }
             }
         }
+
+        Command::VerifyBundle {
+            dir,
+            ring,
+            dims,
+            emit_catalog_json,
+        } => {
+            let t0 = Instant::now();
+            let rk = RingKind::parse(&ring)?;
+            let dims_opt = dims.as_deref().map(parse_dims_triple).transpose()?;
+            let src = dir
+                .file_name()
+                .map(|s| s.to_string_lossy().to_string())
+                .unwrap_or_else(|| dir.display().to_string());
+            let mut sink = open_sink(
+                cli.no_telemetry,
+                cli.visualis_spool.as_deref(),
+                cli.experiment_id.as_deref(),
+                |eid| {
+                    subcommand_definition(
+                        eid,
+                        &format!("verify-bundle {rk} · {src}"),
+                        "verify-bundle",
+                        "Core ops",
+                        "CoB ops",
+                        &src,
+                    )
+                },
+            )?;
+            let rep = match verify_bundle(&dir, rk, dims_opt) {
+                Ok(v) => v,
+                Err(e) => {
+                    sink.finish("failed");
+                    return Err(e);
+                }
+            };
+            for leg in &rep.legs {
+                let src_tag = if leg.sms_path.is_none() {
+                    "AST-only"
+                } else if leg.sms_matched_exact {
+                    "SMS=exact"
+                } else {
+                    "SMS=row-sign"
+                };
+                println!(
+                    "  LEG {:<5} {:>2}x{:<2} add_sub={} shifts={} scalings={} unary_neg={} total={} [{}]",
+                    leg.name,
+                    leg.rows,
+                    leg.cols,
+                    leg.stats.add_sub,
+                    leg.stats.shifts,
+                    leg.stats.scalings,
+                    leg.stats.unary_neg,
+                    leg.stats.total(),
+                    src_tag
+                );
+            }
+            let order_str = match rep.c_order {
+                recta_core::format::COrder::RowMajor => "RowMajor",
+                recta_core::format::COrder::ColMajor => "ColMajor",
+            };
+            println!(
+                "VERIFY-BUNDLE dir={} ring={rk} dims=<{},{},{}:{}> d={:?} CORE={} (L={} R={} P={}) CoB={} (L={} R={} P={}) ONE_SHOT={} C={}/{} ({:.6}) BRENT {rk} {}/{} OK ({order_str})",
+                rep.dir.display(),
+                rep.m,
+                rep.k,
+                rep.n,
+                rep.rank,
+                rep.d,
+                rep.core_ops(),
+                rep.core_split[0],
+                rep.core_split[1],
+                rep.core_split[2],
+                rep.cob_ops(),
+                rep.cob_split[0],
+                rep.cob_split[1],
+                rep.cob_split[2],
+                rep.one_shot(),
+                rep.c_num,
+                rep.c_den,
+                rep.c_val,
+                rep.brent_ok,
+                rep.brent_total,
+            );
+            if emit_catalog_json {
+                let basis = if !rep.is_cob_bundle {
+                    "standard"
+                } else if rep.d[0] == rep.d[1] && rep.d[1] == rep.d[2] {
+                    if rep.d[0] == rep.m * rep.n {
+                        "alt-square"
+                    } else {
+                        "alt-rect-uniform"
+                    }
+                } else {
+                    "alt-rect-mixed"
+                };
+                let entry = serde_json::json!({
+                    "id": format!("recta-{}-{}", rep.rank, src),
+                    "source": "recta",
+                    "date_utc": recta_telemetry::now_utc_rfc3339(),
+                    "dims": format!("{}x{}x{}", rep.m, rep.k, rep.n),
+                    "rank": rep.rank,
+                    "ring": rk.label(),
+                    "basis": basis,
+                    "d": rep.d,
+                    "core_ops": rep.core_ops(),
+                    "core_split": rep.core_split,
+                    "add_sub": rep.core_stats.add_sub,
+                    "shifts": rep.core_stats.shifts,
+                    "scalings": rep.core_stats.scalings,
+                    "unary_neg": rep.core_stats.unary_neg,
+                    "cob_ops": rep.cob_ops(),
+                    "cob_split": rep.cob_split,
+                    "one_shot_n4": rep.one_shot(),
+                    "c_exact": format!("{}/{}", rep.c_num, rep.c_den),
+                    "c": rep.c_val,
+                    "floor_core": rep.floor_core,
+                    "verified": format!(
+                        "recta verify-bundle --ring {rk} (Brent {}/{} OK, {order_str})",
+                        rep.brent_ok, rep.brent_total
+                    ),
+                });
+                println!("{}", serde_json::to_string_pretty(&entry)?);
+            }
+            let mut metrics = vec![
+                ("core_ops".into(), rep.core_ops()),
+                ("cob_ops".into(), rep.cob_ops()),
+                ("one_shot".into(), rep.one_shot()),
+                ("brent_ok".into(), rep.brent_ok),
+            ];
+            for leg in &rep.legs {
+                metrics.push((format!("leg_{}", leg.name), leg.stats.total()));
+            }
+            sink.emit_subcommand(&SubcommandSample {
+                status: "completed",
+                elapsed_s: t0.elapsed().as_secs_f64(),
+                subcommand: "verify-bundle",
+                phase: "verified".into(),
+                step_idx: 1,
+                steps_total: 1,
+                primary_label: "Core ops",
+                primary_metric: rep.core_ops(),
+                secondary_label: "CoB ops",
+                secondary_metric: rep.cob_ops(),
+                metrics,
+                verified: true,
+            });
+        }
     }
     Ok(())
 }
@@ -1575,6 +1812,173 @@ fn find_bundle_factor(dir: &Path, suffix: &str) -> Result<(PathBuf, PathBuf)> {
         .into_iter()
         .next()
         .with_context(|| format!("missing factor pair *{suffix}.{{sms,slp}} in {}", dir.display()))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_sat_lns_candidates(
+    candidates_prefix: &Path,
+    leg: CobF2Leg,
+    out_prefix: Option<&Path>,
+    force_transpose: bool,
+    grind: bool,
+    min_q_rem: usize,
+    max_q_rem: usize,
+    max_windows: usize,
+    timeout_ms: u64,
+    threads: usize,
+    solver_bin: &Path,
+    tmp_dir: &Path,
+    telemetry_interval_s: f64,
+    pin: PinMode,
+    stop: &AtomicBool,
+    sink: &mut dyn TelemetrySink,
+) -> Result<bool> {
+    let t0 = Instant::now();
+    let leg_lbl = leg.label();
+    let is_p = leg == CobF2Leg::P;
+    let base = candidates_prefix.to_string_lossy();
+    let mut cands: Vec<(usize, PathBuf, PathBuf, PathBuf, PathBuf)> = Vec::new();
+    for idx in 0..1024usize {
+        let alt_sms = PathBuf::from(format!("{base}_top{idx}_ALT_{leg_lbl}.sms"));
+        let alt_slp = PathBuf::from(format!("{base}_top{idx}_ALT_{leg_lbl}.slp"));
+        let cob_sms = PathBuf::from(format!("{base}_top{idx}_CoB_{leg_lbl}.sms"));
+        let cob_slp = PathBuf::from(format!("{base}_top{idx}_CoB_{leg_lbl}.slp"));
+        if alt_sms.is_file() && alt_slp.is_file() && cob_sms.is_file() && cob_slp.is_file() {
+            cands.push((idx, alt_sms, alt_slp, cob_sms, cob_slp));
+        } else {
+            break;
+        }
+    }
+    if cands.is_empty() {
+        bail!("no candidate sets found matching {base}_top{{i}}_{{ALT,CoB}}_{leg_lbl}.{{sms,slp}}");
+    }
+
+    let mut best: Option<(usize, usize, usize, SmsMatrix, String, SmsMatrix, String)> = None;
+    let mut interrupted = false;
+    let n_cands = cands.len();
+
+    for (ci, (idx, alt_sms, alt_slp, cob_sms, cob_slp)) in cands.into_iter().enumerate() {
+        let alt_mat = SmsMatrix::from_file(&alt_sms)?;
+        let alt_text = fs::read_to_string(&alt_slp)?;
+        let cob_mat = SmsMatrix::from_file(&cob_sms)?;
+        let cob_text = fs::read_to_string(&cob_slp)?;
+        let cob_st = verify_slp_text(&cob_text, &cob_mat, RingKind::F2)?;
+        let use_t = is_p || (force_transpose && alt_mat.rows < alt_mat.cols);
+
+        let cfg = SatLnsConfig {
+            transpose: use_t,
+            grind,
+            target_q: None,
+            min_q_rem,
+            max_q_rem,
+            max_windows,
+            timeout_ms,
+            threads,
+            solver_bin: solver_bin.to_path_buf(),
+            tmp_dir: tmp_dir.to_path_buf(),
+            dump_cnfs: None,
+            telemetry_interval_s,
+        };
+        let summary = run_sat_lns_f2(&alt_mat, &alt_text, &cfg, stop, |p| {
+            if a2_stop_requested() {
+                stop.store(true, Ordering::Relaxed);
+            }
+            let st = if ci + 1 < n_cands && p.status == "completed" {
+                "running"
+            } else {
+                p.status
+            };
+            sink.emit_sat_lns(&SatLnsSample {
+                status: st,
+                elapsed_s: t0.elapsed().as_secs_f64(),
+                pass_idx: ci + 1,
+                initial_q: p.initial_q,
+                best_q: p.best_q,
+                target_q: p.target_q,
+                windows_done: p.windows_done,
+                windows_total: p.windows_total,
+                unsat: p.unsat,
+                timeout: p.timeout,
+                per_q_rem: to_telemetry_buckets(&p.per_q_rem),
+                factor: format!("top{idx}_{leg_lbl}"),
+                transposed: use_t,
+                verified: p.verified,
+            });
+        })?;
+        println!(
+            "  CAND top{idx} {leg_lbl}: ALT {} -> {} (work {}->{}) CoB={} (done={}, unsat={}, to={}, t={:.2}s) VERIFIED",
+            summary.initial_out_q,
+            summary.best_out_q,
+            summary.initial_work_q,
+            summary.best_work_q,
+            cob_st.total(),
+            summary.windows_done,
+            summary.unsat,
+            summary.timeout,
+            summary.elapsed_s,
+        );
+        let key = (summary.best_out_q, cob_st.total());
+        if best.as_ref().is_none_or(|b| key < (b.1, b.2)) {
+            best = Some((idx, summary.best_out_q, cob_st.total(), alt_mat, summary.verified_slp, cob_mat, cob_text));
+        }
+        if summary.interrupted {
+            interrupted = true;
+            break;
+        }
+    }
+
+    let (best_idx, best_alt_q, orig_cob_q, alt_mat, best_alt_slp, cob_mat, mut best_cob_slp) =
+        best.context("no valid candidate processed")?;
+    // Polish the winning candidate's CoB with BP (keep strictly if shorter and verified).
+    let mut best_cob_q = orig_cob_q;
+    let bp_cfg = BpConfig { runs: 64, slack: 1, prob: 0.4, seed: 42, threads, pin };
+    let (pol_circ, _) = synthesize_f2_matrix(&cob_mat, &bp_cfg);
+    let pol_slp = pol_circ.to_slp_string_compact(true);
+    if let Ok(pol_st) = verify_slp_text(&pol_slp, &cob_mat, RingKind::F2)
+        && pol_st.total() < best_cob_q
+    {
+        best_cob_q = pol_st.total();
+        best_cob_slp = pol_slp;
+    }
+
+    // Re-verify factorization and SLPs strictly before writing.
+    verify_slp_text(&best_alt_slp, &alt_mat, RingKind::F2)?;
+    verify_slp_text(&best_cob_slp, &cob_mat, RingKind::F2)?;
+    let target = if is_p {
+        recta_core::cob_f2::matmul_f2_u64(
+            &cob_mat.to_f2_rows()?,
+            &alt_mat.to_f2_rows()?,
+            cob_mat.cols,
+        )
+    } else {
+        recta_core::cob_f2::matmul_f2_u64(
+            &alt_mat.to_f2_rows()?,
+            &cob_mat.to_f2_rows()?,
+            alt_mat.cols,
+        )
+    };
+    verify_cob_factorization_f2(
+        &alt_mat.to_f2_rows()?,
+        alt_mat.cols,
+        &cob_mat.to_f2_rows()?,
+        cob_mat.cols,
+        &target,
+        is_p,
+    )?;
+
+    if let Some(op) = out_prefix {
+        let obase = op.to_string_lossy();
+        alt_mat.write_sms(Path::new(&format!("{obase}_ALT_{leg_lbl}.sms")))?;
+        cob_mat.write_sms(Path::new(&format!("{obase}_CoB_{leg_lbl}.sms")))?;
+        write_atomic_text(Path::new(&format!("{obase}_ALT_{leg_lbl}.slp")), &best_alt_slp)?;
+        write_atomic_text(Path::new(&format!("{obase}_CoB_{leg_lbl}.slp")), &best_cob_slp)?;
+    }
+    println!(
+        "SAT-LNS-CANDIDATES {leg_lbl} winner=top{best_idx} ALT={best_alt_q} CoB={best_cob_q} (orig_cob={orig_cob_q}) ONE_SHOT={} t={:.2}s VERIFIED",
+        best_alt_q + best_cob_q,
+        t0.elapsed().as_secs_f64()
+    );
+    Ok(interrupted)
 }
 
 #[allow(clippy::too_many_arguments)]

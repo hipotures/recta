@@ -85,7 +85,24 @@ fn all_instrumented_subcommands_emit_valid_visualis_and_respect_no_telemetry() {
     let cob_sms = work.join("cob.sms");
     let slp = work.join("m.slp");
     let bench_dir = work.join("bench_empty");
+    let bundle_dir = work.join("strassen_bundle");
     fs::create_dir_all(&bench_dir).unwrap();
+    fs::create_dir_all(&bundle_dir).unwrap();
+    fs::write(
+        &bundle_dir.join("s_L.slp"),
+        "o0:=i0+i3;\no1:=i2+i3;\no2:=i0;\no3:=i3;\no4:=i0+i1;\no5:=i2-i0;\no6:=i1-i3;\n",
+    )
+    .unwrap();
+    fs::write(
+        &bundle_dir.join("s_R.slp"),
+        "o0:=i0+i3;\no1:=i0;\no2:=i1-i3;\no3:=i2-i0;\no4:=i3;\no5:=i0+i1;\no6:=i2+i3;\n",
+    )
+    .unwrap();
+    fs::write(
+        &bundle_dir.join("s_P.slp"),
+        "t0:=i0+i3;\nt1:=t0-i4;\no0:=t1+i6;\no1:=i2+i4;\no2:=i1+i3;\nt2:=i0-i1;\nt3:=t2+i2;\no3:=t3+i5;\n",
+    )
+    .unwrap();
     fs::write(
         &sms,
         "2 4 M\n1 1 1\n1 2 1\n1 3 1\n2 1 1\n2 2 1\n2 4 1\n0 0 0\n",
@@ -103,6 +120,7 @@ fn all_instrumented_subcommands_emit_valid_visualis_and_respect_no_telemetry() {
     let cob_sms_s = cob_sms.to_str().unwrap();
     let slp_s = slp.to_str().unwrap();
     let bench_s = bench_dir.to_str().unwrap();
+    let bundle_s = bundle_dir.to_str().unwrap();
     let cnf_s = cnf_dir.to_str().unwrap();
 
     let cases: Vec<(&str, Vec<&str>)> = vec![
@@ -111,6 +129,7 @@ fn all_instrumented_subcommands_emit_valid_visualis_and_respect_no_telemetry() {
         ("transpose", vec!["transpose", slp_s, "--matrix", sms_s, "--ring", "f2"]),
         ("compact", vec!["compact", slp_s, "--matrix", sms_s, "--ring", "f2"]),
         ("verify", vec!["verify", sms_s, slp_s, "--ring", "f2"]),
+        ("verify_bundle", vec!["verify-bundle", "--dir", bundle_s, "--ring", "q", "--dims", "2x2x2"]),
         ("bench", vec!["bench", bench_s, "--repeats", "1", "--trials", "1"]),
         ("sat_lns", vec!["sat-lns", "--sms", sms_s, "--slp", slp_s, "--ring", "f2", "--min-q-rem", "1", "--max-q-rem", "3", "--max-windows", "4", "--dump-cnfs", cnf_s]),
     ];
