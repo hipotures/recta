@@ -1,0 +1,1580 @@
+//! Exact SAT-based Large Neighborhood Search (SAT-LNS) for linear XOR SLPs over `F_2`.
+//!
+//! Features:
+//! - Pluggable [`SatBackend`] trait (`new_var`, `add_clause`, `add_xor`, `solve(timeout_ms)`)
+//!   with default 4-clause CNF expansion for `add_xor` so native-XOR solvers (e.g. `nodus`)
+//!   can plug in in-process without modifying the encoder or CLI.
+//! - [`KissatCliBackend`] as the default external CDCL backend.
+//! - [`CnfCollector`] backend for exporting DIMACS CNF windows (`--dump-cnfs`).
+//! - Upward-closed seed pruning (size 1, 2, 3 seeds) with arbitrary gate count `q0`.
+//! - Deterministic stratified sampling across `q_rem` buckets when `unique > max_windows`
+//!   so hard windows do not starve small `q_rem` windows (and vice versa).
+//! - Optional Tellegen transpose round-trip (`M -> M^T`, grind on `M^T`, transpose back,
+//!   and verify against the original `M` with `verify_slp_text`).
+
+use crate::algebra::RingKind;
+use crate::circuit::{Circuit, F2Circuit, LinearOp};
+use crate::format::{SlpStats, SmsMatrix, verify_slp_text};
+use anyhow::{Context, Result, bail};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::fs::{self, File};
+use std::io::{BufWriter, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::thread;
+use std::time::{Duration, Instant};
+
+// ---------------------------------------------------------------------------
+// Pluggable SAT backend trait & default implementations
+// ---------------------------------------------------------------------------
+
+/// Result of solving a single SAT-LNS window.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SatResult {
+    /// Satisfiable with model indexed by 1-based variable ID (`model[v]` for `v in 1..=n_vars`).
+    Sat(Vec<bool>),
+    /// Proven unsatisfiable.
+    Unsat,
+    /// Timed out, interrupted, or solver returned an unknown status.
+    Timeout,
+}
+
+/// Pluggable SAT solver interface used by the `F_2` SAT-LNS encoder.
+///
+/// CNF-only backends only need to implement [`new_var`](Self::new_var),
+/// [`add_clause`](Self::add_clause), and [`solve`](Self::solve); [`add_xor`](Self::add_xor)
+/// defaults to the standard 4-clause CNF expansion of `out <-> (a XOR b)`.
+/// Backends with native Gaussian/XOR propagation can override [`add_xor`](Self::add_xor).
+pub trait SatBackend {
+    /// Allocate and return a fresh 1-based variable ID.
+    fn new_var(&mut self) -> i32;
+
+    /// Add a disjunctive clause of signed 1-based literals.
+    fn add_clause(&mut self, clause: &[i32]);
+
+    /// Add the parity constraint `out <-> (a XOR b)`.
+    /// Defaults to the 4-clause CNF expansion.
+    fn add_xor(&mut self, a: i32, b: i32, out: i32) {
+        self.add_clause(&[-a, -b, -out]);
+        self.add_clause(&[a, b, -out]);
+        self.add_clause(&[a, -b, out]);
+        self.add_clause(&[-a, b, out]);
+    }
+
+    /// Solve the accumulated formula within `timeout_ms` milliseconds.
+    fn solve(&mut self, timeout_ms: u64) -> SatResult;
+}
+
+/// In-memory DIMACS CNF collector implementing [`SatBackend`].
+/// Used by `--dump-cnfs` and internally by [`KissatCliBackend`].
+#[derive(Clone, Debug, Default)]
+pub struct CnfCollector {
+    pub n_vars: i32,
+    pub clauses: Vec<Vec<i32>>,
+}
+
+impl CnfCollector {
+    pub fn new() -> Self {
+        Self { n_vars: 0, clauses: Vec::new() }
+    }
+
+    pub fn write_dimacs(&self, path: &Path) -> Result<()> {
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            fs::create_dir_all(parent)?;
+        }
+        let file = File::create(path)
+            .with_context(|| format!("failed to create CNF file {}", path.display()))?;
+        let mut w = BufWriter::new(file);
+        writeln!(w, "p cnf {} {}", self.n_vars, self.clauses.len())?;
+        for cl in &self.clauses {
+            for &lit in cl {
+                write!(w, "{lit} ")?;
+            }
+            writeln!(w, "0")?;
+        }
+        w.flush()?;
+        Ok(())
+    }
+}
+
+impl SatBackend for CnfCollector {
+    fn new_var(&mut self) -> i32 {
+        self.n_vars += 1;
+        self.n_vars
+    }
+
+    fn add_clause(&mut self, clause: &[i32]) {
+        self.clauses.push(clause.to_vec());
+    }
+
+    fn solve(&mut self, _timeout_ms: u64) -> SatResult {
+        SatResult::Timeout
+    }
+}
+
+/// Default external CLI backend invoking Kissat (or any DIMACS-compatible CDCL solver
+/// accepting `-q <cnf_path>` and returning exit codes 10=SAT, 20=UNSAT).
+pub struct KissatCliBackend {
+    cnf: CnfCollector,
+    solver_bin: PathBuf,
+    cnf_path: PathBuf,
+    keep_cnf: bool,
+}
+
+impl KissatCliBackend {
+    pub fn new(solver_bin: PathBuf, cnf_path: PathBuf) -> Self {
+        Self {
+            cnf: CnfCollector::new(),
+            solver_bin,
+            cnf_path,
+            keep_cnf: false,
+        }
+    }
+
+    pub fn with_keep_cnf(mut self, keep: bool) -> Self {
+        self.keep_cnf = keep;
+        self
+    }
+
+    pub fn cnf(&self) -> &CnfCollector {
+        &self.cnf
+    }
+}
+
+impl SatBackend for KissatCliBackend {
+    fn new_var(&mut self) -> i32 {
+        self.cnf.new_var()
+    }
+
+    fn add_clause(&mut self, clause: &[i32]) {
+        self.cnf.add_clause(clause);
+    }
+
+    fn solve(&mut self, timeout_ms: u64) -> SatResult {
+        if self.cnf.write_dimacs(&self.cnf_path).is_err() {
+            return SatResult::Timeout;
+        }
+        let mut child = match Command::new(&self.solver_bin)
+            .arg("-q")
+            .arg(&self.cnf_path)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+        {
+            Ok(c) => c,
+            Err(_) => {
+                if !self.keep_cnf {
+                    let _ = fs::remove_file(&self.cnf_path);
+                }
+                return SatResult::Timeout;
+            }
+        };
+
+        let deadline = Instant::now() + Duration::from_millis(timeout_ms.max(1));
+        let mut timed_out = false;
+        let status = loop {
+            match child.try_wait() {
+                Ok(Some(st)) => break st,
+                Ok(None) => {
+                    if Instant::now() >= deadline {
+                        timed_out = true;
+                        let _ = child.kill();
+                        break child.wait().unwrap_or_else(|_| exit_status_fallback());
+                    }
+                    thread::sleep(Duration::from_millis(5));
+                }
+                Err(_) => {
+                    timed_out = true;
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break exit_status_fallback();
+                }
+            }
+        };
+
+        let mut stdout_buf = String::new();
+        if !timed_out
+            && let Some(mut out) = child.stdout.take()
+        {
+            use std::io::Read;
+            let _ = out.read_to_string(&mut stdout_buf);
+        }
+        if !self.keep_cnf {
+            let _ = fs::remove_file(&self.cnf_path);
+        }
+        if timed_out {
+            return SatResult::Timeout;
+        }
+        match status.code() {
+            Some(20) => SatResult::Unsat,
+            Some(10) => {
+                let model = parse_dimacs_model(&stdout_buf, self.cnf.n_vars as usize);
+                SatResult::Sat(model)
+            }
+            _ => SatResult::Timeout,
+        }
+    }
+}
+
+#[cfg(unix)]
+fn exit_status_fallback() -> std::process::ExitStatus {
+    use std::os::unix::process::ExitStatusExt;
+    std::process::ExitStatus::from_raw(124 << 8)
+}
+
+#[cfg(not(unix))]
+fn exit_status_fallback() -> std::process::ExitStatus {
+    Command::new("false").status().unwrap()
+}
+
+/// Parse DIMACS `v ...` solution lines into a 1-based assignment vector of length `n_vars + 1`.
+pub fn parse_dimacs_model(stdout: &str, n_vars: usize) -> Vec<bool> {
+    let mut model = vec![false; n_vars + 1];
+    for line in stdout.lines() {
+        let trimmed = line.trim();
+        let rest = if let Some(r) = trimmed.strip_prefix("v ") {
+            r
+        } else if trimmed == "v" {
+            continue;
+        } else {
+            continue;
+        };
+        for tok in rest.split_whitespace() {
+            if let Ok(lit) = tok.parse::<i32>()
+                && lit != 0
+            {
+                let v = lit.unsigned_abs() as usize;
+                if v >= model.len() {
+                    model.resize(v + 1, false);
+                }
+                model[v] = lit > 0;
+            }
+        }
+    }
+    model
+}
+
+/// Resolve the default solver binary (`explicit` or `"kissat"` in `PATH`).
+pub fn resolve_solver_bin(explicit: Option<&Path>) -> Result<PathBuf> {
+    if let Some(p) = explicit {
+        return Ok(p.to_path_buf());
+    }
+    if let Some(path_var) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path_var) {
+            let cand = dir.join("kissat");
+            if cand.is_file() {
+                return Ok(cand);
+            }
+        }
+    }
+    bail!("kissat not found in PATH; pass --solver <path> or install kissat")
+}
+
+// ---------------------------------------------------------------------------
+// CNF cardinality helpers over SatBackend
+// ---------------------------------------------------------------------------
+
+fn add_amo<B: SatBackend + ?Sized>(b: &mut B, vars: &[i32]) {
+    let n = vars.len();
+    if n <= 1 {
+        return;
+    }
+    if n <= 4 {
+        for i in 0..n {
+            for j in (i + 1)..n {
+                b.add_clause(&[-vars[i], -vars[j]]);
+            }
+        }
+        return;
+    }
+    let s: Vec<i32> = (0..(n - 1)).map(|_| b.new_var()).collect();
+    b.add_clause(&[-vars[0], s[0]]);
+    for i in 1..(n - 1) {
+        b.add_clause(&[-vars[i], s[i]]);
+        b.add_clause(&[-s[i - 1], s[i]]);
+        b.add_clause(&[-vars[i], -s[i - 1]]);
+    }
+    b.add_clause(&[-vars[n - 1], -s[n - 2]]);
+}
+
+fn add_eo<B: SatBackend + ?Sized>(b: &mut B, vars: &[i32]) {
+    b.add_clause(vars);
+    add_amo(b, vars);
+}
+
+fn add_at_most_k<B: SatBackend + ?Sized>(b: &mut B, lits: &[i32], k: usize) {
+    let n = lits.len();
+    if k >= n {
+        return;
+    }
+    if k == 0 {
+        for &l in lits {
+            b.add_clause(&[-l]);
+        }
+        return;
+    }
+    let mut s = vec![vec![0i32; k]; n - 1];
+    for row in &mut s {
+        for v in row.iter_mut() {
+            *v = b.new_var();
+        }
+    }
+    b.add_clause(&[-lits[0], s[0][0]]);
+    for j in 1..k {
+        b.add_clause(&[-s[0][j]]);
+    }
+    for i in 1..n {
+        if i < n - 1 {
+            b.add_clause(&[-lits[i], s[i][0]]);
+            b.add_clause(&[-s[i - 1][0], s[i][0]]);
+            for j in 1..k {
+                b.add_clause(&[-lits[i], -s[i - 1][j - 1], s[i][j]]);
+                b.add_clause(&[-s[i - 1][j], s[i][j]]);
+            }
+        }
+        b.add_clause(&[-lits[i], -s[i - 1][k - 1]]);
+    }
+}
+
+fn build_prefix<B: SatBackend + ?Sized>(b: &mut B, sel: &[i32]) -> Vec<i32> {
+    let mut pref = Vec::with_capacity(sel.len());
+    pref.push(sel[0]);
+    for &sk in sel.iter().skip(1) {
+        let p = b.new_var();
+        let prev = *pref.last().unwrap();
+        b.add_clause(&[-prev, p]);
+        b.add_clause(&[-sk, p]);
+        b.add_clause(&[prev, sk, -p]);
+        pref.push(p);
+    }
+    pref
+}
+
+// ---------------------------------------------------------------------------
+// F_2 DAG representation, upward-closed windows, and stratified sampling
+// ---------------------------------------------------------------------------
+
+/// Evaluate an `F_2` binary XOR DAG (`n_in <= 64`) into row bitmasks.
+pub fn eval_dag_f2(gates: &[(usize, usize)], n_in: usize) -> Vec<u64> {
+    let mut vals = Vec::with_capacity(n_in + gates.len());
+    for k in 0..n_in {
+        vals.push(1u64 << k);
+    }
+    for &(a, b) in gates {
+        vals.push(vals[a] ^ vals[b]);
+    }
+    vals
+}
+
+/// Extract a canonical binary-XOR [`F2Circuit`] from an `F_2` [`Circuit`].
+pub fn circuit_to_f2_circuit(circ: &Circuit) -> Result<F2Circuit> {
+    let opt = circ.optimize_peephole();
+    let n_in = opt.n_in;
+    let total = n_in + opt.ops.len();
+    let mut map: Vec<Option<usize>> = vec![None; total];
+    for (i, slot) in map.iter_mut().enumerate().take(n_in) {
+        *slot = Some(i);
+    }
+    let mut gates: Vec<(usize, usize)> = Vec::with_capacity(opt.ops.len());
+    for (g, op) in opt.ops.iter().enumerate() {
+        let old_sig = n_in + g;
+        let mapped = match op {
+            LinearOp::Add(a, b) | LinearOp::Sub(a, b) => match (map[*a], map[*b]) {
+                (None, None) => None,
+                (Some(x), None) | (None, Some(x)) => Some(x),
+                (Some(x), Some(y)) if x == y => None,
+                (Some(x), Some(y)) => {
+                    let (lo, hi) = if x < y { (x, y) } else { (y, x) };
+                    let id = n_in + gates.len();
+                    gates.push((lo, hi));
+                    Some(id)
+                }
+            },
+            LinearOp::Neg(a) => map[*a],
+            LinearOp::Scale(a, c) => {
+                let odd = c.to_mod_p(2).unwrap_or(0) == 1;
+                if odd { map[*a] } else { None }
+            }
+        };
+        map[old_sig] = mapped;
+    }
+    let outputs = opt
+        .outputs
+        .iter()
+        .map(|o| o.as_ref().and_then(|(s, _)| map[*s]))
+        .collect();
+    Ok(F2Circuit { n_in, gates, outputs }.prune())
+}
+
+/// An upward-closed destruction window keeping a fixed prefix of gates.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Window {
+    /// Canonical bitset of kept gate indices (words of 64 bits, supports arbitrary `q0`).
+    pub kept_mask: Vec<u64>,
+    pub kept_old_ids: Vec<usize>,
+    pub q_rem: usize,
+    pub t_rem: usize,
+}
+
+fn build_window_from_seeds(
+    seeds: &[usize],
+    gates: &[(usize, usize)],
+    n_in: usize,
+    is_target_gate: &[bool],
+    all_targets: &HashSet<u64>,
+    vals: &[u64],
+    target_q: usize,
+) -> Option<Window> {
+    let q0 = gates.len();
+    let mut dead = vec![false; q0];
+    for &s in seeds {
+        dead[s] = true;
+    }
+    for g in 0..q0 {
+        let (a, b) = gates[g];
+        if (a >= n_in && dead[a - n_in]) || (b >= n_in && dead[b - n_in]) {
+            dead[g] = true;
+        }
+    }
+    loop {
+        let mut used = vec![false; q0];
+        for g in 0..q0 {
+            if !dead[g] {
+                let (a, b) = gates[g];
+                if a >= n_in {
+                    used[a - n_in] = true;
+                }
+                if b >= n_in {
+                    used[b - n_in] = true;
+                }
+            }
+        }
+        let mut changed = false;
+        for g in 0..q0 {
+            if !dead[g] && !is_target_gate[g] && !used[g] {
+                dead[g] = true;
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+
+    let kept_old_ids: Vec<usize> = (0..q0).filter(|&g| !dead[g]).collect();
+    let k = kept_old_ids.len();
+    if k >= target_q {
+        return None;
+    }
+    let q_rem = target_q - k;
+
+    let mut covered: HashSet<u64> = HashSet::with_capacity(n_in + k);
+    for &v in vals.iter().take(n_in) {
+        covered.insert(v);
+    }
+    for &g in &kept_old_ids {
+        covered.insert(vals[n_in + g]);
+    }
+    let t_rem = all_targets.iter().filter(|t| !covered.contains(t)).count();
+    if t_rem == 0 || q_rem < t_rem {
+        return None;
+    }
+
+    let words = q0.div_ceil(64);
+    let mut kept_mask = vec![0u64; words];
+    for &g in &kept_old_ids {
+        kept_mask[g / 64] |= 1u64 << (g % 64);
+    }
+    Some(Window { kept_mask, kept_old_ids, q_rem, t_rem })
+}
+
+/// Generate all unique upward-closed windows from size 1, 2, 3 seeds in `[min_q_rem, max_q_rem]`.
+pub fn generate_windows(
+    gates: &[(usize, usize)],
+    n_in: usize,
+    all_targets: &[u64],
+    vals: &[u64],
+    target_q: usize,
+    min_q_rem: usize,
+    max_q_rem: usize,
+) -> Vec<Window> {
+    let q0 = gates.len();
+    let target_set: HashSet<u64> = all_targets.iter().copied().collect();
+    let mut is_target_gate = vec![false; q0];
+    for g in 0..q0 {
+        if target_set.contains(&vals[n_in + g]) {
+            is_target_gate[g] = true;
+        }
+    }
+
+    let mut seen: HashSet<Vec<u64>> = HashSet::new();
+    let mut windows: Vec<Window> = Vec::new();
+    let mut try_seed = |seeds: &[usize]| {
+        if let Some(w) = build_window_from_seeds(
+            seeds,
+            gates,
+            n_in,
+            &is_target_gate,
+            &target_set,
+            vals,
+            target_q,
+        ) && w.q_rem >= min_q_rem
+            && w.q_rem <= max_q_rem
+            && seen.insert(w.kept_mask.clone())
+        {
+            windows.push(w);
+        }
+    };
+
+    for a in 0..q0 {
+        try_seed(&[a]);
+    }
+    for a in 0..q0 {
+        for b in (a + 1)..q0 {
+            try_seed(&[a, b]);
+        }
+    }
+    for a in 0..q0 {
+        for b in (a + 1)..q0 {
+            for c in (b + 1)..q0 {
+                try_seed(&[a, b, c]);
+            }
+        }
+    }
+    windows
+}
+
+/// Deterministic stratified sampling across `q_rem` buckets using water-filling quotas.
+///
+/// Prevents large/hard `q_rem` buckets from starving small `q_rem` buckets (and vice versa).
+/// Returned windows are sorted by `(q_rem, q_rem - t_rem, kept_mask)` so cheaper windows
+/// execute first while hard buckets are guaranteed representation.
+pub fn stratified_sample_windows(mut windows: Vec<Window>, max_windows: usize) -> Vec<Window> {
+    if max_windows == 0 {
+        return Vec::new();
+    }
+    if windows.len() <= max_windows {
+        windows.sort_by(|a, b| {
+            (a.q_rem, a.q_rem.saturating_sub(a.t_rem), &a.kept_mask)
+                .cmp(&(b.q_rem, b.q_rem.saturating_sub(b.t_rem), &b.kept_mask))
+        });
+        return windows;
+    }
+
+    let mut buckets: BTreeMap<usize, Vec<Window>> = BTreeMap::new();
+    for w in windows {
+        buckets.entry(w.q_rem).or_default().push(w);
+    }
+    let mut bucket_list: Vec<Vec<Window>> = buckets
+        .into_values()
+        .map(|mut v| {
+            v.sort_by(|a, b| {
+                (a.q_rem.saturating_sub(a.t_rem), &a.kept_mask)
+                    .cmp(&(b.q_rem.saturating_sub(b.t_rem), &b.kept_mask))
+            });
+            v
+        })
+        .collect();
+
+    // Water-filling quota allocation across non-empty q_rem buckets.
+    let n_buckets = bucket_list.len();
+    let mut quotas = vec![0usize; n_buckets];
+    let mut remaining = max_windows;
+    while remaining > 0 {
+        let active: Vec<usize> = (0..n_buckets)
+            .filter(|&i| quotas[i] < bucket_list[i].len())
+            .collect();
+        if active.is_empty() {
+            break;
+        }
+        let share = (remaining / active.len()).max(1);
+        let mut assigned_any = false;
+        for &i in &active {
+            if remaining == 0 {
+                break;
+            }
+            let room = bucket_list[i].len() - quotas[i];
+            let take = room.min(share).min(remaining);
+            if take > 0 {
+                quotas[i] += take;
+                remaining -= take;
+                assigned_any = true;
+            }
+        }
+        if !assigned_any {
+            break;
+        }
+    }
+
+    let mut picked = Vec::with_capacity(max_windows);
+    for (bucket, quota) in bucket_list.iter_mut().zip(quotas) {
+        if quota == 0 {
+            continue;
+        }
+        let len = bucket.len();
+        if quota >= len {
+            picked.append(bucket);
+            continue;
+        }
+        // Deterministically pick `quota` evenly spaced indices across the sorted bucket.
+        for idx in 0..quota {
+            let pos = (idx * len) / quota;
+            picked.push(std::mem::replace(
+                &mut bucket[pos],
+                Window { kept_mask: Vec::new(), kept_old_ids: Vec::new(), q_rem: 0, t_rem: 0 },
+            ));
+        }
+    }
+    picked.sort_by(|a, b| {
+        (a.q_rem, a.q_rem.saturating_sub(a.t_rem), &a.kept_mask)
+            .cmp(&(b.q_rem, b.q_rem.saturating_sub(b.t_rem), &b.kept_mask))
+    });
+    picked
+}
+
+// ---------------------------------------------------------------------------
+// F_2 SAT-LNS window encoder & model decoder
+// ---------------------------------------------------------------------------
+
+/// Variable handles produced by [`encode_window_f2`] and consumed by [`decode_window_model`].
+#[derive(Clone, Debug)]
+pub struct EncodedWindow {
+    pub n_pool: usize,
+    pub q_rem: usize,
+    pub old_to_pool: HashMap<usize, usize>,
+    pub sel_a: Vec<Vec<i32>>,
+    pub sel_b: Vec<Vec<i32>>,
+}
+
+/// Encode a single `F_2` SAT-LNS window into `backend`.
+///
+/// Returns `None` if the window is trivially unsatisfiable (`q_rem < rem_targets.len()`).
+pub fn encode_window_f2<B: SatBackend + ?Sized>(
+    backend: &mut B,
+    win: &Window,
+    vals: &[u64],
+    n_in: usize,
+    all_targets: &[u64],
+) -> Option<EncodedWindow> {
+    let k = win.kept_old_ids.len();
+    let q_rem = win.q_rem;
+
+    let mut pool_vecs: Vec<u64> = Vec::with_capacity(n_in + k);
+    let mut old_to_pool: HashMap<usize, usize> = HashMap::with_capacity(n_in + k);
+    for (u, &v) in vals.iter().enumerate().take(n_in) {
+        pool_vecs.push(v);
+        old_to_pool.insert(u, u);
+    }
+    for (idx, &old_g) in win.kept_old_ids.iter().enumerate() {
+        pool_vecs.push(vals[n_in + old_g]);
+        old_to_pool.insert(n_in + old_g, n_in + idx);
+    }
+    let n_pool = pool_vecs.len();
+
+    let covered: HashSet<u64> = pool_vecs.iter().copied().collect();
+    let rem_targets: Vec<u64> = all_targets
+        .iter()
+        .copied()
+        .filter(|t| !covered.contains(t))
+        .collect();
+    let n_targets = rem_targets.len();
+    if q_rem < n_targets {
+        return None;
+    }
+
+    let mut val = vec![vec![0i32; n_in]; q_rem];
+    for row in &mut val {
+        for v in row.iter_mut() {
+            *v = backend.new_var();
+        }
+    }
+
+    let mut sel_a: Vec<Vec<i32>> = Vec::with_capacity(q_rem);
+    let mut sel_b: Vec<Vec<i32>> = Vec::with_capacity(q_rem);
+    let mut pref_a: Vec<Vec<i32>> = Vec::with_capacity(q_rem);
+    let mut pref_b: Vec<Vec<i32>> = Vec::with_capacity(q_rem);
+
+    for g in 0..q_rem {
+        let u = n_pool + g;
+        let sa: Vec<i32> = (0..u).map(|_| backend.new_var()).collect();
+        let sb: Vec<i32> = (0..u).map(|_| backend.new_var()).collect();
+        add_eo(backend, &sa);
+        add_eo(backend, &sb);
+        let pa = build_prefix(backend, &sa);
+        let pb = build_prefix(backend, &sb);
+
+        // Strict ordering a < b (since x ^ x = 0 over F_2).
+        backend.add_clause(&[-sb[0]]);
+        backend.add_clause(&[-sa[u - 1]]);
+        for j in 1..u {
+            backend.add_clause(&[-sb[j], pa[j - 1]]);
+        }
+
+        for c in 0..n_in {
+            let opa = backend.new_var();
+            let opb = backend.new_var();
+            for (i, &pv) in pool_vecs.iter().enumerate() {
+                let bit = ((pv >> c) & 1) != 0;
+                backend.add_clause(&[-sa[i], if bit { opa } else { -opa }]);
+                backend.add_clause(&[-sb[i], if bit { opb } else { -opb }]);
+            }
+            for i in n_pool..u {
+                let v = val[i - n_pool][c];
+                backend.add_clause(&[-sa[i], -opa, v]);
+                backend.add_clause(&[-sa[i], opa, -v]);
+                backend.add_clause(&[-sb[i], -opb, v]);
+                backend.add_clause(&[-sb[i], opb, -v]);
+            }
+            backend.add_xor(opa, opb, val[g][c]);
+        }
+
+        sel_a.push(sa);
+        sel_b.push(sb);
+        pref_a.push(pa);
+        pref_b.push(pb);
+    }
+
+    // Sound strict co-lexicographic symmetry breaking: (b_g, a_g) < (b_{g+1}, a_{g+1}).
+    for g in 0..q_rem.saturating_sub(1) {
+        let u = n_pool + g;
+        let eq_b = backend.new_var();
+        for j in 0..u {
+            backend.add_clause(&[-sel_b[g + 1][j], pref_b[g][j]]);
+            backend.add_clause(&[-sel_b[g][j], -sel_b[g + 1][j], eq_b]);
+        }
+        backend.add_clause(&[-eq_b, -sel_a[g + 1][0]]);
+        for i in 1..u {
+            backend.add_clause(&[-eq_b, -sel_a[g + 1][i], pref_a[g][i - 1]]);
+        }
+    }
+
+    // Exact target matching over F_2.
+    let mut gate_matches: Vec<Vec<i32>> = vec![Vec::new(); q_rem];
+    for &tvec in &rem_targets {
+        let mut t_lits = Vec::with_capacity(q_rem);
+        for g in 0..q_rem {
+            let m = backend.new_var();
+            gate_matches[g].push(m);
+            t_lits.push(m);
+            for c in 0..n_in {
+                let bit = ((tvec >> c) & 1) != 0;
+                backend.add_clause(&[-m, if bit { val[g][c] } else { -val[g][c] }]);
+            }
+        }
+        backend.add_clause(&t_lits);
+    }
+
+    let mut not_tgt_lits = Vec::with_capacity(q_rem);
+    for g in 0..q_rem {
+        add_amo(backend, &gate_matches[g]);
+        let is_tgt = backend.new_var();
+        for &m in &gate_matches[g] {
+            backend.add_clause(&[-m, is_tgt]);
+        }
+        let mut imp = Vec::with_capacity(gate_matches[g].len() + 1);
+        imp.push(-is_tgt);
+        imp.extend_from_slice(&gate_matches[g]);
+        backend.add_clause(&imp);
+        not_tgt_lits.push(-is_tgt);
+
+        let mut alive = Vec::with_capacity(1 + 2 * (q_rem - g - 1));
+        alive.push(is_tgt);
+        let u = n_pool + g;
+        for g2 in (g + 1)..q_rem {
+            alive.push(sel_a[g2][u]);
+            alive.push(sel_b[g2][u]);
+        }
+        backend.add_clause(&alive);
+    }
+
+    add_at_most_k(backend, &not_tgt_lits, q_rem - n_targets);
+
+    Some(EncodedWindow { n_pool, q_rem, old_to_pool, sel_a, sel_b })
+}
+
+/// Decode a SAT model into the full gate list (kept gates remapped + synthesized gates).
+pub fn decode_window_model(
+    enc: &EncodedWindow,
+    win: &Window,
+    gates: &[(usize, usize)],
+    model: &[bool],
+) -> Result<Vec<(usize, usize)>> {
+    let is_true = |v: i32| -> bool {
+        let idx = v as usize;
+        model.get(idx).copied().unwrap_or(false)
+    };
+    let mut full_gates: Vec<(usize, usize)> = Vec::with_capacity(win.kept_old_ids.len() + enc.q_rem);
+    for &old_g in &win.kept_old_ids {
+        let (oa, ob) = gates[old_g];
+        let a = *enc
+            .old_to_pool
+            .get(&oa)
+            .with_context(|| format!("missing remapped input node {oa}"))?;
+        let b = *enc
+            .old_to_pool
+            .get(&ob)
+            .with_context(|| format!("missing remapped input node {ob}"))?;
+        full_gates.push((a, b));
+    }
+    for g in 0..enc.q_rem {
+        let a = enc.sel_a[g]
+            .iter()
+            .position(|&v| is_true(v))
+            .with_context(|| format!("model missing sel_a[{g}] assignment"))?;
+        let b = enc.sel_b[g]
+            .iter()
+            .position(|&v| is_true(v))
+            .with_context(|| format!("model missing sel_b[{g}] assignment"))?;
+        if a >= b {
+            bail!("decoded gate {g} violates strict order a < b ({a} >= {b})");
+        }
+        if b >= enc.n_pool + g {
+            bail!("decoded gate {g} references future node {b} >= {}", enc.n_pool + g);
+        }
+        full_gates.push((a, b));
+    }
+    Ok(full_gates)
+}
+
+/// Build an [`F2Circuit`] from a full gate list and target matrix rows, verifying every row.
+pub fn build_f2_circuit_from_gates(
+    full_gates: Vec<(usize, usize)>,
+    mat_rows: &[u64],
+    n_in: usize,
+) -> Result<F2Circuit> {
+    let vals = eval_dag_f2(&full_gates, n_in);
+    let mut lookup: HashMap<u64, usize> = HashMap::with_capacity(vals.len());
+    for (u, &v) in vals.iter().enumerate() {
+        lookup.entry(v).or_insert(u);
+    }
+    let mut outputs = Vec::with_capacity(mat_rows.len());
+    for (r, &row) in mat_rows.iter().enumerate() {
+        if row == 0 {
+            outputs.push(None);
+            continue;
+        }
+        let &u = lookup
+            .get(&row)
+            .with_context(|| format!("decoded F2 SLP missing target row {r}"))?;
+        outputs.push(Some(u));
+    }
+    Ok(F2Circuit { n_in, gates: full_gates, outputs })
+}
+
+// ---------------------------------------------------------------------------
+// High-level SAT-LNS runner & progress reporting
+// ---------------------------------------------------------------------------
+
+/// Configuration for running `F_2` SAT-LNS on a single matrix/SLP pair.
+#[derive(Clone, Debug)]
+pub struct SatLnsConfig {
+    pub transpose: bool,
+    pub grind: bool,
+    pub target_q: Option<usize>,
+    pub min_q_rem: usize,
+    pub max_q_rem: usize,
+    pub max_windows: usize,
+    pub timeout_ms: u64,
+    pub threads: usize,
+    pub solver_bin: PathBuf,
+    pub tmp_dir: PathBuf,
+    pub dump_cnfs: Option<PathBuf>,
+    pub telemetry_interval_s: f64,
+}
+
+/// Per-`q_rem` window outcome counts.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct QRemBucketStat {
+    pub q_rem: usize,
+    pub unsat: usize,
+    pub timeout: usize,
+    pub sat: usize,
+}
+
+/// Progress snapshot emitted periodically and on hits/completion.
+#[derive(Clone, Debug)]
+pub struct SatLnsProgress {
+    pub status: &'static str,
+    pub elapsed_s: f64,
+    pub pass_idx: usize,
+    pub initial_q: usize,
+    pub best_q: usize,
+    pub target_q: usize,
+    pub windows_done: usize,
+    pub windows_total: usize,
+    pub unsat: usize,
+    pub timeout: usize,
+    pub per_q_rem: Vec<QRemBucketStat>,
+    pub verified: bool,
+}
+
+/// Final outcome of a single-matrix SAT-LNS run.
+#[derive(Clone, Debug)]
+pub struct SatLnsSummary {
+    /// Gate count on the working side (`M^T` if `transpose`, else `M`).
+    pub initial_work_q: usize,
+    pub best_work_q: usize,
+    /// Exact verified operation count on the original matrix `M`.
+    pub initial_out_q: usize,
+    pub best_out_q: usize,
+    pub verified_stats: SlpStats,
+    pub verified_slp: String,
+    pub improved: bool,
+    pub passes_run: usize,
+    pub total_unique_windows: usize,
+    pub windows_done: usize,
+    pub unsat: usize,
+    pub timeout: usize,
+    pub per_q_rem: Vec<QRemBucketStat>,
+    pub dumped_cnfs: usize,
+    pub elapsed_s: f64,
+    pub interrupted: bool,
+}
+
+/// Export generated window CNFs into `dump_dir` without solving.
+pub fn dump_window_cnfs_f2(
+    windows: &[Window],
+    vals: &[u64],
+    n_in: usize,
+    all_targets: &[u64],
+    dump_dir: &Path,
+    prefix: &str,
+) -> Result<usize> {
+    fs::create_dir_all(dump_dir)
+        .with_context(|| format!("failed to create dump dir {}", dump_dir.display()))?;
+    let mut written = 0usize;
+    for (idx, w) in windows.iter().enumerate() {
+        let mut collector = CnfCollector::new();
+        if encode_window_f2(&mut collector, w, vals, n_in, all_targets).is_some() {
+            let fname = format!("{prefix}_w{idx:03}_q{}_t{}.cnf", w.q_rem, w.t_rem);
+            collector.write_dimacs(&dump_dir.join(fname))?;
+            written += 1;
+        }
+    }
+    Ok(written)
+}
+
+/// Run `F_2` SAT-LNS using a pluggable backend factory `make_backend(pass_idx, win_idx)`.
+///
+/// The solver optimizes `mat` directly when `cfg.transpose == false`, or transposes
+/// `(mat, slp)` -> `(mat^T, slp^T)`, grinds on `M^T`, transposes back to `M`, and verifies
+/// the resulting SLP text with [`verify_slp_text`] before returning.
+pub fn run_sat_lns_f2_with_backend<F, B, P>(
+    mat: &SmsMatrix,
+    slp_text: &str,
+    cfg: &SatLnsConfig,
+    stop: &AtomicBool,
+    make_backend: F,
+    mut on_progress: P,
+) -> Result<SatLnsSummary>
+where
+    F: Fn(usize, usize) -> B + Sync,
+    B: SatBackend,
+    P: FnMut(&SatLnsProgress),
+{
+    let t0 = Instant::now();
+    let initial_stats = verify_slp_text(slp_text, mat, RingKind::F2)
+        .context("initial SLP failed exact F2 verification")?;
+    let orig_circ = Circuit::from_slp_text(slp_text, mat.cols, mat.rows, RingKind::F2)?;
+
+    let (work_mat, work_circ) = if cfg.transpose {
+        let wm = mat.transpose();
+        let wc = orig_circ.transpose();
+        let wt = wc.to_slp_string(true);
+        verify_slp_text(&wt, &wm, RingKind::F2)
+            .context("transposed initial SLP failed exact F2 verification")?;
+        (wm, wc)
+    } else {
+        (mat.clone(), orig_circ.clone())
+    };
+
+    if work_mat.cols > 64 {
+        bail!(
+            "SAT-LNS-F2 requires working n_in <= 64, got {} (try --transpose if rows <= 64)",
+            work_mat.cols
+        );
+    }
+
+    let n_in = work_mat.cols;
+    let work_rows = work_mat.to_f2_rows()?;
+    let mut best_work_f2 = circuit_to_f2_circuit(&work_circ)?;
+    let initial_work_q = best_work_f2.gate_count();
+
+    let mut target_set: HashSet<u64> = HashSet::new();
+    let mut all_targets: Vec<u64> = Vec::new();
+    for &row in &work_rows {
+        if row.count_ones() <= 1 {
+            continue;
+        }
+        if target_set.insert(row) {
+            all_targets.push(row);
+        }
+    }
+
+    // Fast path: dump CNFs without solving.
+    if let Some(ref dump_dir) = cfg.dump_cnfs {
+        let q0 = best_work_f2.gate_count();
+        let target_q = cfg.target_q.unwrap_or_else(|| q0.saturating_sub(1));
+        let vals = eval_dag_f2(&best_work_f2.gates, n_in);
+        let raw_windows = generate_windows(
+            &best_work_f2.gates,
+            n_in,
+            &all_targets,
+            &vals,
+            target_q,
+            cfg.min_q_rem,
+            cfg.max_q_rem,
+        );
+        let total_unique = raw_windows.len();
+        let windows = stratified_sample_windows(raw_windows, cfg.max_windows);
+        let prefix = if cfg.transpose { "sat_lns_f2_t" } else { "sat_lns_f2" };
+        let dumped = dump_window_cnfs_f2(&windows, &vals, n_in, &all_targets, dump_dir, prefix)?;
+        let out_slp = if cfg.transpose {
+            best_work_f2.transpose_to_slp()
+        } else {
+            best_work_f2.to_slp_string()
+        };
+        let verified_stats = verify_slp_text(&out_slp, mat, RingKind::F2)?;
+        on_progress(&SatLnsProgress {
+            status: "completed",
+            elapsed_s: t0.elapsed().as_secs_f64(),
+            pass_idx: 0,
+            initial_q: initial_work_q,
+            best_q: q0,
+            target_q,
+            windows_done: dumped,
+            windows_total: windows.len(),
+            unsat: 0,
+            timeout: 0,
+            per_q_rem: summarize_window_buckets(&windows),
+            verified: true,
+        });
+        return Ok(SatLnsSummary {
+            initial_work_q,
+            best_work_q: q0,
+            initial_out_q: initial_stats.total(),
+            best_out_q: verified_stats.total(),
+            verified_stats,
+            verified_slp: out_slp,
+            improved: false,
+            passes_run: 0,
+            total_unique_windows: total_unique,
+            windows_done: dumped,
+            unsat: 0,
+            timeout: 0,
+            per_q_rem: summarize_window_buckets(&windows),
+            dumped_cnfs: dumped,
+            elapsed_s: t0.elapsed().as_secs_f64(),
+            interrupted: false,
+        });
+    }
+
+    let mut passes_run = 0usize;
+    let mut total_unique_windows = 0usize;
+    let mut total_windows_done = 0usize;
+    let mut total_unsat = 0usize;
+    let mut total_timeout = 0usize;
+    let mut last_buckets: Vec<QRemBucketStat> = Vec::new();
+    let mut interrupted = false;
+    let mut improved = false;
+    let mut last_emit = Instant::now();
+    let interval = Duration::from_secs_f64(cfg.telemetry_interval_s.max(0.5));
+    let threads = cfg.threads.max(1);
+
+    loop {
+        if stop.load(Ordering::Relaxed) {
+            interrupted = true;
+            break;
+        }
+        let q0 = best_work_f2.gate_count();
+        if q0 == 0 || q0 <= all_targets.len() {
+            break;
+        }
+        let target_q = if passes_run == 0 {
+            cfg.target_q.unwrap_or(q0 - 1)
+        } else {
+            q0 - 1
+        };
+        if target_q >= q0 {
+            break;
+        }
+        passes_run += 1;
+
+        let vals = eval_dag_f2(&best_work_f2.gates, n_in);
+        let raw_windows = generate_windows(
+            &best_work_f2.gates,
+            n_in,
+            &all_targets,
+            &vals,
+            target_q,
+            cfg.min_q_rem,
+            cfg.max_q_rem,
+        );
+        total_unique_windows = raw_windows.len();
+        let windows = stratified_sample_windows(raw_windows, cfg.max_windows);
+        if windows.is_empty() {
+            break;
+        }
+
+        let n_run = windows.len();
+        let max_q_seen = windows.iter().map(|w| w.q_rem).max().unwrap_or(0);
+        let next_idx = AtomicUsize::new(0);
+        let done_cnt = AtomicUsize::new(0);
+        let unsat_cnt = AtomicUsize::new(0);
+        let to_cnt = AtomicUsize::new(0);
+        let unsat_by_q: Vec<AtomicUsize> = (0..=max_q_seen).map(|_| AtomicUsize::new(0)).collect();
+        let to_by_q: Vec<AtomicUsize> = (0..=max_q_seen).map(|_| AtomicUsize::new(0)).collect();
+        let sat_by_q: Vec<AtomicUsize> = (0..=max_q_seen).map(|_| AtomicUsize::new(0)).collect();
+        let found = AtomicBool::new(false);
+        let winner: Mutex<Option<(usize, Vec<(usize, usize)>)>> = Mutex::new(None);
+        let gates_ref = &best_work_f2.gates;
+        let vals_ref = &vals;
+        let all_targets_ref = &all_targets;
+        let timeout_ms = cfg.timeout_ms;
+
+        thread::scope(|s| {
+            let mut handles = Vec::with_capacity(threads);
+            for _ in 0..threads {
+                handles.push(s.spawn(|| {
+                    loop {
+                        if found.load(Ordering::Relaxed) || stop.load(Ordering::Relaxed) {
+                            break;
+                        }
+                        let idx = next_idx.fetch_add(1, Ordering::Relaxed);
+                        if idx >= windows.len() {
+                            break;
+                        }
+                        let w = &windows[idx];
+                        let mut backend = make_backend(passes_run - 1, idx);
+                        let enc = match encode_window_f2(&mut backend, w, vals_ref, n_in, all_targets_ref) {
+                            Some(e) => e,
+                            None => {
+                                done_cnt.fetch_add(1, Ordering::Relaxed);
+                                unsat_cnt.fetch_add(1, Ordering::Relaxed);
+                                unsat_by_q[w.q_rem].fetch_add(1, Ordering::Relaxed);
+                                continue;
+                            }
+                        };
+                        match backend.solve(timeout_ms) {
+                            SatResult::Sat(model) => {
+                                done_cnt.fetch_add(1, Ordering::Relaxed);
+                                match decode_window_model(&enc, w, gates_ref, &model) {
+                                    Ok(full) => {
+                                        if !found.swap(true, Ordering::SeqCst) {
+                                            sat_by_q[w.q_rem].fetch_add(1, Ordering::Relaxed);
+                                            *winner.lock().unwrap() = Some((idx, full));
+                                        }
+                                        break;
+                                    }
+                                    Err(_) => {
+                                        to_cnt.fetch_add(1, Ordering::Relaxed);
+                                        to_by_q[w.q_rem].fetch_add(1, Ordering::Relaxed);
+                                    }
+                                }
+                            }
+                            SatResult::Unsat => {
+                                done_cnt.fetch_add(1, Ordering::Relaxed);
+                                unsat_cnt.fetch_add(1, Ordering::Relaxed);
+                                unsat_by_q[w.q_rem].fetch_add(1, Ordering::Relaxed);
+                            }
+                            SatResult::Timeout => {
+                                done_cnt.fetch_add(1, Ordering::Relaxed);
+                                to_cnt.fetch_add(1, Ordering::Relaxed);
+                                to_by_q[w.q_rem].fetch_add(1, Ordering::Relaxed);
+                            }
+                        }
+                    }
+                }));
+            }
+            for h in handles {
+                let _ = h.join();
+            }
+        });
+
+        let pass_done = done_cnt.load(Ordering::Relaxed);
+        let pass_unsat = unsat_cnt.load(Ordering::Relaxed);
+        let pass_to = to_cnt.load(Ordering::Relaxed);
+        total_windows_done += pass_done;
+        total_unsat += pass_unsat;
+        total_timeout += pass_to;
+
+        let mut pass_buckets = Vec::new();
+        for qr in 0..=max_q_seen {
+            let u = unsat_by_q[qr].load(Ordering::Relaxed);
+            let t = to_by_q[qr].load(Ordering::Relaxed);
+            let sa = sat_by_q[qr].load(Ordering::Relaxed);
+            if u + t + sa > 0 {
+                pass_buckets.push(QRemBucketStat { q_rem: qr, unsat: u, timeout: t, sat: sa });
+            }
+        }
+        last_buckets = pass_buckets;
+
+        if stop.load(Ordering::Relaxed) {
+            interrupted = true;
+        }
+
+        if let Some((_win_idx, full_gates)) = winner.into_inner().unwrap() {
+            let candidate = build_f2_circuit_from_gates(full_gates, &work_rows, n_in)?;
+            let cand_slp = candidate.to_slp_string();
+            verify_slp_text(&cand_slp, &work_mat, RingKind::F2)
+                .context("SAT-LNS winner failed exact F2 verification")?;
+            best_work_f2 = candidate;
+            improved = true;
+            on_progress(&SatLnsProgress {
+                status: if cfg.grind && !interrupted { "running" } else { "completed" },
+                elapsed_s: t0.elapsed().as_secs_f64(),
+                pass_idx: passes_run,
+                initial_q: initial_work_q,
+                best_q: best_work_f2.gate_count(),
+                target_q,
+                windows_done: total_windows_done,
+                windows_total: n_run,
+                unsat: total_unsat,
+                timeout: total_timeout,
+                per_q_rem: last_buckets.clone(),
+                verified: true,
+            });
+            last_emit = Instant::now();
+            if !cfg.grind || interrupted {
+                break;
+            }
+        } else {
+            if last_emit.elapsed() >= interval && !interrupted {
+                on_progress(&SatLnsProgress {
+                    status: "running",
+                    elapsed_s: t0.elapsed().as_secs_f64(),
+                    pass_idx: passes_run,
+                    initial_q: initial_work_q,
+                    best_q: best_work_f2.gate_count(),
+                    target_q,
+                    windows_done: total_windows_done,
+                    windows_total: n_run,
+                    unsat: total_unsat,
+                    timeout: total_timeout,
+                    per_q_rem: last_buckets.clone(),
+                    verified: false,
+                });
+                let _ = last_emit;
+            }
+            break;
+        }
+    }
+
+    let final_slp = if improved {
+        if cfg.transpose {
+            let back = best_work_f2.to_circuit().transpose();
+            back.to_slp_string(true)
+        } else {
+            best_work_f2.to_slp_string_compact(true)
+        }
+    } else {
+        slp_text.to_string()
+    };
+    let verified_stats = verify_slp_text(&final_slp, mat, RingKind::F2)
+        .context("final SAT-LNS SLP failed exact F2 verification")?;
+    let final_status = if interrupted { "interrupted" } else { "completed" };
+    on_progress(&SatLnsProgress {
+        status: final_status,
+        elapsed_s: t0.elapsed().as_secs_f64(),
+        pass_idx: passes_run,
+        initial_q: initial_work_q,
+        best_q: best_work_f2.gate_count(),
+        target_q: cfg.target_q.unwrap_or_else(|| best_work_f2.gate_count().saturating_sub(1)),
+        windows_done: total_windows_done,
+        windows_total: total_windows_done,
+        unsat: total_unsat,
+        timeout: total_timeout,
+        per_q_rem: last_buckets.clone(),
+        verified: true,
+    });
+
+    Ok(SatLnsSummary {
+        initial_work_q,
+        best_work_q: best_work_f2.gate_count(),
+        initial_out_q: initial_stats.total(),
+        best_out_q: verified_stats.total(),
+        verified_stats,
+        verified_slp: final_slp,
+        improved,
+        passes_run,
+        total_unique_windows,
+        windows_done: total_windows_done,
+        unsat: total_unsat,
+        timeout: total_timeout,
+        per_q_rem: last_buckets,
+        dumped_cnfs: 0,
+        elapsed_s: t0.elapsed().as_secs_f64(),
+        interrupted,
+    })
+}
+
+/// Convenience wrapper running `F_2` SAT-LNS with [`KissatCliBackend`].
+pub fn run_sat_lns_f2<P: FnMut(&SatLnsProgress)>(
+    mat: &SmsMatrix,
+    slp_text: &str,
+    cfg: &SatLnsConfig,
+    stop: &AtomicBool,
+    on_progress: P,
+) -> Result<SatLnsSummary> {
+    let pid = std::process::id();
+    let solver = cfg.solver_bin.clone();
+    let tmp_dir = cfg.tmp_dir.clone();
+    fs::create_dir_all(&tmp_dir)?;
+    run_sat_lns_f2_with_backend(
+        mat,
+        slp_text,
+        cfg,
+        stop,
+        |pass_idx, win_idx| {
+            let cnf_path = tmp_dir.join(format!("recta_sat_lns_{pid}_p{pass_idx}_w{win_idx}.cnf"));
+            KissatCliBackend::new(solver.clone(), cnf_path)
+        },
+        on_progress,
+    )
+}
+
+fn summarize_window_buckets(windows: &[Window]) -> Vec<QRemBucketStat> {
+    let mut counts: BTreeMap<usize, usize> = BTreeMap::new();
+    for w in windows {
+        *counts.entry(w.q_rem).or_insert(0) += 1;
+    }
+    counts
+        .into_iter()
+        .map(|(q_rem, timeout)| QRemBucketStat { q_rem, unsat: 0, timeout, sat: 0 })
+        .collect()
+}
+
+// ---------------------------------------------------------------------------
+// Unit tests
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Tiny pure-Rust DPLL backend implementing `SatBackend` (uses the default
+    /// 4-clause `add_xor` expansion) for self-contained unit tests.
+    struct MiniDpll {
+        n_vars: i32,
+        clauses: Vec<Vec<i32>>,
+    }
+
+    impl MiniDpll {
+        fn new() -> Self {
+            Self { n_vars: 0, clauses: Vec::new() }
+        }
+
+        fn dpll(clauses: &[Vec<i32>], assign: &mut [i8], n_vars: usize) -> bool {
+            let mut trail: Vec<usize> = Vec::new();
+            let ok = Self::propagate(clauses, assign, &mut trail);
+            if !ok {
+                for v in trail {
+                    assign[v] = 0;
+                }
+                return false;
+            }
+            let next = (1..=n_vars).find(|&v| assign[v] == 0);
+            let Some(var) = next else {
+                return true;
+            };
+            for val in [1i8, -1i8] {
+                assign[var] = val;
+                if Self::dpll(clauses, assign, n_vars) {
+                    return true;
+                }
+                assign[var] = 0;
+            }
+            for v in trail {
+                assign[v] = 0;
+            }
+            false
+        }
+
+        fn propagate(clauses: &[Vec<i32>], assign: &mut [i8], trail: &mut Vec<usize>) -> bool {
+            loop {
+                let mut changed = false;
+                for cl in clauses {
+                    let mut sat = false;
+                    let mut unassigned = 0i32;
+                    let mut un_cnt = 0usize;
+                    for &lit in cl {
+                        let v = lit.unsigned_abs() as usize;
+                        let a = assign[v];
+                        if a == 0 {
+                            unassigned = lit;
+                            un_cnt += 1;
+                        } else if (a > 0) == (lit > 0) {
+                            sat = true;
+                            break;
+                        }
+                    }
+                    if sat {
+                        continue;
+                    }
+                    if un_cnt == 0 {
+                        return false;
+                    }
+                    if un_cnt == 1 {
+                        let v = unassigned.unsigned_abs() as usize;
+                        assign[v] = if unassigned > 0 { 1 } else { -1 };
+                        trail.push(v);
+                        changed = true;
+                    }
+                }
+                if !changed {
+                    return true;
+                }
+            }
+        }
+    }
+
+    impl SatBackend for MiniDpll {
+        fn new_var(&mut self) -> i32 {
+            self.n_vars += 1;
+            self.n_vars
+        }
+
+        fn add_clause(&mut self, clause: &[i32]) {
+            self.clauses.push(clause.to_vec());
+        }
+
+        fn solve(&mut self, _timeout_ms: u64) -> SatResult {
+            let n = self.n_vars as usize;
+            let mut assign = vec![0i8; n + 1];
+            if Self::dpll(&self.clauses, &mut assign, n) {
+                let model = assign.into_iter().map(|a| a > 0).collect();
+                SatResult::Sat(model)
+            } else {
+                SatResult::Unsat
+            }
+        }
+    }
+
+    #[test]
+    fn default_add_xor_truth_table_exact() {
+        for a_val in [false, true] {
+            for b_val in [false, true] {
+                for out_val in [false, true] {
+                    let mut b = MiniDpll::new();
+                    let a = b.new_var();
+                    let x = b.new_var();
+                    let o = b.new_var();
+                    b.add_xor(a, x, o);
+                    b.add_clause(&[if a_val { a } else { -a }]);
+                    b.add_clause(&[if b_val { x } else { -x }]);
+                    b.add_clause(&[if out_val { o } else { -o }]);
+                    let want = out_val == (a_val ^ b_val);
+                    match b.solve(1000) {
+                        SatResult::Sat(_) => assert!(want, "expected UNSAT for {a_val}^{b_val}!={out_val}"),
+                        SatResult::Unsat => assert!(!want, "expected SAT for {a_val}^{b_val}=={out_val}"),
+                        SatResult::Timeout => panic!("unexpected timeout"),
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn f2_encoding_and_model_decoding_exact() {
+        // Compute o0 = i0 ^ i1 ^ i2 (needs 2 XOR gates, NOT 1).
+        // Start from a suboptimal 3-gate circuit with a redundant cancellation:
+        // t0 = i0 ^ i1, t1 = t0 ^ i2 (target), t2 = t0 ^ i3 (dead/extra)
+        // Actually: make target rows {i0^i1^i2, i0^i1^i3}: optimal is 3 gates.
+        let n_in = 4;
+        let targets = [0b0111u64, 0b1011u64]; // i0^i1^i2, i0^i1^i3
+        let mat_rows = [0b0111u64, 0b1011u64];
+        let gates = vec![
+            (0, 1), // g0: i0^i1
+            (0, 2), // g1: i0^i2
+            (1, 4), // g2: i0^i1^i2 (target 0)
+            (1, 3), // g3: i1^i3
+            (0, 7), // g4: i0^i1^i3 (target 1)
+        ];
+        let vals = eval_dag_f2(&gates, n_in);
+        // Full window with kept = [] and q_rem = 3 must be SAT; q_rem = 2 must be UNSAT (impossible to hit both 3-weight rows with 2 gates? Wait: 2 gates can do i0^i1 then wait, needs 3).
+        let win_sat = Window { kept_mask: vec![0], kept_old_ids: vec![], q_rem: 3, t_rem: 2 };
+        let mut solver = MiniDpll::new();
+        let enc = encode_window_f2(&mut solver, &win_sat, &vals, n_in, &targets).unwrap();
+        let model = match solver.solve(5000) {
+            SatResult::Sat(m) => m,
+            other => panic!("expected SAT for q_rem=3, got {other:?}"),
+        };
+        let full = decode_window_model(&enc, &win_sat, &gates, &model).unwrap();
+        assert_eq!(full.len(), 3);
+        let circ = build_f2_circuit_from_gates(full, &mat_rows, n_in).unwrap();
+        let mat = SmsMatrix::from_f2_rows(n_in, &mat_rows);
+        verify_slp_text(&circ.to_slp_string(), &mat, RingKind::F2).unwrap();
+
+        let win_unsat = Window { kept_mask: vec![0], kept_old_ids: vec![], q_rem: 2, t_rem: 2 };
+        let mut solver2 = MiniDpll::new();
+        let _ = encode_window_f2(&mut solver2, &win_unsat, &vals, n_in, &targets).unwrap();
+        assert_eq!(solver2.solve(5000), SatResult::Unsat);
+
+        // Reject malformed model missing selector bits.
+        let err = decode_window_model(&enc, &win_sat, &gates, &[false; 4]);
+        assert!(err.is_err());
+    }
+
+    #[test]
+    fn transpose_round_trip_cuts_and_verifies() {
+        // Construct a 2x4 matrix M whose transposed representation has a redundant gate.
+        // M = [[1, 1, 1, 0], [1, 1, 0, 1]] (2x4); M^T = [[1,1],[1,1],[1,0],[0,1]] (4x2 -> only 1 gate!).
+        let mat = SmsMatrix::parse("2 4 M\n1 1 1\n1 2 1\n1 3 1\n2 1 1\n2 2 1\n2 4 1\n0 0 0\n").unwrap();
+        let slp = "t0:=i0+i1;\no0:=t0+i2;\no1:=t0+i3;\n";
+        let cfg = SatLnsConfig {
+            transpose: true,
+            grind: true,
+            target_q: None,
+            min_q_rem: 1,
+            max_q_rem: 5,
+            max_windows: 20,
+            timeout_ms: 5000,
+            threads: 1,
+            solver_bin: PathBuf::new(),
+            tmp_dir: std::env::temp_dir(),
+            dump_cnfs: None,
+            telemetry_interval_s: 30.0,
+        };
+        let stop = AtomicBool::new(false);
+        let summary = run_sat_lns_f2_with_backend(
+            &mat,
+            slp,
+            &cfg,
+            &stop,
+            |_, _| MiniDpll::new(),
+            |_| {},
+        )
+        .unwrap();
+        assert_eq!(summary.best_work_q, 1);
+        verify_slp_text(&summary.verified_slp, &mat, RingKind::F2).unwrap();
+    }
+
+    #[test]
+    fn stratified_sampling_is_deterministic_and_balanced() {
+        let mut windows = Vec::new();
+        // Skewed buckets: 2 windows at q_rem=2, 20 at q_rem=5, 30 at q_rem=9.
+        for i in 0..2u64 {
+            windows.push(Window { kept_mask: vec![i], kept_old_ids: vec![], q_rem: 2, t_rem: 1 });
+        }
+        for i in 0..20u64 {
+            windows.push(Window { kept_mask: vec![100 + i], kept_old_ids: vec![], q_rem: 5, t_rem: 2 });
+        }
+        for i in 0..30u64 {
+            windows.push(Window { kept_mask: vec![200 + i], kept_old_ids: vec![], q_rem: 9, t_rem: 3 });
+        }
+        let s1 = stratified_sample_windows(windows.clone(), 12);
+        let s2 = stratified_sample_windows(windows, 12);
+        assert_eq!(s1, s2, "stratified sampling must be deterministic");
+        assert_eq!(s1.len(), 12);
+        let c2 = s1.iter().filter(|w| w.q_rem == 2).count();
+        let c5 = s1.iter().filter(|w| w.q_rem == 5).count();
+        let c9 = s1.iter().filter(|w| w.q_rem == 9).count();
+        assert_eq!(c2, 2, "small q_rem=2 bucket must not be starved");
+        assert_eq!(c5, 5, "remaining budget split evenly");
+        assert_eq!(c9, 5, "remaining budget split evenly");
+    }
+}

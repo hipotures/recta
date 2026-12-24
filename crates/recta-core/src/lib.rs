@@ -18,6 +18,7 @@ pub mod cob_q;
 pub mod fast_hash;
 pub mod format;
 pub mod rng;
+pub mod sat_lns;
 pub mod simd;
 pub mod synth_ambient;
 pub mod synth_f2;

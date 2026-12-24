@@ -13,13 +13,15 @@ use recta_core::format::{
     SmsMatrix, verify_brent_f2, verify_brent_fp, verify_brent_q, verify_slp_text,
     verify_slp_text_opts, write_atomic_text,
 };
+use recta_core::sat_lns::{QRemBucketStat, SatLnsConfig, resolve_solver_bin, run_sat_lns_f2};
 use recta_core::synth_f2::{BpConfig, synthesize_f2_matrix, synthesize_f2_matrix_with_progress};
 use recta_core::synth_q::{OptQConfig, synthesize_matrix, synthesize_matrix_with_progress};
 use recta_core::topology::{CpuTopology, PinMode};
 use recta_telemetry::{
-    CobF2Sample, CobQSample, NoopSink, OptSample, TelemetrySink, VisualisSink, a2_stop_requested,
-    cob_f2_definition, cob_q_definition, configured_spool, fresh_uuid_hex, opt_definition,
-    register_a2_experiment,
+    CobF2Sample, CobQSample, NoopSink, OptSample, SatLnsQRemBucket, SatLnsSample,
+    SubcommandSample, TelemetrySink, VisualisSink, a2_stop_requested, cob_f2_definition,
+    cob_q_definition, configured_spool, fresh_uuid_hex, opt_definition, register_a2_experiment,
+    sat_lns_definition, subcommand_definition,
 };
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -56,6 +58,10 @@ struct Cli {
     /// Explicit Visualis experiment ID.
     #[arg(long, global = true)]
     experiment_id: Option<String>,
+
+    /// Telemetry emission cadence in seconds.
+    #[arg(long, global = true, default_value_t = 30.0)]
+    telemetry_interval_s: f64,
 
     #[command(subcommand)]
     cmd: Command,
@@ -169,10 +175,6 @@ enum Command {
         /// Time budget in seconds (0 = single batch of `--restarts`).
         #[arg(long, default_value_t = 0.0)]
         time_budget_s: f64,
-
-        /// Telemetry emission cadence in seconds.
-        #[arg(long, default_value_t = 30.0)]
-        telemetry_interval_s: f64,
 
         /// Deterministic PRNG seed.
         #[arg(long, default_value_t = 42)]
@@ -340,6 +342,69 @@ enum Command {
         /// Emit JSON summary to stdout.
         #[arg(long)]
         json: bool,
+    },
+
+    /// Exact SAT-based Large Neighborhood Search (SAT-LNS) for linear XOR SLPs over `F_2`.
+    SatLns {
+        /// Input `.sms` matrix path (single-matrix mode).
+        #[arg(long)]
+        sms: Option<PathBuf>,
+
+        /// Input `.slp` file path (single-matrix mode).
+        #[arg(long)]
+        slp: Option<PathBuf>,
+
+        /// Bundle directory containing all 6 factors (`ALT_{L,R,P}`, `CoB_{L,R,P}`).
+        #[arg(long)]
+        bundle_dir: Option<PathBuf>,
+
+        /// Algebraic domain (currently `f2`).
+        #[arg(long, default_value = "f2")]
+        ring: String,
+
+        /// Output `.slp` file (single-matrix mode) or output directory (bundle mode).
+        #[arg(short, long)]
+        out: Option<PathBuf>,
+
+        /// Transpose `M -> M^T`, grind on `M^T`, transpose back to `M`, and verify.
+        #[arg(long)]
+        transpose: bool,
+
+        /// Repeatedly cut `q0 -> q0-1 -> ...` until a pass finds no improvement.
+        #[arg(long)]
+        grind: bool,
+
+        /// Optional explicit target gate count for the first pass.
+        #[arg(long)]
+        target_q: Option<usize>,
+
+        /// Minimum `q_rem` window size.
+        #[arg(long, default_value_t = 2)]
+        min_q_rem: usize,
+
+        /// Maximum `q_rem` window size.
+        #[arg(long, default_value_t = 15)]
+        max_q_rem: usize,
+
+        /// Maximum unique windows to solve (deterministic stratified sampling across `q_rem`).
+        #[arg(long, default_value_t = 500)]
+        max_windows: usize,
+
+        /// Per-window SAT solver timeout in seconds.
+        #[arg(long, default_value_t = 2)]
+        timeout_s: u64,
+
+        /// Path to external DIMACS solver binary (defaults to `kissat` in `PATH`).
+        #[arg(long)]
+        solver: Option<PathBuf>,
+
+        /// Export generated window CNFs to `<dir>` without solving.
+        #[arg(long)]
+        dump_cnfs: Option<PathBuf>,
+
+        /// Temporary directory for ephemeral solver CNF files.
+        #[arg(long)]
+        tmp_dir: Option<PathBuf>,
     },
 }
 
@@ -722,11 +787,11 @@ fn main() -> Result<()> {
             swaps,
             bp_runs,
             time_budget_s,
-            telemetry_interval_s,
             seed,
             out_prefix,
         } => {
             let ring_kind = RingKind::parse(&ring)?;
+            let telemetry_interval_s = cli.telemetry_interval_s;
             let stop = AtomicBool::new(false);
             if ring_kind == RingKind::F2 {
                 let pfx = prefix.context("F2 cob requires --prefix")?;
@@ -851,9 +916,42 @@ fn main() -> Result<()> {
             out_prefix,
         } => {
             let rk = RingKind::parse(&ring)?;
+            let src = input
+                .file_name()
+                .map(|s| s.to_string_lossy().to_string())
+                .unwrap_or_else(|| input.display().to_string());
+            let t0 = Instant::now();
             match rk {
                 RingKind::F2 => {
-                    let s = run_cob_exact_f2(&input, trials, bp_runs, cli.threads, seed, out_prefix.as_deref())?;
+                    let mut sink = open_sink(
+                        cli.no_telemetry,
+                        cli.visualis_spool.as_deref(),
+                        cli.experiment_id.as_deref(),
+                        |eid| cob_f2_definition(eid, &format!("4x4 F2 cob-exact · {src}"), 16, 47, 0, &src),
+                    )?;
+                    let s = match run_cob_exact_f2(&input, trials, bp_runs, cli.threads, seed, out_prefix.as_deref()) {
+                        Ok(v) => v,
+                        Err(e) => {
+                            sink.finish("failed");
+                            return Err(e);
+                        }
+                    };
+                    sink.emit_cob_f2(&CobF2Sample {
+                        status: "completed",
+                        elapsed_s: s.elapsed_s,
+                        d: s.d.iter().sum::<usize>() / s.d.len().max(1),
+                        rank: s.rank,
+                        core_l: s.core_l,
+                        core_r: s.core_r,
+                        core_p: s.core_p,
+                        cob_l: s.cob_l,
+                        cob_r: s.cob_r,
+                        cob_p: s.cob_p,
+                        c_num: s.c_num,
+                        c_den: s.c_den,
+                        c_val: s.c_val,
+                        bases_evaluated: s.bases_evaluated,
+                    });
                     println!(
                         "COB-EXACT-F2 d={:?} CORE={} (L={} R={} P={}) C={}/{} ({:.6}) COB={} ONE_SHOT={} t={:.2}s VERIFIED",
                         s.d, s.core_total(), s.core_l, s.core_r, s.core_p,
@@ -861,9 +959,43 @@ fn main() -> Result<()> {
                     );
                 }
                 RingKind::Z => {
-                    let s = run_cob_exact_zt(&input, &p_mode, peel_p, trials, bp_runs, cli.threads, seed, out_prefix.as_deref())?;
+                    let mut sink = open_sink(
+                        cli.no_telemetry,
+                        cli.visualis_spool.as_deref(),
+                        cli.experiment_id.as_deref(),
+                        |eid| subcommand_definition(eid, &format!("cob-exact Z · {src}"), "cob-exact", "Core ops", "CoB ops", &src),
+                    )?;
+                    let s = match run_cob_exact_zt(&input, &p_mode, peel_p, trials, bp_runs, cli.threads, seed, out_prefix.as_deref()) {
+                        Ok(v) => v,
+                        Err(e) => {
+                            sink.finish("failed");
+                            return Err(e);
+                        }
+                    };
                     let core: usize = s.core_split.iter().sum();
                     let cob: usize = s.cob_split.iter().sum();
+                    sink.emit_subcommand(&SubcommandSample {
+                        status: "completed",
+                        elapsed_s: t0.elapsed().as_secs_f64(),
+                        subcommand: "cob-exact",
+                        phase: "verified".into(),
+                        step_idx: 1,
+                        steps_total: 1,
+                        primary_label: "Core ops",
+                        primary_metric: core,
+                        secondary_label: "CoB ops",
+                        secondary_metric: cob,
+                        metrics: vec![
+                            ("core_l".into(), s.core_split[0]),
+                            ("core_r".into(), s.core_split[1]),
+                            ("core_p".into(), s.core_split[2]),
+                            ("cob_l".into(), s.cob_split[0]),
+                            ("cob_r".into(), s.cob_split[1]),
+                            ("cob_p".into(), s.cob_split[2]),
+                            ("one_shot".into(), core + cob),
+                        ],
+                        verified: true,
+                    });
                     println!(
                         "COB-EXACT-Z rank={} d={:?} CORE={core} ({}+{}+{}) C={} ({:.6}) COB={cob} ({}+{}+{}) ONE_SHOT={} t={:.2}s VERIFIED",
                         s.rank, s.d, s.core_split[0], s.core_split[1], s.core_split[2],
@@ -877,7 +1009,39 @@ fn main() -> Result<()> {
 
         Command::CobIso { prefix, time_budget_s, bp_runs, top_k, seed, out_prefix } => {
             let stop = AtomicBool::new(false);
-            let s = run_cob_iso_f2(&prefix, time_budget_s, cli.threads, bp_runs, seed, top_k, out_prefix.as_deref(), pin, &stop)?;
+            let src = prefix
+                .file_name()
+                .map(|s| s.to_string_lossy().to_string())
+                .unwrap_or_else(|| prefix.display().to_string());
+            let mut sink = open_sink(
+                cli.no_telemetry,
+                cli.visualis_spool.as_deref(),
+                cli.experiment_id.as_deref(),
+                |eid| cob_f2_definition(eid, &format!("4x4 F2 cob-iso · {src}"), 16, 47, 0, &src),
+            )?;
+            let s = match run_cob_iso_f2(&prefix, time_budget_s, cli.threads, bp_runs, seed, top_k, out_prefix.as_deref(), pin, &stop) {
+                Ok(v) => v,
+                Err(e) => {
+                    sink.finish("failed");
+                    return Err(e);
+                }
+            };
+            sink.emit_cob_f2(&CobF2Sample {
+                status: if s.interrupted { "interrupted" } else { "completed" },
+                elapsed_s: s.elapsed_s,
+                d: s.d.iter().sum::<usize>() / s.d.len().max(1),
+                rank: s.rank,
+                core_l: s.core_l,
+                core_r: s.core_r,
+                core_p: s.core_p,
+                cob_l: s.cob_l,
+                cob_r: s.cob_r,
+                cob_p: s.cob_p,
+                c_num: s.c_num,
+                c_den: s.c_den,
+                c_val: s.c_val,
+                bases_evaluated: s.bases_evaluated,
+            });
             println!(
                 "COB-ISO-F2 d={:?} CORE={} C={}/{} ({:.6}) COB={} (L={} R={} P={}) ONE_SHOT={} evals={} t={:.2}s VERIFIED",
                 s.d, s.core_total(), s.c_num, s.c_den, s.c_val,
@@ -889,29 +1053,70 @@ fn main() -> Result<()> {
         }
 
         Command::Transpose { slp, matrix, n_in, n_out, ring, out } => {
+            let t0 = Instant::now();
             let rk = RingKind::parse(&ring)?;
-            let text = fs::read_to_string(&slp)?;
-            let mat_opt = match matrix {
-                Some(ref p) => Some(SmsMatrix::from_file(p)?),
-                None => None,
+            let src = slp
+                .file_name()
+                .map(|s| s.to_string_lossy().to_string())
+                .unwrap_or_else(|| slp.display().to_string());
+            let mut sink = open_sink(
+                cli.no_telemetry,
+                cli.visualis_spool.as_deref(),
+                cli.experiment_id.as_deref(),
+                |eid| subcommand_definition(eid, &format!("transpose {rk} · {src}"), "transpose", "Total ops", "Add/Sub", &src),
+            )?;
+            let res = (|| -> Result<_> {
+                let text = fs::read_to_string(&slp)?;
+                let mat_opt = match matrix {
+                    Some(ref p) => Some(SmsMatrix::from_file(p)?),
+                    None => None,
+                };
+                let (nin, nout) = if let Some(ref m) = mat_opt {
+                    (m.cols, m.rows)
+                } else {
+                    (n_in.context("provide --matrix or --n-in")?, n_out.context("provide --matrix or --n-out")?)
+                };
+                let circ = Circuit::from_slp_text(&text, nin, nout, rk)?;
+                let dual = circ.transpose();
+                let dual_text = dual.to_slp_string(true);
+                let verified = mat_opt.is_some();
+                let st = if let Some(ref m) = mat_opt {
+                    verify_slp_text(&dual_text, &m.transpose(), rk)?
+                } else {
+                    dual.stats()
+                };
+                Ok((nin, nout, st, dual_text, verified))
+            })();
+            let (nin, nout, st, dual_text, verified) = match res {
+                Ok(v) => v,
+                Err(e) => {
+                    sink.finish("failed");
+                    return Err(e);
+                }
             };
-            let (nin, nout) = if let Some(ref m) = mat_opt {
-                (m.cols, m.rows)
-            } else {
-                (n_in.context("provide --matrix or --n-in")?, n_out.context("provide --matrix or --n-out")?)
-            };
-            let circ = Circuit::from_slp_text(&text, nin, nout, rk)?;
-            let dual = circ.transpose();
-            let dual_text = dual.to_slp_string(true);
-            let st = if let Some(ref m) = mat_opt {
-                verify_slp_text(&dual_text, &m.transpose(), rk)?
-            } else {
-                dual.stats()
-            };
+            sink.emit_subcommand(&SubcommandSample {
+                status: "completed",
+                elapsed_s: t0.elapsed().as_secs_f64(),
+                subcommand: "transpose",
+                phase: if verified { "verified".into() } else { "done".into() },
+                step_idx: 1,
+                steps_total: 1,
+                primary_label: "Total ops",
+                primary_metric: st.total(),
+                secondary_label: "Add/Sub",
+                secondary_metric: st.add_sub,
+                metrics: vec![
+                    ("add_sub".into(), st.add_sub),
+                    ("shifts".into(), st.shifts),
+                    ("scalings".into(), st.scalings),
+                    ("unary_neg".into(), st.unary_neg),
+                ],
+                verified,
+            });
             eprintln!(
                 "TRANSPOSE {rk} {nin}x{nout} -> {nout}x{nin}: adds={} shifts={} scalings={} unary_neg={} total={}{}",
                 st.add_sub, st.shifts, st.scalings, st.unary_neg, st.total(),
-                if mat_opt.is_some() { " VERIFIED" } else { "" }
+                if verified { " VERIFIED" } else { "" }
             );
             if let Some(op) = out {
                 write_atomic_text(&op, &dual_text)?;
@@ -921,19 +1126,62 @@ fn main() -> Result<()> {
         }
 
         Command::Compact { slp, matrix, ring, allow_row_sign, lns, threads, seed, out } => {
+            let t0 = Instant::now();
             let rk = RingKind::parse(&ring)?;
-            let mat = SmsMatrix::from_file(&matrix)?;
-            let text = fs::read_to_string(&slp)?;
-            let before = verify_slp_text_opts(&text, &mat, rk, allow_row_sign)?;
-            let circ = Circuit::from_slp_text(&text, mat.cols, mat.rows, rk)?;
-            let opt = if lns > 0 {
-                recta_core::synth_q::ping_pong_lns_circuit(&circ, rk, allow_row_sign, lns, threads, seed)
-            } else {
-                circ.optimize_peephole().eliminate_unary_negs(allow_row_sign, seed)
+            let src = slp
+                .file_name()
+                .map(|s| s.to_string_lossy().to_string())
+                .unwrap_or_else(|| slp.display().to_string());
+            let mut sink = open_sink(
+                cli.no_telemetry,
+                cli.visualis_spool.as_deref(),
+                cli.experiment_id.as_deref(),
+                |eid| subcommand_definition(eid, &format!("compact {rk} · {src}"), "compact", "After ops", "Peak live temps", &src),
+            )?;
+            let res = (|| -> Result<_> {
+                let mat = SmsMatrix::from_file(&matrix)?;
+                let text = fs::read_to_string(&slp)?;
+                let before = verify_slp_text_opts(&text, &mat, rk, allow_row_sign)?;
+                let circ = Circuit::from_slp_text(&text, mat.cols, mat.rows, rk)?;
+                let opt = if lns > 0 {
+                    recta_core::synth_q::ping_pong_lns_circuit(&circ, rk, allow_row_sign, lns, threads, seed)
+                } else {
+                    circ.optimize_peephole().eliminate_unary_negs(allow_row_sign, seed)
+                };
+                let peak = opt.peak_live_temps(true);
+                let out_text = opt.to_slp_string(true);
+                let after = verify_slp_text_opts(&out_text, &mat, rk, allow_row_sign)?;
+                Ok((before, after, peak, out_text))
+            })();
+            let (before, after, peak, out_text) = match res {
+                Ok(v) => v,
+                Err(e) => {
+                    sink.finish("failed");
+                    return Err(e);
+                }
             };
-            let peak = opt.peak_live_temps(true);
-            let out_text = opt.to_slp_string(true);
-            let after = verify_slp_text_opts(&out_text, &mat, rk, allow_row_sign)?;
+            sink.emit_subcommand(&SubcommandSample {
+                status: "completed",
+                elapsed_s: t0.elapsed().as_secs_f64(),
+                subcommand: "compact",
+                phase: "verified".into(),
+                step_idx: 1,
+                steps_total: 1,
+                primary_label: "After ops",
+                primary_metric: after.total(),
+                secondary_label: "Peak live temps",
+                secondary_metric: peak,
+                metrics: vec![
+                    ("before_total".into(), before.total()),
+                    ("after_total".into(), after.total()),
+                    ("add_sub".into(), after.add_sub),
+                    ("shifts".into(), after.shifts),
+                    ("scalings".into(), after.scalings),
+                    ("unary_neg".into(), after.unary_neg),
+                    ("peak_live_temps".into(), peak),
+                ],
+                verified: true,
+            });
             eprintln!(
                 "COMPACT {rk}: before={} (add={} sh={} sc={} u={}) -> after={} (add={} sh={} sc={} u={}) peak_live_temps={peak} VERIFIED",
                 before.total(), before.add_sub, before.shifts, before.scalings, before.unary_neg,
@@ -947,40 +1195,106 @@ fn main() -> Result<()> {
         }
 
         Command::Verify { target, slp, triple, ring, allow_row_sign } => {
+            let t0 = Instant::now();
             let rk = RingKind::parse(&ring)?;
+            let src = target
+                .file_name()
+                .map(|s| s.to_string_lossy().to_string())
+                .unwrap_or_else(|| target.display().to_string());
+            let mut sink = open_sink(
+                cli.no_telemetry,
+                cli.visualis_spool.as_deref(),
+                cli.experiment_id.as_deref(),
+                |eid| subcommand_definition(eid, &format!("verify {rk} · {src}"), "verify", "Total ops", "Add/Sub", &src),
+            )?;
             if triple {
                 let base = target.to_string_lossy();
-                let (l, r, p) = load_triple(&target)?;
-                let (m, k, pp) = dims_from_cols(l.cols)?;
-                let rank = l.rows;
-                let order = match rk {
-                    RingKind::F2 => verify_brent_f2(&l.to_f2_rows()?, &r.to_f2_rows()?, &p.to_f2_rows()?, m, k, pp)?,
-                    RingKind::Fp(modulus) => verify_brent_fp(&l, &r, &p, m, k, pp, modulus)?,
-                    _ => verify_brent_q(&l, &r, &p, m, k, pp)?,
-                };
-                println!("VERIFY {base} ring={rk} dims=<{m},{k},{pp}:{rank}> c_order={order:?} BRENT=OK");
-                let mut total = 0usize;
-                for (leg, mat) in [("L", &l), ("R", &r), ("P", &p)] {
-                    let sp = PathBuf::from(format!("{base}_{leg}.slp"));
-                    if sp.exists() {
-                        let txt = fs::read_to_string(&sp)?;
-                        let st = verify_slp_text_opts(&txt, mat, rk, allow_row_sign)?;
-                        println!(
-                            "  SLP {leg}: total={} (add_sub={} shifts={} scalings={} unary_neg={}) VERIFIED",
-                            st.total(), st.add_sub, st.shifts, st.scalings, st.unary_neg
-                        );
-                        total += st.total();
+                let res = (|| -> Result<_> {
+                    let (l, r, p) = load_triple(&target)?;
+                    let (m, k, pp) = dims_from_cols(l.cols)?;
+                    let rank = l.rows;
+                    let order = match rk {
+                        RingKind::F2 => verify_brent_f2(&l.to_f2_rows()?, &r.to_f2_rows()?, &p.to_f2_rows()?, m, k, pp)?,
+                        RingKind::Fp(modulus) => verify_brent_fp(&l, &r, &p, m, k, pp, modulus)?,
+                        _ => verify_brent_q(&l, &r, &p, m, k, pp)?,
+                    };
+                    println!("VERIFY {base} ring={rk} dims=<{m},{k},{pp}:{rank}> c_order={order:?} BRENT=OK");
+                    let mut total = 0usize;
+                    let mut metrics = Vec::new();
+                    for (leg, mat) in [("L", &l), ("R", &r), ("P", &p)] {
+                        let sp = PathBuf::from(format!("{base}_{leg}.slp"));
+                        if sp.exists() {
+                            let txt = fs::read_to_string(&sp)?;
+                            let st = verify_slp_text_opts(&txt, mat, rk, allow_row_sign)?;
+                            println!(
+                                "  SLP {leg}: total={} (add_sub={} shifts={} scalings={} unary_neg={}) VERIFIED",
+                                st.total(), st.add_sub, st.shifts, st.scalings, st.unary_neg
+                            );
+                            total += st.total();
+                            metrics.push((format!("leg_{leg}"), st.total()));
+                        }
                     }
-                }
-                if total > 0 {
-                    let (cn, cd, cf) = exact_leading_constant(&[(total, rank - m * pp)]);
-                    println!("  TOTAL={total} C={cn}/{cd} ({cf:.6})");
-                }
+                    if total > 0 {
+                        let (cn, cd, cf) = exact_leading_constant(&[(total, rank - m * pp)]);
+                        println!("  TOTAL={total} C={cn}/{cd} ({cf:.6})");
+                    }
+                    Ok((total, rank, metrics))
+                })();
+                let (total, rank, metrics) = match res {
+                    Ok(v) => v,
+                    Err(e) => {
+                        sink.finish("failed");
+                        return Err(e);
+                    }
+                };
+                sink.emit_subcommand(&SubcommandSample {
+                    status: "completed",
+                    elapsed_s: t0.elapsed().as_secs_f64(),
+                    subcommand: "verify",
+                    phase: "verified".into(),
+                    step_idx: 1,
+                    steps_total: 1,
+                    primary_label: "Total ops",
+                    primary_metric: total,
+                    secondary_label: "Rank",
+                    secondary_metric: rank,
+                    metrics,
+                    verified: true,
+                });
             } else {
-                let mat = SmsMatrix::from_file(&target)?;
-                let sp = slp.context("provide SLP path or pass --triple")?;
-                let txt = fs::read_to_string(&sp)?;
-                let st = verify_slp_text_opts(&txt, &mat, rk, allow_row_sign)?;
+                let res = (|| -> Result<_> {
+                    let mat = SmsMatrix::from_file(&target)?;
+                    let sp = slp.context("provide SLP path or pass --triple")?;
+                    let txt = fs::read_to_string(&sp)?;
+                    let st = verify_slp_text_opts(&txt, &mat, rk, allow_row_sign)?;
+                    Ok((sp, st))
+                })();
+                let (sp, st) = match res {
+                    Ok(v) => v,
+                    Err(e) => {
+                        sink.finish("failed");
+                        return Err(e);
+                    }
+                };
+                sink.emit_subcommand(&SubcommandSample {
+                    status: "completed",
+                    elapsed_s: t0.elapsed().as_secs_f64(),
+                    subcommand: "verify",
+                    phase: "verified".into(),
+                    step_idx: 1,
+                    steps_total: 1,
+                    primary_label: "Total ops",
+                    primary_metric: st.total(),
+                    secondary_label: "Add/Sub",
+                    secondary_metric: st.add_sub,
+                    metrics: vec![
+                        ("add_sub".into(), st.add_sub),
+                        ("shifts".into(), st.shifts),
+                        ("scalings".into(), st.scalings),
+                        ("unary_neg".into(), st.unary_neg),
+                    ],
+                    verified: true,
+                });
                 println!(
                     "VERIFY {} vs {} ring={rk}: add_sub={} shifts={} scalings={} unary_neg={} total={} VERIFIED",
                     sp.display(), target.display(), st.add_sub, st.shifts, st.scalings, st.unary_neg, st.total()
@@ -989,10 +1303,354 @@ fn main() -> Result<()> {
         }
 
         Command::Bench { data_dir, repeats, trials, json } => {
-            run_bench(&data_dir, repeats.max(1), trials.max(1), cli.threads, pin, backend.name(), json)?;
+            let src = data_dir
+                .file_name()
+                .map(|s| s.to_string_lossy().to_string())
+                .unwrap_or_else(|| data_dir.display().to_string());
+            let mut sink = open_sink(
+                cli.no_telemetry,
+                cli.visualis_spool.as_deref(),
+                cli.experiment_id.as_deref(),
+                |eid| subcommand_definition(eid, &format!("bench · {src}"), "bench", "Cases done", "Total ops", &src),
+            )?;
+            let t0 = Instant::now();
+            match run_bench(&data_dir, repeats.max(1), trials.max(1), cli.threads, pin, backend.name(), json, sink.as_mut(), t0) {
+                Ok(()) => {}
+                Err(e) => {
+                    sink.finish("failed");
+                    return Err(e);
+                }
+            }
+        }
+
+        Command::SatLns {
+            sms,
+            slp,
+            bundle_dir,
+            ring,
+            out,
+            transpose,
+            grind,
+            target_q,
+            min_q_rem,
+            max_q_rem,
+            max_windows,
+            timeout_s,
+            solver,
+            dump_cnfs,
+            tmp_dir,
+        } => {
+            let rk = RingKind::parse(&ring)?;
+            if rk != RingKind::F2 {
+                bail!("sat-lns currently supports --ring f2, got {rk}");
+            }
+            let solver_bin = if dump_cnfs.is_some() && bundle_dir.is_none() {
+                solver.unwrap_or_else(|| PathBuf::from("kissat"))
+            } else {
+                resolve_solver_bin(solver.as_deref())?
+            };
+            let tmp_dir = tmp_dir.unwrap_or_else(std::env::temp_dir);
+            let stop = AtomicBool::new(false);
+
+            if let Some(bdir) = bundle_dir {
+                let src = bdir
+                    .file_name()
+                    .map(|s| s.to_string_lossy().to_string())
+                    .unwrap_or_else(|| bdir.display().to_string());
+                let mut sink = open_sink(
+                    cli.no_telemetry,
+                    cli.visualis_spool.as_deref(),
+                    cli.experiment_id.as_deref(),
+                    |eid| sat_lns_definition(eid, &format!("F2 SAT-LNS bundle · {src}"), 0, "bundle", transpose, &src),
+                )?;
+                let res = run_sat_lns_bundle(
+                    &bdir,
+                    out.as_deref(),
+                    transpose,
+                    grind,
+                    min_q_rem,
+                    max_q_rem,
+                    max_windows,
+                    timeout_s.saturating_mul(1000).max(1),
+                    cli.threads,
+                    &solver_bin,
+                    &tmp_dir,
+                    cli.telemetry_interval_s,
+                    &stop,
+                    sink.as_mut(),
+                );
+                match res {
+                    Ok(interrupted) => {
+                        if interrupted {
+                            std::process::exit(75);
+                        }
+                    }
+                    Err(e) => {
+                        sink.finish("failed");
+                        return Err(e);
+                    }
+                }
+            } else {
+                let sms_path = sms.context("provide --sms <file> (or --bundle-dir <dir>)")?;
+                let slp_path = slp.context("provide --slp <file> (or --bundle-dir <dir>)")?;
+                let mat = SmsMatrix::from_file(&sms_path)?;
+                let slp_text = fs::read_to_string(&slp_path)
+                    .with_context(|| format!("failed to read {}", slp_path.display()))?;
+                let factor = sms_path
+                    .file_stem()
+                    .map(|s| s.to_string_lossy().to_string())
+                    .unwrap_or_else(|| "matrix".into());
+                let src = sms_path
+                    .file_name()
+                    .map(|s| s.to_string_lossy().to_string())
+                    .unwrap_or_else(|| sms_path.display().to_string());
+                let init_q = verify_slp_text(&slp_text, &mat, RingKind::F2)?.total();
+                let mut sink = open_sink(
+                    cli.no_telemetry,
+                    cli.visualis_spool.as_deref(),
+                    cli.experiment_id.as_deref(),
+                    |eid| sat_lns_definition(eid, &format!("F2 SAT-LNS · {factor}"), init_q, &factor, transpose, &src),
+                )?;
+                let cfg = SatLnsConfig {
+                    transpose,
+                    grind,
+                    target_q,
+                    min_q_rem,
+                    max_q_rem,
+                    max_windows,
+                    timeout_ms: timeout_s.saturating_mul(1000).max(1),
+                    threads: cli.threads,
+                    solver_bin,
+                    tmp_dir,
+                    dump_cnfs: dump_cnfs.clone(),
+                    telemetry_interval_s: cli.telemetry_interval_s,
+                };
+                let summary = match run_sat_lns_f2(&mat, &slp_text, &cfg, &stop, |p| {
+                    if a2_stop_requested() {
+                        stop.store(true, Ordering::Relaxed);
+                    }
+                    sink.emit_sat_lns(&SatLnsSample {
+                        status: p.status,
+                        elapsed_s: p.elapsed_s,
+                        pass_idx: p.pass_idx,
+                        initial_q: p.initial_q,
+                        best_q: p.best_q,
+                        target_q: p.target_q,
+                        windows_done: p.windows_done,
+                        windows_total: p.windows_total,
+                        unsat: p.unsat,
+                        timeout: p.timeout,
+                        per_q_rem: to_telemetry_buckets(&p.per_q_rem),
+                        factor: factor.clone(),
+                        transposed: transpose,
+                        verified: p.verified,
+                    });
+                }) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        sink.finish("failed");
+                        return Err(e);
+                    }
+                };
+                let bd = format_qrem_breakdown(&summary.per_q_rem);
+                if let Some(dir) = dump_cnfs {
+                    println!(
+                        "SAT_LNS_F2_DUMP dir={} dumped={} unique={} q0={} target_q={} [q_rem:{bd}]",
+                        dir.display(),
+                        summary.dumped_cnfs,
+                        summary.total_unique_windows,
+                        summary.initial_work_q,
+                        target_q.unwrap_or_else(|| summary.initial_work_q.saturating_sub(1)),
+                    );
+                } else {
+                    if let Some(ref op) = out {
+                        write_atomic_text(op, &summary.verified_slp)?;
+                    }
+                    if summary.improved {
+                        println!(
+                            "SAT_LNS_F2_HIT work_q={}->{} out_q={}->{} in {:.2}s (passes={} done={} unsat={} timeout={}) [q_rem:{bd}] VERIFIED",
+                            summary.initial_work_q,
+                            summary.best_work_q,
+                            summary.initial_out_q,
+                            summary.best_out_q,
+                            summary.elapsed_s,
+                            summary.passes_run,
+                            summary.windows_done,
+                            summary.unsat,
+                            summary.timeout,
+                        );
+                    } else {
+                        println!(
+                            "SAT_LNS_F2_NONE work_q={} out_q={} in {:.2}s (passes={} done={} unsat={} timeout={}) [q_rem:{bd}] VERIFIED",
+                            summary.best_work_q,
+                            summary.best_out_q,
+                            summary.elapsed_s,
+                            summary.passes_run,
+                            summary.windows_done,
+                            summary.unsat,
+                            summary.timeout,
+                        );
+                    }
+                }
+                if summary.interrupted {
+                    std::process::exit(75);
+                }
+            }
         }
     }
     Ok(())
+}
+
+fn to_telemetry_buckets(v: &[QRemBucketStat]) -> Vec<SatLnsQRemBucket> {
+    v.iter()
+        .map(|b| SatLnsQRemBucket {
+            q_rem: b.q_rem,
+            unsat: b.unsat,
+            timeout: b.timeout,
+            sat: b.sat,
+        })
+        .collect()
+}
+
+fn format_qrem_breakdown(v: &[QRemBucketStat]) -> String {
+    let mut s = String::new();
+    for b in v {
+        s.push_str(&format!(" q{}:{}/{}/{}", b.q_rem, b.sat, b.unsat, b.timeout));
+    }
+    s
+}
+
+fn find_bundle_factor(dir: &Path, suffix: &str) -> Result<(PathBuf, PathBuf)> {
+    let target_sms = format!("{suffix}.sms");
+    let mut matches = Vec::new();
+    for entry in fs::read_dir(dir).with_context(|| format!("failed to read {}", dir.display()))? {
+        let p = entry?.path();
+        if let Some(name) = p.file_name().and_then(|s| s.to_str())
+            && name.ends_with(&target_sms)
+        {
+            let slp = p.with_extension("slp");
+            if slp.is_file() {
+                matches.push((p, slp));
+            }
+        }
+    }
+    matches.sort();
+    matches
+        .into_iter()
+        .next()
+        .with_context(|| format!("missing factor pair *{suffix}.{{sms,slp}} in {}", dir.display()))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_sat_lns_bundle(
+    bundle_dir: &Path,
+    out_dir: Option<&Path>,
+    force_transpose: bool,
+    grind: bool,
+    min_q_rem: usize,
+    max_q_rem: usize,
+    max_windows: usize,
+    timeout_ms: u64,
+    threads: usize,
+    solver_bin: &Path,
+    tmp_dir: &Path,
+    telemetry_interval_s: f64,
+    stop: &AtomicBool,
+    sink: &mut dyn TelemetrySink,
+) -> Result<bool> {
+    let t0 = Instant::now();
+    let factors = ["ALT_L", "ALT_R", "ALT_P", "CoB_L", "CoB_R", "CoB_P"];
+    let mut counts: [usize; 6] = [0; 6];
+    let mut rank = 0usize;
+    let mut m_out = 0usize;
+    let mut interrupted = false;
+    if let Some(od) = out_dir {
+        fs::create_dir_all(od)?;
+    }
+
+    for (idx, suffix) in factors.iter().enumerate() {
+        let (sms_path, slp_path) = find_bundle_factor(bundle_dir, suffix)?;
+        let mat = SmsMatrix::from_file(&sms_path)?;
+        let slp_text = fs::read_to_string(&slp_path)?;
+        if *suffix == "ALT_L" {
+            rank = mat.rows;
+        }
+        if *suffix == "CoB_P" {
+            m_out = mat.rows;
+        }
+        let use_t = (*suffix == "ALT_P" && mat.rows < mat.cols)
+            || (force_transpose && mat.rows < mat.cols);
+        let cfg = SatLnsConfig {
+            transpose: use_t,
+            grind,
+            target_q: None,
+            min_q_rem,
+            max_q_rem,
+            max_windows,
+            timeout_ms,
+            threads,
+            solver_bin: solver_bin.to_path_buf(),
+            tmp_dir: tmp_dir.to_path_buf(),
+            dump_cnfs: None,
+            telemetry_interval_s,
+        };
+        let summary = run_sat_lns_f2(&mat, &slp_text, &cfg, stop, |p| {
+            if a2_stop_requested() {
+                stop.store(true, Ordering::Relaxed);
+            }
+            let st = if idx + 1 < factors.len() && p.status == "completed" {
+                "running"
+            } else {
+                p.status
+            };
+            sink.emit_sat_lns(&SatLnsSample {
+                status: st,
+                elapsed_s: t0.elapsed().as_secs_f64(),
+                pass_idx: idx + 1,
+                initial_q: p.initial_q,
+                best_q: p.best_q,
+                target_q: p.target_q,
+                windows_done: p.windows_done,
+                windows_total: p.windows_total,
+                unsat: p.unsat,
+                timeout: p.timeout,
+                per_q_rem: to_telemetry_buckets(&p.per_q_rem),
+                factor: (*suffix).to_string(),
+                transposed: use_t,
+                verified: p.verified,
+            });
+        })?;
+        counts[idx] = summary.best_out_q;
+        if let Some(od) = out_dir {
+            let dest = od.join(slp_path.file_name().unwrap());
+            write_atomic_text(&dest, &summary.verified_slp)?;
+        }
+        println!(
+            "  {suffix}: {} -> {} (work {}->{}, t={:.2}s, done={}, unsat={}, to={}) VERIFIED",
+            summary.initial_out_q,
+            summary.best_out_q,
+            summary.initial_work_q,
+            summary.best_work_q,
+            summary.elapsed_s,
+            summary.windows_done,
+            summary.unsat,
+            summary.timeout,
+        );
+        if summary.interrupted {
+            interrupted = true;
+            break;
+        }
+    }
+
+    let core = counts[0] + counts[1] + counts[2];
+    let cob = counts[3] + counts[4] + counts[5];
+    let one_shot = core + cob;
+    let (cn, cd, cf) = exact_leading_constant(&[(core, rank.saturating_sub(m_out))]);
+    println!(
+        "SAT-LNS-BUNDLE CORE={core} (L={} R={} P={}) CoB={cob} (L={} R={} P={}) ONE_SHOT={one_shot} C={cn}/{cd} ({cf:.6}) t={:.2}s VERIFIED",
+        counts[0], counts[1], counts[2], counts[3], counts[4], counts[5], t0.elapsed().as_secs_f64()
+    );
+    Ok(interrupted)
 }
 
 fn median_f64(mut v: Vec<f64>) -> f64 {
@@ -1015,6 +1673,8 @@ fn run_bench(
     pin: PinMode,
     backend_name: &str,
     as_json: bool,
+    sink: &mut dyn TelemetrySink,
+    t0: Instant,
 ) -> Result<()> {
     let cases: &[(&str, &[&str], RingKind)] = &[
         ("47_166_L", &["4x4x4_47_mod_2_166_L.sms"], RingKind::F2),
@@ -1059,6 +1719,28 @@ fn run_bench(
             "median_ms": med_ms, "add_sub": last_st.add_sub, "shifts": last_st.shifts,
             "scalings": last_st.scalings, "unary_neg": last_st.unary_neg, "total": last_st.total(),
         }));
+        sink.emit_subcommand(&SubcommandSample {
+            status: "running",
+            elapsed_s: t0.elapsed().as_secs_f64(),
+            subcommand: "bench",
+            phase: name.to_string(),
+            step_idx: rows.len(),
+            steps_total: cases.len(),
+            primary_label: "Cases done",
+            primary_metric: rows.len(),
+            secondary_label: "Total ops",
+            secondary_metric: last_st.total(),
+            metrics: rows
+                .iter()
+                .filter_map(|r| {
+                    Some((
+                        r["case"].as_str()?.to_string(),
+                        r["total"].as_u64().or_else(|| r["core"].as_u64()).or_else(|| r["q"].as_u64()).unwrap_or(0) as usize,
+                    ))
+                })
+                .collect(),
+            verified: true,
+        });
         if !as_json {
             println!(
                 "{name:<16} {rk:<6} {:>6} | {med_ms:>7.2}ms | add={:<3} sh={:<2} sc={:<2} uneg={:<2} tot={}",
@@ -1153,5 +1835,30 @@ fn run_bench(
             }))?
         );
     }
+    sink.emit_subcommand(&SubcommandSample {
+        status: "completed",
+        elapsed_s: t0.elapsed().as_secs_f64(),
+        subcommand: "bench",
+        phase: "completed".into(),
+        step_idx: rows.len(),
+        steps_total: rows.len(),
+        primary_label: "Cases done",
+        primary_metric: rows.len(),
+        secondary_label: "Total ops",
+        secondary_metric: rows
+            .last()
+            .and_then(|r| r["total"].as_u64().or_else(|| r["core"].as_u64()).or_else(|| r["q"].as_u64()))
+            .unwrap_or(0) as usize,
+        metrics: rows
+            .iter()
+            .filter_map(|r| {
+                Some((
+                    r["case"].as_str()?.to_string(),
+                    r["total"].as_u64().or_else(|| r["core"].as_u64()).or_else(|| r["q"].as_u64()).unwrap_or(0) as usize,
+                ))
+            })
+            .collect(),
+        verified: true,
+    });
     Ok(())
 }

@@ -286,6 +286,50 @@ pub struct OptSample {
     pub verified: bool,
 }
 
+#[derive(Clone, Debug)]
+pub struct SatLnsQRemBucket {
+    pub q_rem: usize,
+    pub unsat: usize,
+    pub timeout: usize,
+    pub sat: usize,
+}
+
+#[derive(Clone, Debug)]
+pub struct SatLnsSample {
+    pub status: &'static str,
+    pub elapsed_s: f64,
+    pub pass_idx: usize,
+    pub initial_q: usize,
+    pub best_q: usize,
+    pub target_q: usize,
+    pub windows_done: usize,
+    pub windows_total: usize,
+    pub unsat: usize,
+    pub timeout: usize,
+    pub per_q_rem: Vec<SatLnsQRemBucket>,
+    pub factor: String,
+    pub transposed: bool,
+    pub verified: bool,
+}
+
+/// Shared telemetry sample for subcommands without a bespoke multi-chart definition
+/// (`cob-exact` Z, `transpose`, `compact`, `verify`, `bench`).
+#[derive(Clone, Debug)]
+pub struct SubcommandSample {
+    pub status: &'static str,
+    pub elapsed_s: f64,
+    pub subcommand: &'static str,
+    pub phase: String,
+    pub step_idx: usize,
+    pub steps_total: usize,
+    pub primary_label: &'static str,
+    pub primary_metric: usize,
+    pub secondary_label: &'static str,
+    pub secondary_metric: usize,
+    pub metrics: Vec<(String, usize)>,
+    pub verified: bool,
+}
+
 /// Modular telemetry sink boundary. Zero allocations when disabled (`NoopSink`).
 pub trait TelemetrySink: Send {
     fn experiment_id(&self) -> Option<&str> {
@@ -294,6 +338,8 @@ pub trait TelemetrySink: Send {
     fn emit_cob_f2(&mut self, _sample: &CobF2Sample) {}
     fn emit_cob_q(&mut self, _sample: &CobQSample) {}
     fn emit_opt(&mut self, _sample: &OptSample) {}
+    fn emit_sat_lns(&mut self, _sample: &SatLnsSample) {}
+    fn emit_subcommand(&mut self, _sample: &SubcommandSample) {}
     fn finish(&mut self, _status: &str) {}
 }
 
@@ -716,6 +762,243 @@ pub fn opt_definition(
     def
 }
 
+/// Build a canonical Visualis v1 definition for `recta sat-lns`.
+pub fn sat_lns_definition(
+    experiment_id: &str,
+    title: &str,
+    initial_q: usize,
+    factor: &str,
+    transposed: bool,
+    source: &str,
+) -> Value {
+    let num = |id: &str, label: &str, unit: &str, nullable: bool, precision: u64| {
+        json!({"id": id, "type": "number", "label": label, "unit": unit, "nullable": nullable, "precision": precision})
+    };
+    let int_dim = |id: &str, label: &str, min: u64| {
+        json!({"id": id, "type": "integer", "domain": "discrete", "min": min, "quantization": 1, "label": label})
+    };
+    let eff_title = resolve_title(title);
+    let mut def = json!({
+        "protocol_version": 1,
+        "experiment_id": experiment_id,
+        "version": 1,
+        "title": eff_title,
+        "description": format!("recta F2 SAT-LNS (factor={factor}, transposed={transposed}, initial_q={initial_q}) on {source}. Verified exact F2 SLP on every improvement and completion."),
+        "datasets": [
+            {
+                "id": "satlns-progress-v1",
+                "mode": "append",
+                "dimensions": [
+                    {"id": "time", "type": "time", "domain": "temporal"},
+                    num("elapsed_s", "Elapsed", "s", false, 2),
+                    int_dim("pass_idx", "Pass", 0),
+                    int_dim("best_q", "Best XOR gates", 0),
+                    int_dim("target_q", "Target XOR gates", 0),
+                    int_dim("windows_done", "Windows done", 0),
+                    int_dim("windows_total", "Windows total", 0),
+                    int_dim("unsat", "UNSAT", 0),
+                    int_dim("timeout", "Timeout", 0),
+                    num("windows_per_s", "Windows/s", "win/s", true, 2)
+                ]
+            },
+            {
+                "id": "satlns-kpis-v1",
+                "mode": "snapshot",
+                "dimensions": [
+                    int_dim("best_q", "Best XOR gates", 0),
+                    int_dim("initial_q", "Initial XOR gates", 0),
+                    int_dim("target_q", "Target XOR gates", 0),
+                    int_dim("windows_done", "Windows done", 0),
+                    int_dim("windows_total", "Windows total", 0),
+                    int_dim("unsat", "UNSAT", 0),
+                    int_dim("timeout", "Timeout", 0),
+                    num("windows_per_s", "Windows/s", "win/s", true, 2),
+                    int_dim("pass_idx", "Pass", 0),
+                    {"id": "factor", "type": "string", "label": "Factor"},
+                    {"id": "transposed", "type": "boolean", "label": "Transposed"},
+                    {"id": "verified", "type": "boolean", "label": "Verified"},
+                    {"id": "a2_run_id", "type": "string", "label": "A2 run"}
+                ]
+            },
+            {
+                "id": "satlns-qrem-v1",
+                "mode": "snapshot",
+                "dimensions": [
+                    {"id": "q_rem", "type": "string", "domain": "categorical", "label": "q_rem"},
+                    int_dim("unsat", "UNSAT", 0),
+                    int_dim("timeout", "Timeout", 0),
+                    int_dim("sat", "SAT", 0),
+                    int_dim("total", "Total", 0)
+                ]
+            }
+        ],
+        "widgets": [
+            {"id": "kpi-best-q", "title": "Best XOR gates", "kind": "kpi", "datasets": ["satlns-kpis-v1"], "field": "best_q", "reduce": "min"},
+            {"id": "kpi-windows", "title": "Windows done", "kind": "kpi", "datasets": ["satlns-kpis-v1"], "field": "windows_done", "reduce": "last"},
+            {"id": "kpi-unsat", "title": "UNSAT", "kind": "kpi", "datasets": ["satlns-kpis-v1"], "field": "unsat", "reduce": "last"},
+            {"id": "kpi-timeout", "title": "Timeout", "kind": "kpi", "datasets": ["satlns-kpis-v1"], "field": "timeout", "reduce": "last"},
+            {"id": "kpi-summary", "title": "Current SAT-LNS state", "kind": "table", "datasets": ["satlns-kpis-v1"]},
+            {
+                "id": "q-progress",
+                "title": "Best verified XOR gates and window throughput",
+                "kind": "chart",
+                "datasets": ["satlns-progress-v1"],
+                "option": {
+                    "xAxis": {"type": "value", "name": "Elapsed (s)"},
+                    "yAxis": [
+                        {"type": "value", "scale": true, "minInterval": 1, "name": "XOR gates", "position": "left"},
+                        {"type": "value", "position": "right", "min": 0, "name": "win/s"}
+                    ],
+                    "series": [
+                        {"name": "Best q", "type": "line", "step": "end", "showSymbol": true, "datasetIndex": 0, "yAxisIndex": 0, "encode": {"x": "elapsed_s", "y": "best_q", "tooltip": ["pass_idx", "target_q", "windows_done", "unsat", "timeout"]}},
+                        {"name": "Windows/s", "type": "line", "showSymbol": false, "datasetIndex": 0, "yAxisIndex": 1, "encode": {"x": "elapsed_s", "y": "windows_per_s"}}
+                    ]
+                }
+            },
+            {
+                "id": "qrem-breakdown",
+                "title": "Per-q_rem window outcomes",
+                "kind": "chart",
+                "datasets": ["satlns-qrem-v1"],
+                "option": {
+                    "xAxis": {"type": "category", "name": "q_rem"},
+                    "yAxis": {"type": "value", "min": 0, "minInterval": 1, "name": "Windows"},
+                    "series": [
+                        {"name": "SAT", "type": "bar", "stack": "w", "datasetIndex": 0, "encode": {"x": "q_rem", "y": "sat"}},
+                        {"name": "UNSAT", "type": "bar", "stack": "w", "datasetIndex": 0, "encode": {"x": "q_rem", "y": "unsat"}},
+                        {"name": "Timeout", "type": "bar", "stack": "w", "datasetIndex": 0, "encode": {"x": "q_rem", "y": "timeout"}}
+                    ]
+                }
+            },
+            {"id": "qrem-table", "title": "Per-q_rem counts", "kind": "table", "datasets": ["satlns-qrem-v1"]}
+        ],
+        "layout": [
+            {
+                "title": format!("SAT-LNS F2 ({factor})"),
+                "panels": [
+                    {"title": "Key metrics", "columns": 4, "widgets": ["kpi-best-q", "kpi-windows", "kpi-unsat", "kpi-timeout"]},
+                    {"title": "Summary", "columns": 1, "widgets": ["kpi-summary"]},
+                    {"title": "Progress", "columns": 2, "widgets": ["q-progress", "qrem-breakdown"]},
+                    {"title": "Per-q_rem breakdown", "columns": 1, "widgets": ["qrem-table"]}
+                ]
+            }
+        ]
+    });
+    attach_session(&mut def, &eff_title, "sat-lns", "F2 SAT-LNS");
+    def
+}
+
+/// Build a shared canonical Visualis v1 definition for general `recta` subcommands
+/// (`cob-exact` Z, `transpose`, `compact`, `verify`, `bench`).
+pub fn subcommand_definition(
+    experiment_id: &str,
+    title: &str,
+    subcommand: &str,
+    primary_label: &str,
+    secondary_label: &str,
+    source: &str,
+) -> Value {
+    let num = |id: &str, label: &str, unit: &str, nullable: bool, precision: u64| {
+        json!({"id": id, "type": "number", "label": label, "unit": unit, "nullable": nullable, "precision": precision})
+    };
+    let int_dim = |id: &str, label: &str, min: u64| {
+        json!({"id": id, "type": "integer", "domain": "discrete", "min": min, "quantization": 1, "label": label})
+    };
+    let eff_title = resolve_title(title);
+    let mut def = json!({
+        "protocol_version": 1,
+        "experiment_id": experiment_id,
+        "version": 1,
+        "title": eff_title,
+        "description": format!("recta {subcommand} execution on {source}."),
+        "datasets": [
+            {
+                "id": "task-progress-v1",
+                "mode": "append",
+                "dimensions": [
+                    {"id": "time", "type": "time", "domain": "temporal"},
+                    num("elapsed_s", "Elapsed", "s", false, 3),
+                    int_dim("step_idx", "Step", 0),
+                    int_dim("steps_total", "Steps total", 0),
+                    int_dim("primary_metric", primary_label, 0),
+                    int_dim("secondary_metric", secondary_label, 0),
+                    {"id": "phase", "type": "string", "domain": "categorical", "label": "Phase"}
+                ]
+            },
+            {
+                "id": "task-kpis-v1",
+                "mode": "snapshot",
+                "dimensions": [
+                    {"id": "subcommand", "type": "string", "label": "Subcommand"},
+                    {"id": "phase", "type": "string", "label": "Phase"},
+                    {"id": "primary_label", "type": "string", "label": "Primary metric"},
+                    int_dim("primary_metric", primary_label, 0),
+                    {"id": "secondary_label", "type": "string", "label": "Secondary metric"},
+                    int_dim("secondary_metric", secondary_label, 0),
+                    num("elapsed_s", "Elapsed", "s", false, 3),
+                    {"id": "verified", "type": "boolean", "label": "Verified"},
+                    {"id": "a2_run_id", "type": "string", "label": "A2 run"}
+                ]
+            },
+            {
+                "id": "task-metrics-v1",
+                "mode": "snapshot",
+                "dimensions": [
+                    {"id": "metric", "type": "string", "domain": "categorical", "label": "Metric"},
+                    int_dim("value", "Value", 0)
+                ]
+            }
+        ],
+        "widgets": [
+            {"id": "kpi-primary", "title": primary_label, "kind": "kpi", "datasets": ["task-kpis-v1"], "field": "primary_metric", "reduce": "last"},
+            {"id": "kpi-secondary", "title": secondary_label, "kind": "kpi", "datasets": ["task-kpis-v1"], "field": "secondary_metric", "reduce": "last"},
+            {"id": "kpi-summary", "title": "Summary", "kind": "table", "datasets": ["task-kpis-v1"]},
+            {
+                "id": "task-progress",
+                "title": "Progress",
+                "kind": "chart",
+                "datasets": ["task-progress-v1"],
+                "option": {
+                    "xAxis": {"type": "value", "name": "Elapsed (s)"},
+                    "yAxis": [
+                        {"type": "value", "scale": true, "minInterval": 1, "name": primary_label, "position": "left"},
+                        {"type": "value", "scale": true, "minInterval": 1, "name": secondary_label, "position": "right"}
+                    ],
+                    "series": [
+                        {"name": primary_label, "type": "line", "showSymbol": true, "datasetIndex": 0, "yAxisIndex": 0, "encode": {"x": "elapsed_s", "y": "primary_metric", "tooltip": ["phase", "step_idx", "steps_total"]}},
+                        {"name": secondary_label, "type": "line", "showSymbol": true, "datasetIndex": 0, "yAxisIndex": 1, "encode": {"x": "elapsed_s", "y": "secondary_metric"}}
+                    ]
+                }
+            },
+            {
+                "id": "task-metrics",
+                "title": "Metric breakdown",
+                "kind": "chart",
+                "datasets": ["task-metrics-v1"],
+                "option": {
+                    "xAxis": {"type": "category", "name": "Metric"},
+                    "yAxis": {"type": "value", "min": 0, "minInterval": 1, "name": "Value"},
+                    "series": [
+                        {"name": "Value", "type": "bar", "datasetIndex": 0, "encode": {"x": "metric", "y": "value"}}
+                    ]
+                }
+            }
+        ],
+        "layout": [
+            {
+                "title": eff_title,
+                "panels": [
+                    {"title": "Key metrics", "columns": 2, "widgets": ["kpi-primary", "kpi-secondary"]},
+                    {"title": "Summary", "columns": 1, "widgets": ["kpi-summary"]},
+                    {"title": "Details", "columns": 2, "widgets": ["task-progress", "task-metrics"]}
+                ]
+            }
+        ]
+    });
+    attach_session(&mut def, &eff_title, subcommand, subcommand);
+    def
+}
+
 /// Asynchronous bounded Visualis v1 publisher (never blocks the solver hot path).
 pub struct VisualisSink {
     experiment_id: String,
@@ -1023,6 +1306,102 @@ impl TelemetrySink for VisualisSink {
         self.send_datasets(ds, s.status);
     }
 
+    fn emit_sat_lns(&mut self, s: &SatLnsSample) {
+        let wps = if s.elapsed_s > 0.0 {
+            Some(s.windows_done as f64 / s.elapsed_s)
+        } else {
+            None
+        };
+        let a2_run_id = std::env::var("A2_RUN_ID").unwrap_or_default();
+        let mut ds = Map::new();
+        ds.insert(
+            "satlns-progress-v1".into(),
+            json!([{
+                "time": now_utc_rfc3339(),
+                "elapsed_s": s.elapsed_s,
+                "pass_idx": s.pass_idx,
+                "best_q": s.best_q,
+                "target_q": s.target_q,
+                "windows_done": s.windows_done,
+                "windows_total": s.windows_total,
+                "unsat": s.unsat,
+                "timeout": s.timeout,
+                "windows_per_s": wps
+            }]),
+        );
+        ds.insert(
+            "satlns-kpis-v1".into(),
+            json!([{
+                "best_q": s.best_q,
+                "initial_q": s.initial_q,
+                "target_q": s.target_q,
+                "windows_done": s.windows_done,
+                "windows_total": s.windows_total,
+                "unsat": s.unsat,
+                "timeout": s.timeout,
+                "windows_per_s": wps,
+                "pass_idx": s.pass_idx,
+                "factor": s.factor,
+                "transposed": s.transposed,
+                "verified": s.verified,
+                "a2_run_id": a2_run_id
+            }]),
+        );
+        let rows: Vec<Value> = s
+            .per_q_rem
+            .iter()
+            .map(|b| {
+                json!({
+                    "q_rem": format!("q{}", b.q_rem),
+                    "unsat": b.unsat,
+                    "timeout": b.timeout,
+                    "sat": b.sat,
+                    "total": b.unsat + b.timeout + b.sat
+                })
+            })
+            .collect();
+        ds.insert("satlns-qrem-v1".into(), Value::Array(rows));
+        self.send_datasets(ds, s.status);
+    }
+
+    fn emit_subcommand(&mut self, s: &SubcommandSample) {
+        let a2_run_id = std::env::var("A2_RUN_ID").unwrap_or_default();
+        let mut ds = Map::new();
+        ds.insert(
+            "task-progress-v1".into(),
+            json!([{
+                "time": now_utc_rfc3339(),
+                "elapsed_s": s.elapsed_s,
+                "step_idx": s.step_idx,
+                "steps_total": s.steps_total,
+                "primary_metric": s.primary_metric,
+                "secondary_metric": s.secondary_metric,
+                "phase": s.phase
+            }]),
+        );
+        ds.insert(
+            "task-kpis-v1".into(),
+            json!([{
+                "subcommand": s.subcommand,
+                "phase": s.phase,
+                "primary_label": s.primary_label,
+                "primary_metric": s.primary_metric,
+                "secondary_label": s.secondary_label,
+                "secondary_metric": s.secondary_metric,
+                "elapsed_s": s.elapsed_s,
+                "verified": s.verified,
+                "a2_run_id": a2_run_id
+            }]),
+        );
+        let metric_rows: Vec<Value> = s
+            .metrics
+            .iter()
+            .map(|(k, v)| json!({"metric": k, "value": v}))
+            .collect();
+        ds.insert("task-metrics-v1".into(), Value::Array(metric_rows));
+        self.send_datasets(ds, s.status);
+    }
+
     fn finish(&mut self, status: &str) {
         if !self.finished {
             self.send_datasets(Map::new(), status);
@@ -1129,6 +1508,63 @@ mod tests {
         assert!(exp_dir.join("definitions/00000001.json").exists());
         let pending_count = fs::read_dir(exp_dir.join("pending")).unwrap().count();
         assert_eq!(pending_count, 3); // initial running + progress + completed
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn sat_lns_and_subcommand_spool_roundtrip() {
+        let root = std::env::temp_dir().join(format!("recta-vis-satlns-test-{}", fresh_uuid_hex()));
+        fs::create_dir_all(&root).unwrap();
+
+        let sat_def = sat_lns_definition("recta-satlns-test-1", "Test SAT-LNS", 47, "ALT_P", true, "P.sms");
+        {
+            let mut sink = VisualisSink::open(&root, sat_def).unwrap();
+            sink.emit_sat_lns(&SatLnsSample {
+                status: "completed",
+                elapsed_s: 1.2,
+                pass_idx: 1,
+                initial_q: 47,
+                best_q: 46,
+                target_q: 46,
+                windows_done: 120,
+                windows_total: 400,
+                unsat: 110,
+                timeout: 9,
+                per_q_rem: vec![
+                    SatLnsQRemBucket { q_rem: 4, unsat: 50, timeout: 0, sat: 0 },
+                    SatLnsQRemBucket { q_rem: 8, unsat: 60, timeout: 9, sat: 1 },
+                ],
+                factor: "ALT_P".into(),
+                transposed: true,
+                verified: true,
+            });
+        }
+        let sat_dir = root.join("recta-satlns-test-1");
+        assert!(sat_dir.join("definitions/00000001.json").exists());
+        assert_eq!(fs::read_dir(sat_dir.join("pending")).unwrap().count(), 2);
+
+        let sub_def = subcommand_definition("recta-sub-test-1", "Test Verify", "verify", "Total ops", "Add/Sub", "m.sms");
+        {
+            let mut sink = VisualisSink::open(&root, sub_def).unwrap();
+            sink.emit_subcommand(&SubcommandSample {
+                status: "completed",
+                elapsed_s: 0.05,
+                subcommand: "verify",
+                phase: "verified".into(),
+                step_idx: 1,
+                steps_total: 1,
+                primary_label: "Total ops",
+                primary_metric: 77,
+                secondary_label: "Add/Sub",
+                secondary_metric: 77,
+                metrics: vec![("add_sub".into(), 77), ("shifts".into(), 0)],
+                verified: true,
+            });
+        }
+        let sub_dir = root.join("recta-sub-test-1");
+        assert!(sub_dir.join("definitions/00000001.json").exists());
+        assert_eq!(fs::read_dir(sub_dir.join("pending")).unwrap().count(), 2);
+
         let _ = fs::remove_dir_all(&root);
     }
 }
