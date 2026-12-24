@@ -37,10 +37,158 @@ pub struct CobF2Progress {
     pub bases_evaluated: usize,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CobF2Leg {
+    #[default]
+    All,
+    L,
+    R,
+    P,
+}
+
+impl CobF2Leg {
+    pub fn parse(s: &str) -> Result<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "all" => Ok(Self::All),
+            "l" => Ok(Self::L),
+            "r" => Ok(Self::R),
+            "p" => Ok(Self::P),
+            other => bail!("invalid --leg {other:?}; expected all, l, r, or p"),
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::All => "all",
+            Self::L => "L",
+            Self::R => "R",
+            Self::P => "P",
+        }
+    }
+}
+
+/// Deterministic order-independent hash of an ALT matrix's row set (used to deduplicate top-K bases).
+pub fn alt_row_set_hash_u64(rows: &[u64]) -> u64 {
+    let mut sorted = rows.to_vec();
+    sorted.sort_unstable();
+    let mut h: u64 = 0xCBF2_9CE4_8422_2325;
+    for v in sorted {
+        h ^= v;
+        h = h.wrapping_mul(0x0000_0100_0000_01B3);
+    }
+    h
+}
+
+/// Exact F_2 matrix product `A * B` where `A` has `a_cols` columns (row bitmasks `a_rows`)
+/// and `B` has `b_cols` columns (`b_rows.len() == a_cols`). Supports up to 64 columns.
+pub fn matmul_f2_u64(a_rows: &[u64], b_rows: &[u64], a_cols: usize) -> Vec<u64> {
+    let mut out = vec![0u64; a_rows.len()];
+    for (i, &ar) in a_rows.iter().enumerate() {
+        let mut acc = 0u64;
+        let mut m = ar;
+        while m != 0 {
+            let k = m.trailing_zeros() as usize;
+            if k < a_cols && k < b_rows.len() {
+                acc ^= b_rows[k];
+            }
+            m &= m - 1;
+        }
+        out[i] = acc;
+    }
+    out
+}
+
+/// Transpose an `F_2` row-bitmask matrix of shape `rows x cols` into `cols x rows`.
+pub fn transpose_f2_u64(rows: &[u64], cols: usize) -> Vec<u64> {
+    let mut out = vec![0u64; cols];
+    for (r, &mask) in rows.iter().enumerate() {
+        let mut m = mask;
+        while m != 0 {
+            let c = m.trailing_zeros() as usize;
+            if c < cols {
+                out[c] |= 1u64 << r;
+            }
+            m &= m - 1;
+        }
+    }
+    out
+}
+
+/// Verify exact `F_2` factorization: `ALT * CoB == M` for L/R, or `CoB * ALT == M` for P.
+pub fn verify_cob_factorization_f2(
+    alt_rows: &[u64],
+    alt_cols: usize,
+    cob_rows: &[u64],
+    cob_cols: usize,
+    target_rows: &[u64],
+    is_p: bool,
+) -> Result<()> {
+    let prod = if is_p {
+        if cob_cols != alt_rows.len() {
+            bail!("CoB_P * ALT_P dim mismatch: cob_cols={cob_cols} != alt_rows={}", alt_rows.len());
+        }
+        matmul_f2_u64(cob_rows, alt_rows, cob_cols)
+    } else {
+        if alt_cols != cob_rows.len() {
+            bail!("ALT * CoB dim mismatch: alt_cols={alt_cols} != cob_rows={}", cob_rows.len());
+        }
+        matmul_f2_u64(alt_rows, cob_rows, alt_cols)
+    };
+    if prod != target_rows {
+        let eq_name = if is_p { "CoB_P * ALT_P == P" } else { "ALT * CoB == M" };
+        bail!("exact F2 factorization failed: {eq_name}");
+    }
+    Ok(())
+}
+
+/// Verified single-leg `(ALT, CoB)` candidate stored in the top-K pool.
+#[derive(Clone, Debug)]
+pub struct TopKLegEntry {
+    pub alt_hash: u64,
+    pub alt_ops: usize,
+    pub cob_ops: usize,
+    pub alt_cols: usize,
+    pub alt_rows: Vec<u64>,
+    pub alt_slp: String,
+    pub cob_cols: usize,
+    pub cob_rows: Vec<u64>,
+    pub cob_slp: String,
+}
+
+/// Insert a candidate into a deduplicated, ranked top-K pool.
+/// Deduplicates by `alt_hash` (retaining the better `(alt_ops, cob_ops)`),
+/// ranks by `(alt_ops, cob_ops, alt_hash)`, and returns `true` if the pool changed.
+pub fn insert_top_k(pool: &mut Vec<TopKLegEntry>, cand: TopKLegEntry, top_k: usize) -> bool {
+    let k = top_k.max(1);
+    let cand_key = (cand.alt_ops, cand.cob_ops);
+    if let Some(pos) = pool.iter().position(|e| e.alt_hash == cand.alt_hash) {
+        let cur_key = (pool[pos].alt_ops, pool[pos].cob_ops);
+        if cand_key < cur_key {
+            pool[pos] = cand;
+            pool.sort_by_key(|e| (e.alt_ops, e.cob_ops, e.alt_hash));
+            return true;
+        }
+        return false;
+    }
+    let qualifies = pool.len() < k || {
+        let worst = pool.last().unwrap();
+        (cand.alt_ops, cand.cob_ops, cand.alt_hash) < (worst.alt_ops, worst.cob_ops, worst.alt_hash)
+    };
+    if !qualifies {
+        return false;
+    }
+    pool.push(cand);
+    pool.sort_by_key(|e| (e.alt_ops, e.cob_ops, e.alt_hash));
+    pool.truncate(k);
+    true
+}
+
 #[derive(Clone, Debug)]
 pub struct CobF2Config {
     pub prefix: PathBuf,
     pub d: usize,
+    pub leg: CobF2Leg,
+    pub top_k: usize,
     pub restarts: usize,
     pub swaps: usize,
     pub bp_runs: usize,
@@ -308,12 +456,31 @@ fn search_sq_chunk(
     current_best_gates: usize,
     pin: PinMode,
 ) -> (Option<SqLegBest>, usize) {
+    let (mut list, evals) =
+        search_sq_chunk_topk(m_rows, batch_restarts, swaps, threads, seed, current_best_gates, 1, pin);
+    (list.pop(), evals)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn search_sq_chunk_topk(
+    m_rows: &[u16],
+    batch_restarts: usize,
+    swaps: usize,
+    threads: usize,
+    seed: u64,
+    current_best_gates: usize,
+    top_k: usize,
+    pin: PinMode,
+) -> (Vec<SqLegBest>, usize) {
     let r = m_rows.len();
+    let k = top_k.max(1);
+    let local_cap = k.max(3);
+    let slack = if k > 1 { 4 } else { 2 };
     let threads = threads.max(1).min(batch_restarts.max(1));
     let next = CachePaddedAtomicUsize::new(0);
     let pins = worker_pin_list(pin, threads, 64 * 1024);
 
-    let results: Vec<(Option<SqLegBest>, usize)> = thread::scope(|scope| {
+    let results: Vec<(Vec<SqLegBest>, usize)> = thread::scope(|scope| {
         let mut handles = Vec::with_capacity(threads);
         for tid in 0..threads {
             let next = &next.inner;
@@ -323,7 +490,7 @@ fn search_sq_chunk(
                     pin_current_thread(cpu);
                 }
                 let mut evaluated = 0usize;
-                let mut local_top: Vec<(usize, [usize; 16], Vec<u16>)> = Vec::new();
+                let mut local_top: Vec<(usize, u64, [usize; 16], Vec<u16>)> = Vec::new();
                 loop {
                     let id = next.fetch_add(1, Ordering::Relaxed);
                     if id >= batch_restarts {
@@ -372,18 +539,27 @@ fn search_sq_chunk(
                         }
                     }
                     evaluated += 1;
-                    if local_top.len() < 3 || cur_w < local_top.last().unwrap().0 {
-                        local_top.push((cur_w, basis_rows, m_alt));
-                        local_top.sort_by_key(|x| x.0);
-                        local_top.truncate(3);
+                    if local_top.len() < local_cap || cur_w < local_top.last().unwrap().0 {
+                        let u64_rows: Vec<u64> = m_alt.iter().map(|&x| x as u64).collect();
+                        let h = alt_row_set_hash_u64(&u64_rows);
+                        if let Some(pos) = local_top.iter().position(|x| x.1 == h) {
+                            if cur_w < local_top[pos].0 {
+                                local_top[pos] = (cur_w, h, basis_rows, m_alt);
+                                local_top.sort_by_key(|x| x.0);
+                            }
+                        } else {
+                            local_top.push((cur_w, h, basis_rows, m_alt));
+                            local_top.sort_by_key(|x| x.0);
+                            local_top.truncate(local_cap);
+                        }
                     }
                 }
-                let mut best: Option<SqLegBest> = None;
+                let mut cands: Vec<SqLegBest> = Vec::new();
                 let mut rng = Rng::from_seed(seed ^ 0xBEEF_CAFE ^ (tid as u64));
                 let mut bp_sc = crate::synth_f2::BpScratch::new(16);
                 let bp_det = BpConfig { runs: 1, slack: 0, prob: 0.0, seed: 0, threads: 1, pin: PinMode::Off };
                 let bp_rnd = BpConfig { runs: 1, slack: 1, prob: 0.4, seed: 0, threads: 1, pin: PinMode::Off };
-                for (_, basis_rows, m_alt) in local_top {
+                for (_, _, basis_rows, m_alt) in local_top {
                     let targets_u64: Vec<u64> = m_alt.iter().map(|&x| x as u64).collect();
                     let mut best_c = crate::synth_f2::bp_once_f2_with_scratch(16, &targets_u64, &bp_det, &mut rng, &mut bp_sc);
                     for _ in 0..2 {
@@ -398,28 +574,36 @@ fn search_sq_chunk(
                     }
                     let cob_w: usize = b_mat.iter().map(|&x| x.count_ones() as usize).sum();
                     let g = best_c.gate_count();
-                    if g <= current_best_gates.saturating_add(2)
-                        && best.as_ref().is_none_or(|b| (g, cob_w) < (b.gates, b.cob_w))
-                    {
-                        best = Some(SqLegBest { gates: g, cob_w, m_alt, b_mat, alt_circ: best_c });
+                    if g <= current_best_gates.saturating_add(slack) {
+                        cands.push(SqLegBest { gates: g, cob_w, m_alt, b_mat, alt_circ: best_c });
                     }
                 }
-                (best, evaluated)
+                cands.sort_by_key(|c| (c.gates, c.cob_w));
+                cands.truncate(k);
+                (cands, evaluated)
             }));
         }
         handles.into_iter().map(|h| h.join().unwrap()).collect()
     });
     let mut total_eval = 0usize;
-    let mut best: Option<SqLegBest> = None;
-    for (b, e) in results {
+    let mut merged: Vec<(u64, SqLegBest)> = Vec::new();
+    for (list, e) in results {
         total_eval += e;
-        if let Some(cand) = b
-            && best.as_ref().is_none_or(|cur| (cand.gates, cand.cob_w) < (cur.gates, cur.cob_w))
-        {
-            best = Some(cand);
+        for cand in list {
+            let u64_rows: Vec<u64> = cand.m_alt.iter().map(|&x| x as u64).collect();
+            let h = alt_row_set_hash_u64(&u64_rows);
+            if let Some(pos) = merged.iter().position(|(eh, _)| *eh == h) {
+                if (cand.gates, cand.cob_w) < (merged[pos].1.gates, merged[pos].1.cob_w) {
+                    merged[pos].1 = cand;
+                }
+            } else {
+                merged.push((h, cand));
+            }
         }
     }
-    (best, total_eval)
+    merged.sort_by_key(|(_, c)| (c.gates, c.cob_w));
+    merged.truncate(k);
+    (merged.into_iter().map(|(_, c)| c).collect(), total_eval)
 }
 
 fn eval_rect_basis(
@@ -544,13 +728,34 @@ fn search_rect_chunk(
     current_best_gates: usize,
     pin: PinMode,
 ) -> (Option<RectLegBest>, usize) {
+    let (mut list, evals) = search_rect_chunk_topk(
+        m_rows, d, batch_restarts, swaps, threads, seed, current_best_gates, 1, pin,
+    );
+    (list.pop(), evals)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn search_rect_chunk_topk(
+    m_rows: &[u16],
+    d: usize,
+    batch_restarts: usize,
+    swaps: usize,
+    threads: usize,
+    seed: u64,
+    current_best_gates: usize,
+    top_k: usize,
+    pin: PinMode,
+) -> (Vec<RectLegBest>, usize) {
     let r = m_rows.len();
     let extra_k = d - 16;
+    let k = top_k.max(1);
+    let local_cap = k.max(1);
+    let slack = if k > 1 { 6 } else { 4 };
     let threads = threads.max(1).min(batch_restarts.max(1));
     let next = CachePaddedAtomicUsize::new(0);
     let pins = worker_pin_list(pin, threads, 64 * 1024);
 
-    let results: Vec<(Option<RectLegBest>, usize)> = thread::scope(|scope| {
+    let results: Vec<(Vec<RectLegBest>, usize)> = thread::scope(|scope| {
         let mut handles = Vec::with_capacity(threads);
         for tid in 0..threads {
             let next = &next.inner;
@@ -560,9 +765,7 @@ fn search_rect_chunk(
                     pin_current_thread(cpu);
                 }
                 let mut evaluated = 0usize;
-                let mut best: Option<RectLegBest> = None;
-                let mut best_excess = usize::MAX;
-                let mut best_state: Option<(Vec<u64>, Vec<u16>, usize)> = None;
+                let mut local_top: Vec<(usize, u64, Vec<u64>, Vec<u16>)> = Vec::new();
                 loop {
                     let id = next.fetch_add(1, Ordering::Relaxed);
                     if id >= batch_restarts {
@@ -609,17 +812,27 @@ fn search_rect_chunk(
                         }
                     }
                     evaluated += 1;
-                    if cur_ex < best_excess {
-                        best_excess = cur_ex;
-                        best_state = Some((cur_alt, cur_cob, cur_ex));
+                    if local_top.len() < local_cap || cur_ex < local_top.last().unwrap().0 {
+                        let h = alt_row_set_hash_u64(&cur_alt);
+                        if let Some(pos) = local_top.iter().position(|x| x.1 == h) {
+                            if cur_ex < local_top[pos].0 {
+                                local_top[pos] = (cur_ex, h, cur_alt, cur_cob);
+                                local_top.sort_by_key(|x| x.0);
+                            }
+                        } else {
+                            local_top.push((cur_ex, h, cur_alt, cur_cob));
+                            local_top.sort_by_key(|x| x.0);
+                            local_top.truncate(local_cap);
+                        }
                     }
                 }
-                if let Some((m_alt, cob_rows, resid_excess)) = best_state {
+                let mut cands = Vec::with_capacity(local_top.len());
+                for (resid_excess, _, m_alt, cob_rows) in local_top {
                     let circ = greedy_xor_f2(d, &m_alt, 16, seed ^ (tid as u64));
                     let cob_w: usize = cob_rows.iter().map(|&x| x.count_ones() as usize).sum();
                     let g = circ.gate_count();
-                    if g <= current_best_gates.saturating_add(4) {
-                        best = Some(RectLegBest {
+                    if g <= current_best_gates.saturating_add(slack) {
+                        cands.push(RectLegBest {
                             gates: g,
                             resid_excess,
                             cob_w,
@@ -629,22 +842,31 @@ fn search_rect_chunk(
                         });
                     }
                 }
-                (best, evaluated)
+                cands.sort_by_key(|c| (c.gates, c.cob_w));
+                cands.truncate(k);
+                (cands, evaluated)
             }));
         }
         handles.into_iter().map(|h| h.join().unwrap()).collect()
     });
     let mut total_eval = 0usize;
-    let mut best: Option<RectLegBest> = None;
-    for (b, e) in results {
+    let mut merged: Vec<(u64, RectLegBest)> = Vec::new();
+    for (list, e) in results {
         total_eval += e;
-        if let Some(cand) = b
-            && best.as_ref().is_none_or(|cur| (cand.gates, cand.cob_w) < (cur.gates, cur.cob_w))
-        {
-            best = Some(cand);
+        for cand in list {
+            let h = alt_row_set_hash_u64(&cand.m_alt);
+            if let Some(pos) = merged.iter().position(|(eh, _)| *eh == h) {
+                if (cand.gates, cand.cob_w) < (merged[pos].1.gates, merged[pos].1.cob_w) {
+                    merged[pos].1 = cand;
+                }
+            } else {
+                merged.push((h, cand));
+            }
         }
     }
-    (best, total_eval)
+    merged.sort_by_key(|(_, c)| (c.gates, c.cob_w));
+    merged.truncate(k);
+    (merged.into_iter().map(|(_, c)| c).collect(), total_eval)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -844,6 +1066,24 @@ pub fn run_cob_f2(
     let lf16: Vec<u16> = lf.iter().map(|&x| x as u16).collect();
     let rf16: Vec<u16> = rf.iter().map(|&x| x as u16).collect();
     let ptf16: Vec<u16> = ptf.iter().map(|&x| x as u16).collect();
+
+    if cfg.leg != CobF2Leg::All {
+        let (target_u16, target_orig, is_p) = match cfg.leg {
+            CobF2Leg::L => (&lf16, &lf, false),
+            CobF2Leg::R => (&rf16, &rf, false),
+            CobF2Leg::P => (&ptf16, &pf, true),
+            CobF2Leg::All => unreachable!(),
+        };
+        return run_cob_f2_single_leg(
+            cfg,
+            rank,
+            target_u16,
+            target_orig,
+            is_p,
+            stop,
+            &mut on_progress,
+        );
+    }
 
     let start = Instant::now();
     let use_budget = cfg.time_budget_s > 0.0;
@@ -1069,6 +1309,281 @@ pub fn run_cob_f2(
         c_num: s.6,
         c_den: s.7,
         c_val: s.8,
+        bases_evaluated,
+        elapsed_s,
+        interrupted,
+    })
+}
+
+/// Build and strictly verify a single-leg checkpoint entry from a raw factorization.
+#[allow(clippy::too_many_arguments)]
+fn build_verified_single_leg_entry(
+    d: usize,
+    rank: usize,
+    m_alt_rows: Vec<u64>,
+    cob_work_rows: Vec<u64>,
+    alt_work_circ: &F2Circuit,
+    target_orig: &[u64],
+    is_p: bool,
+    bp_runs: usize,
+    threads: usize,
+    seed: u64,
+    pin: PinMode,
+) -> Result<TopKLegEntry> {
+    let bp_cfg = BpConfig { runs: bp_runs.max(16), slack: 1, prob: 0.4, seed, threads, pin };
+    let cob_work_circ = bp_optimize_f2(16, &cob_work_rows, &bp_cfg);
+    let (alt_cols, alt_rows, alt_slp, cob_cols, cob_rows, cob_slp) = if is_p {
+        let alt_p = transpose_f2_u64(&m_alt_rows, d);
+        let cob_p = transpose_f2_u64(&cob_work_rows, 16);
+        (
+            rank,
+            alt_p,
+            alt_work_circ.transpose_to_slp(),
+            d,
+            cob_p,
+            cob_work_circ.transpose_to_slp(),
+        )
+    } else {
+        (
+            d,
+            m_alt_rows.clone(),
+            alt_work_circ.to_slp_string_compact(true),
+            16,
+            cob_work_rows.clone(),
+            cob_work_circ.to_slp_string_compact(true),
+        )
+    };
+    verify_cob_factorization_f2(&alt_rows, alt_cols, &cob_rows, cob_cols, target_orig, is_p)?;
+    let st_alt = verify_slp_text_f2(&alt_slp, alt_cols, &alt_rows)?;
+    let st_cob = verify_slp_text_f2(&cob_slp, cob_cols, &cob_rows)?;
+    let alt_hash = alt_row_set_hash_u64(&m_alt_rows);
+    Ok(TopKLegEntry {
+        alt_hash,
+        alt_ops: st_alt.total(),
+        cob_ops: st_cob.total(),
+        alt_cols,
+        alt_rows,
+        alt_slp,
+        cob_cols,
+        cob_rows,
+        cob_slp,
+    })
+}
+
+fn write_single_leg_topk(out_prefix: &Path, leg: CobF2Leg, pool: &[TopKLegEntry]) -> Result<()> {
+    let base = out_prefix.to_string_lossy();
+    let leg_lbl = leg.label();
+    for (idx, e) in pool.iter().enumerate() {
+        SmsMatrix::from_f2_rows(e.alt_cols, &e.alt_rows)
+            .write_sms(Path::new(&format!("{base}_top{idx}_ALT_{leg_lbl}.sms")))?;
+        SmsMatrix::from_f2_rows(e.cob_cols, &e.cob_rows)
+            .write_sms(Path::new(&format!("{base}_top{idx}_CoB_{leg_lbl}.sms")))?;
+        write_atomic_text(Path::new(&format!("{base}_top{idx}_ALT_{leg_lbl}.slp")), &e.alt_slp)?;
+        write_atomic_text(Path::new(&format!("{base}_top{idx}_CoB_{leg_lbl}.slp")), &e.cob_slp)?;
+    }
+    Ok(())
+}
+
+fn run_cob_f2_single_leg(
+    cfg: &CobF2Config,
+    rank: usize,
+    target_u16: &[u16],
+    target_orig: &[u64],
+    is_p: bool,
+    stop: &AtomicBool,
+    on_progress: &mut impl FnMut(&CobF2Progress),
+) -> Result<CobF2Summary> {
+    let d = cfg.d;
+    let top_k = cfg.top_k.max(1);
+    let floor_leg = rank - d;
+    let start = Instant::now();
+    let use_budget = cfg.time_budget_s > 0.0;
+    let deadline = use_budget.then(|| start + Duration::from_secs_f64(cfg.time_budget_s));
+    let interval = Duration::from_secs_f64(cfg.telemetry_interval_s.max(1.0));
+    let mut last_emit = Instant::now() - interval;
+    let batch_size = if use_budget {
+        (cfg.threads.max(1) * 16).min(512)
+    } else {
+        cfg.restarts.max(1)
+    };
+    let mut bases_evaluated = 0usize;
+    let mut chunk_idx = 0u64;
+    let mut interrupted = false;
+    let mut pool: Vec<TopKLegEntry> = Vec::new();
+    let leg_seed_xor = match cfg.leg {
+        CobF2Leg::L => 0x0u64,
+        CobF2Leg::R => 0x1111u64,
+        CobF2Leg::P => 0x2222u64,
+        CobF2Leg::All => 0x0u64,
+    };
+
+    loop {
+        let cs = cfg
+            .seed
+            .wrapping_add(chunk_idx.wrapping_mul(0x517C_C1B7_2722_0A95))
+            ^ leg_seed_xor;
+        let cutoff = if pool.len() < top_k {
+            usize::MAX
+        } else {
+            pool.last().unwrap().alt_ops
+        };
+        let mut changed = false;
+        if d == 16 {
+            let (cands, evals) = search_sq_chunk_topk(
+                target_u16,
+                batch_size,
+                cfg.swaps,
+                cfg.threads,
+                cs,
+                cutoff,
+                top_k,
+                cfg.pin,
+            );
+            bases_evaluated += evals;
+            for (ci, c) in cands.into_iter().enumerate() {
+                let m_alt_u64: Vec<u64> = c.m_alt.iter().map(|&x| x as u64).collect();
+                let cob_u64: Vec<u64> = c.b_mat.iter().map(|&x| x as u64).collect();
+                let entry = build_verified_single_leg_entry(
+                    d,
+                    rank,
+                    m_alt_u64,
+                    cob_u64,
+                    &c.alt_circ,
+                    target_orig,
+                    is_p,
+                    cfg.bp_runs,
+                    cfg.threads,
+                    cs ^ 0x3333 ^ (ci as u64),
+                    cfg.pin,
+                )?;
+                if insert_top_k(&mut pool, entry, top_k) {
+                    changed = true;
+                }
+            }
+        } else {
+            let (cands, evals) = search_rect_chunk_topk(
+                target_u16,
+                d,
+                batch_size,
+                cfg.swaps,
+                cfg.threads,
+                cs,
+                cutoff,
+                top_k,
+                cfg.pin,
+            );
+            bases_evaluated += evals;
+            for (ci, c) in cands.into_iter().enumerate() {
+                let cob_u64: Vec<u64> = c.cob_rows.iter().map(|&x| x as u64).collect();
+                let entry = build_verified_single_leg_entry(
+                    d,
+                    rank,
+                    c.m_alt,
+                    cob_u64,
+                    &c.alt_circ,
+                    target_orig,
+                    is_p,
+                    cfg.bp_runs,
+                    cfg.threads,
+                    cs ^ 0x3333 ^ (ci as u64),
+                    cfg.pin,
+                )?;
+                if insert_top_k(&mut pool, entry, top_k) {
+                    changed = true;
+                }
+            }
+        }
+        if changed && let Some(ref op) = cfg.out_prefix {
+            write_single_leg_topk(op, cfg.leg, &pool)?;
+        }
+        let elapsed_s = start.elapsed().as_secs_f64();
+        if let Some(best) = pool.first()
+            && last_emit.elapsed() >= interval
+        {
+            let (cl, cr, cp, cbl, cbr, cbp) = match cfg.leg {
+                CobF2Leg::L => (best.alt_ops, 0, 0, best.cob_ops, 0, 0),
+                CobF2Leg::R => (0, best.alt_ops, 0, 0, best.cob_ops, 0),
+                CobF2Leg::P => (0, 0, best.alt_ops, 0, 0, best.cob_ops),
+                CobF2Leg::All => unreachable!(),
+            };
+            let (cn, cd, cf) = exact_leading_constant(&[(best.alt_ops, floor_leg)]);
+            on_progress(&CobF2Progress {
+                status: "running",
+                elapsed_s,
+                d,
+                rank,
+                core_l: cl,
+                core_r: cr,
+                core_p: cp,
+                cob_l: cbl,
+                cob_r: cbr,
+                cob_p: cbp,
+                c_num: cn,
+                c_den: cd,
+                c_val: cf,
+                bases_evaluated,
+            });
+            last_emit = Instant::now();
+        }
+        chunk_idx += 1;
+        if stop.load(Ordering::Relaxed) {
+            interrupted = true;
+            break;
+        }
+        if pool.len() >= top_k && pool.last().is_some_and(|e| e.alt_ops == floor_leg) {
+            break;
+        }
+        if let Some(dl) = deadline {
+            if Instant::now() >= dl {
+                break;
+            }
+        } else {
+            break;
+        }
+    }
+
+    let best = pool
+        .first()
+        .context("cob-f2 single-leg search did not produce a valid basis")?;
+    if let Some(ref op) = cfg.out_prefix {
+        write_single_leg_topk(op, cfg.leg, &pool)?;
+    }
+    let (cl, cr, cp, cbl, cbr, cbp) = match cfg.leg {
+        CobF2Leg::L => (best.alt_ops, 0, 0, best.cob_ops, 0, 0),
+        CobF2Leg::R => (0, best.alt_ops, 0, 0, best.cob_ops, 0),
+        CobF2Leg::P => (0, 0, best.alt_ops, 0, 0, best.cob_ops),
+        CobF2Leg::All => unreachable!(),
+    };
+    let (cn, cd, cf) = exact_leading_constant(&[(best.alt_ops, floor_leg)]);
+    let elapsed_s = start.elapsed().as_secs_f64();
+    on_progress(&CobF2Progress {
+        status: if interrupted { "interrupted" } else { "completed" },
+        elapsed_s,
+        d,
+        rank,
+        core_l: cl,
+        core_r: cr,
+        core_p: cp,
+        cob_l: cbl,
+        cob_r: cbr,
+        cob_p: cbp,
+        c_num: cn,
+        c_den: cd,
+        c_val: cf,
+        bases_evaluated,
+    });
+    Ok(CobF2Summary {
+        rank,
+        d: [d, d, d],
+        core_l: cl,
+        core_r: cr,
+        core_p: cp,
+        cob_l: cbl,
+        cob_r: cbr,
+        cob_p: cbp,
+        c_num: cn,
+        c_den: cd,
+        c_val: cf,
         bases_evaluated,
         elapsed_s,
         interrupted,
@@ -1812,4 +2327,81 @@ pub fn run_cob_iso_f2(
         elapsed_s: start.elapsed().as_secs_f64(),
         interrupted,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cob_f2_leg_parse() {
+        assert_eq!(CobF2Leg::parse("all").unwrap(), CobF2Leg::All);
+        assert_eq!(CobF2Leg::parse("L").unwrap(), CobF2Leg::L);
+        assert_eq!(CobF2Leg::parse("r").unwrap(), CobF2Leg::R);
+        assert_eq!(CobF2Leg::parse("P").unwrap(), CobF2Leg::P);
+        assert!(CobF2Leg::parse("x").is_err());
+    }
+
+    #[test]
+    fn single_leg_factorization_and_transpose_verify() {
+        // Rectangular L/R: M (3x3) = ALT (3x2) * CoB (2x3)
+        let alt_lr = vec![0b01u64, 0b10u64, 0b11u64];
+        let cob_lr = vec![0b011u64, 0b110u64];
+        let m_lr = matmul_f2_u64(&alt_lr, &cob_lr, 2);
+        verify_cob_factorization_f2(&alt_lr, 2, &cob_lr, 3, &m_lr, false).unwrap();
+
+        // Corrupt a bit -> must fail exact verification.
+        let mut bad_alt = alt_lr.clone();
+        bad_alt[2] ^= 1;
+        assert!(verify_cob_factorization_f2(&bad_alt, 2, &cob_lr, 3, &m_lr, false).is_err());
+
+        // P leg: P = (M^T) = (ALT_Pt * CoB_Pt)^T = CoB_P * ALT_P
+        let alt_pt = alt_lr;
+        let cob_pt = cob_lr;
+        let pt = matmul_f2_u64(&alt_pt, &cob_pt, 2);
+        let p_orig = transpose_f2_u64(&pt, 3);
+        let alt_p = transpose_f2_u64(&alt_pt, 2); // 2x3
+        let cob_p = transpose_f2_u64(&cob_pt, 3); // 3x2
+        verify_cob_factorization_f2(&alt_p, 3, &cob_p, 2, &p_orig, true).unwrap();
+
+        let mut bad_cob_p = cob_p;
+        bad_cob_p[0] ^= 1;
+        assert!(verify_cob_factorization_f2(&alt_p, 3, &bad_cob_p, 2, &p_orig, true).is_err());
+    }
+
+    #[test]
+    fn alt_hash_order_invariant_and_topk_dedup_ranking() {
+        let h1 = alt_row_set_hash_u64(&[0b101, 0b011, 0b110]);
+        let h2 = alt_row_set_hash_u64(&[0b110, 0b101, 0b011]);
+        let h3 = alt_row_set_hash_u64(&[0b111, 0b011, 0b110]);
+        assert_eq!(h1, h2);
+        assert_ne!(h1, h3);
+
+        let mk = |h: u64, alt_ops: usize, cob_ops: usize| TopKLegEntry {
+            alt_hash: h,
+            alt_ops,
+            cob_ops,
+            alt_cols: 16,
+            alt_rows: vec![],
+            alt_slp: String::new(),
+            cob_cols: 16,
+            cob_rows: vec![],
+            cob_slp: String::new(),
+        };
+        let mut pool = Vec::new();
+        assert!(insert_top_k(&mut pool, mk(10, 40, 15), 2));
+        assert!(insert_top_k(&mut pool, mk(20, 39, 20), 2));
+        // Duplicate hash with worse cob_ops -> ignored.
+        assert!(!insert_top_k(&mut pool, mk(20, 39, 25), 2));
+        // Duplicate hash with better cob_ops -> replaces existing.
+        assert!(insert_top_k(&mut pool, mk(20, 39, 12), 2));
+        // New distinct basis beating rank-2 entry -> evicts (40, 15).
+        assert!(insert_top_k(&mut pool, mk(30, 39, 14), 2));
+        // Worse distinct basis -> rejected.
+        assert!(!insert_top_k(&mut pool, mk(40, 42, 10), 2));
+
+        assert_eq!(pool.len(), 2);
+        assert_eq!((pool[0].alt_hash, pool[0].alt_ops, pool[0].cob_ops), (20, 39, 12));
+        assert_eq!((pool[1].alt_hash, pool[1].alt_ops, pool[1].cob_ops), (30, 39, 14));
+    }
 }

@@ -6,7 +6,8 @@ use recta_core::algebra::{RingKind, exact_leading_constant};
 use recta_core::backend::{BackendKind, CpuBackend, KernelBounds, SearchBackend};
 use recta_core::circuit::Circuit;
 use recta_core::cob_f2::{
-    CobF2Config, dims_from_cols, load_triple, run_cob_exact_f2, run_cob_f2, run_cob_iso_f2,
+    CobF2Config, CobF2Leg, dims_from_cols, load_triple, run_cob_exact_f2, run_cob_f2,
+    run_cob_iso_f2,
 };
 use recta_core::cob_q::{CobQConfig, run_cob_exact_zt, run_cob_q};
 use recta_core::format::{
@@ -135,6 +136,14 @@ enum Command {
         /// Alternative-basis dimension `d`.
         #[arg(long)]
         d: usize,
+
+        /// Restrict `F_2` CoB search to a single leg (`all`, `l`, `r`, or `p`).
+        #[arg(long, default_value = "all")]
+        leg: String,
+
+        /// Keep the N best distinct `(ALT, CoB)` factorizations (single-leg `--out-prefix`).
+        #[arg(long, default_value_t = 1)]
+        top_k: usize,
 
         /// Transpose input matrix before `Z`/`Z[1/2]` CoB search.
         #[arg(long)]
@@ -777,6 +786,8 @@ fn main() -> Result<()> {
             matrix,
             ring,
             d,
+            leg,
+            top_k,
             transpose,
             cob_init,
             fixed_cob,
@@ -795,19 +806,31 @@ fn main() -> Result<()> {
             let stop = AtomicBool::new(false);
             if ring_kind == RingKind::F2 {
                 let pfx = prefix.context("F2 cob requires --prefix")?;
+                let leg_kind = CobF2Leg::parse(&leg)?;
                 let (l, _, _) = load_triple(&pfx)?;
                 let rank = l.rows;
-                let floor_core = 4 * rank.saturating_sub(d);
+                let floor_core = match leg_kind {
+                    CobF2Leg::All => 4 * rank.saturating_sub(d),
+                    CobF2Leg::P => 2 * rank.saturating_sub(d),
+                    CobF2Leg::L | CobF2Leg::R => rank.saturating_sub(d),
+                };
                 let src = pfx.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "scheme".into());
+                let vis_title = if leg_kind == CobF2Leg::All {
+                    format!("4x4:{rank} F2 CoB d={d} · {src}")
+                } else {
+                    format!("4x4:{rank} F2 CoB d={d} leg={} · {src}", leg_kind.label())
+                };
                 let mut sink = open_sink(
                     cli.no_telemetry,
                     cli.visualis_spool.as_deref(),
                     cli.experiment_id.as_deref(),
-                    |eid| cob_f2_definition(eid, &format!("4x4:{rank} F2 CoB d={d} · {src}"), d, rank, floor_core, &src),
+                    |eid| cob_f2_definition(eid, &vis_title, d, rank, floor_core, &src),
                 )?;
                 let cfg = CobF2Config {
                     prefix: pfx,
                     d,
+                    leg: leg_kind,
+                    top_k: top_k.max(1),
                     restarts,
                     swaps,
                     bp_runs,
@@ -839,13 +862,26 @@ fn main() -> Result<()> {
                         bases_evaluated: p.bases_evaluated,
                     });
                 })?;
-                println!(
-                    "COB-F2 d={d} CORE={} (L={} R={} P={}) C={}/{} ({:.6}) COB={} (L={} R={} P={}) ONE_SHOT={} evals={} t={:.2}s VERIFIED",
-                    summary.core_total(), summary.core_l, summary.core_r, summary.core_p,
-                    summary.c_num, summary.c_den, summary.c_val,
-                    summary.cob_total(), summary.cob_l, summary.cob_r, summary.cob_p,
-                    summary.one_shot(), summary.bases_evaluated, summary.elapsed_s
-                );
+                if leg_kind == CobF2Leg::All {
+                    println!(
+                        "COB-F2 d={d} CORE={} (L={} R={} P={}) C={}/{} ({:.6}) COB={} (L={} R={} P={}) ONE_SHOT={} evals={} t={:.2}s VERIFIED",
+                        summary.core_total(), summary.core_l, summary.core_r, summary.core_p,
+                        summary.c_num, summary.c_den, summary.c_val,
+                        summary.cob_total(), summary.cob_l, summary.cob_r, summary.cob_p,
+                        summary.one_shot(), summary.bases_evaluated, summary.elapsed_s
+                    );
+                } else {
+                    println!(
+                        "COB-F2-LEG {} d={d} ALT={} CoB={} ONE_SHOT={} top_k={} evals={} t={:.2}s VERIFIED",
+                        leg_kind.label(),
+                        summary.core_total(),
+                        summary.cob_total(),
+                        summary.one_shot(),
+                        top_k.max(1),
+                        summary.bases_evaluated,
+                        summary.elapsed_s
+                    );
+                }
                 if summary.interrupted {
                     std::process::exit(75);
                 }
@@ -1759,7 +1795,8 @@ fn run_bench(
         let stop = AtomicBool::new(false);
         for _ in 0..repeats {
             let cfg = CobF2Config {
-                prefix: pfx.clone(), d: 16, restarts: 64, swaps: 200, bp_runs: 16,
+                prefix: pfx.clone(), d: 16, leg: CobF2Leg::All, top_k: 1,
+                restarts: 64, swaps: 200, bp_runs: 16,
                 threads, seed: 42, time_budget_s: 0.0, telemetry_interval_s: 30.0,
                 out_prefix: None, pin,
             };
