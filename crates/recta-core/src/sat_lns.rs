@@ -2230,6 +2230,9 @@ pub struct SatLnsConfig {
     /// Per-window SAT solver threads (for `--backend nodus`, runs `threads / sat_threads`
     /// concurrent windows with `sat_threads`-thread `nodus::PortfolioSolver` on `NeedSat` windows).
     pub sat_threads: usize,
+    /// Optional cap on remaining helpers (`rem_k - |T|`) before calling the SAT backend.
+    /// When `Some(cap)` and a `NeedSat` window has `rem_k - |T| > cap`, skip solving it immediately.
+    pub max_helpers: Option<usize>,
     pub solver_bin: PathBuf,
     pub tmp_dir: PathBuf,
     pub dump_cnfs: Option<PathBuf>,
@@ -2573,7 +2576,17 @@ where
                                     (pool_vecs, rem_targets, rem_q, peeled, old_to_pool)
                                 }
                             };
-                        let h_bucket = rem_q.saturating_sub(rem_targets.len()).min(4);
+                        let n_helpers = rem_q.saturating_sub(rem_targets.len());
+                        let h_bucket = n_helpers.min(4);
+                        if let Some(cap) = cfg.max_helpers
+                            && n_helpers > cap
+                        {
+                            done_cnt.fetch_add(1, Ordering::Relaxed);
+                            to_cnt.fetch_add(1, Ordering::Relaxed);
+                            to_by_q[w.q_rem].fetch_add(1, Ordering::Relaxed);
+                            to_by_h[h_bucket].fetch_add(1, Ordering::Relaxed);
+                            continue;
+                        }
                         let mut backend = make_backend(passes_run - 1, idx);
                         let enc = match encode_pool_f2_with_opts(
                             &mut backend,
@@ -3030,6 +3043,7 @@ mod tests {
             timeout_ms: 5000,
             threads: 1,
             sat_threads: 1,
+            max_helpers: None,
             solver_bin: PathBuf::new(),
             tmp_dir: std::env::temp_dir(),
             dump_cnfs: None,
@@ -4049,6 +4063,7 @@ mod tests {
             timeout_ms: 5000,
             threads: 4,
             sat_threads,
+            max_helpers: None,
             solver_bin: PathBuf::new(),
             tmp_dir: std::env::temp_dir(),
             dump_cnfs: None,
@@ -4319,5 +4334,39 @@ mod tests {
         }
         assert!(n_sat >= 20 && n_unsat >= 5, "weak 3-helper fuzz mix: sat={n_sat} unsat={n_unsat} slack={n_slack}");
         eprintln!("three_helper_fuzz: sat={n_sat} unsat={n_unsat} slack={n_slack}");
+    }
+
+    #[test]
+    fn max_helpers_skips_h4_without_timeout_wait() {
+        // Optimal 6-gate chain computing popcount-7 vector (i0^i1^i2^i3^i4^i5^i6).
+        // With target_q=5, destroying t0 kills the whole chain -> kept=0, q_rem=5, t_rem=1 -> h=4 (h4+).
+        let mat = SmsMatrix::from_f2_rows(7, &[0b111_1111]);
+        let slp = "t0:=i0+i1;\nt1:=t0+i2;\nt2:=t1+i3;\nt3:=t2+i4;\nt4:=t3+i5;\no0:=t4+i6;\n";
+        verify_slp_text(slp, &mat, RingKind::F2).unwrap();
+
+        let cfg = SatLnsConfig {
+            sat_backend: SatBackendKind::Nodus,
+            transpose: false,
+            grind: false,
+            target_q: Some(5),
+            min_q_rem: 5,
+            max_q_rem: 5,
+            max_windows: 16,
+            timeout_ms: 5000,
+            threads: 1,
+            sat_threads: 1,
+            max_helpers: Some(3),
+            solver_bin: PathBuf::new(),
+            tmp_dir: std::env::temp_dir(),
+            dump_cnfs: None,
+            telemetry_interval_s: 30.0,
+        };
+        let stop = AtomicBool::new(false);
+        let t0 = Instant::now();
+        let s = run_sat_lns_f2(&mat, slp, &cfg, &stop, |_| {}).unwrap();
+        assert!(t0.elapsed() < Duration::from_millis(500), "expected immediate skip on h4+, took {:?}", t0.elapsed());
+        assert_eq!(s.timeout, 1);
+        assert_eq!(s.unsat, 0);
+        assert!(s.per_helpers.iter().any(|b| b.label() == "h4+" && b.timeout == 1));
     }
 }

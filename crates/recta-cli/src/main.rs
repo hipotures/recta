@@ -422,6 +422,10 @@ enum Command {
         #[arg(long, default_value_t = 1)]
         sat_threads: usize,
 
+        /// Skip calling the SAT solver on `NeedSat` windows with more than N helpers (`rem_k - |T| > N`).
+        #[arg(long)]
+        max_helpers: Option<usize>,
+
         /// Path to external DIMACS solver binary (defaults to `kissat` in `PATH`).
         #[arg(long)]
         solver: Option<PathBuf>,
@@ -1420,6 +1424,7 @@ fn main() -> Result<()> {
             max_windows,
             timeout_s,
             sat_threads,
+            max_helpers,
             solver,
             dump_cnfs,
             tmp_dir,
@@ -1480,6 +1485,7 @@ fn main() -> Result<()> {
                     timeout_s.saturating_mul(1000).max(1),
                     cli.threads,
                     sat_threads,
+                    max_helpers,
                     &solver_bin,
                     &tmp_dir,
                     cli.telemetry_interval_s,
@@ -1521,6 +1527,7 @@ fn main() -> Result<()> {
                     timeout_s.saturating_mul(1000).max(1),
                     cli.threads,
                     sat_threads,
+                    max_helpers,
                     &solver_bin,
                     &tmp_dir,
                     cli.telemetry_interval_s,
@@ -1570,6 +1577,7 @@ fn main() -> Result<()> {
                     timeout_ms: timeout_s.saturating_mul(1000).max(1),
                     threads: cli.threads,
                     sat_threads,
+                    max_helpers,
                     solver_bin,
                     tmp_dir,
                     dump_cnfs: dump_cnfs.clone(),
@@ -1868,6 +1876,7 @@ fn run_sat_lns_candidates(
     timeout_ms: u64,
     threads: usize,
     sat_threads: usize,
+    max_helpers: Option<usize>,
     solver_bin: &Path,
     tmp_dir: &Path,
     telemetry_interval_s: f64,
@@ -1918,6 +1927,7 @@ fn run_sat_lns_candidates(
             timeout_ms,
             threads,
             sat_threads,
+            max_helpers,
             solver_bin: solver_bin.to_path_buf(),
             tmp_dir: tmp_dir.to_path_buf(),
             dump_cnfs: None,
@@ -2039,6 +2049,7 @@ fn run_sat_lns_bundle(
     timeout_ms: u64,
     threads: usize,
     sat_threads: usize,
+    max_helpers: Option<usize>,
     solver_bin: &Path,
     tmp_dir: &Path,
     telemetry_interval_s: f64,
@@ -2078,6 +2089,7 @@ fn run_sat_lns_bundle(
             timeout_ms,
             threads,
             sat_threads,
+            max_helpers,
             solver_bin: solver_bin.to_path_buf(),
             tmp_dir: tmp_dir.to_path_buf(),
             dump_cnfs: None,
