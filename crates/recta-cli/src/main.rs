@@ -30,12 +30,13 @@ use recta_core::topology::{CpuTopology, PinMode};
 use recta_telemetry::{
     CobF2Sample, CobQSample, FlipHuntRow, FlipHuntSample, NoopSink, OptSample, RankLnsRow,
     RankLnsSample, SatLnsQRemBucket, SatLnsSample, SubcommandSample, TelemetrySink, VisualisSink,
-    a2_stop_requested, cob_f2_definition, cob_q_definition, configured_spool,
+    a2_stop_requested, apply_session, cob_f2_definition, cob_q_definition, configured_spool,
     flip_hunt_definition, fresh_uuid_hex, opt_definition, rank_lns_definition,
     register_a2_experiment, sat_lns_definition, subcommand_definition,
 };
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
@@ -69,6 +70,14 @@ struct Cli {
     /// Explicit Visualis experiment ID.
     #[arg(long, global = true)]
     experiment_id: Option<String>,
+
+    /// Explicit Visualis session ID (env fallback: RECTA_VISUALIS_SESSION, VISUALIS_SESSION, A2_SESSION).
+    #[arg(long, global = true)]
+    visualis_session: Option<String>,
+
+    /// Optional Visualis session title (env fallback: VISUALIS_SESSION_TITLE).
+    #[arg(long, global = true)]
+    visualis_session_title: Option<String>,
 
     /// Telemetry emission cadence in seconds.
     #[arg(long, global = true, default_value_t = 30.0)]
@@ -611,6 +620,8 @@ enum Command {
     },
 }
 
+static CLI_SESSION_OPTS: OnceLock<(Option<String>, Option<String>)> = OnceLock::new();
+
 fn open_sink(
     no_telemetry: bool,
     explicit_spool: Option<&Path>,
@@ -627,15 +638,31 @@ fn open_sink(
     let eid = exp_id
         .map(str::to_string)
         .unwrap_or_else(|| format!("recta-{}", &fresh_uuid_hex()[..12]));
-    let def = def_fn(&eid);
+    let mut def = def_fn(&eid);
+    let (sess_id, sess_title) = CLI_SESSION_OPTS
+        .get()
+        .map(|(id, title)| (id.as_deref(), title.as_deref()))
+        .unwrap_or((None, None));
+    let active_session = apply_session(&mut def, sess_id, sess_title, "recta", "recta")?;
     let sink = VisualisSink::open(&spool, def)?;
     let _ = register_a2_experiment(&eid);
-    println!("[VISUALIS] spool={} experiment_id={eid}", spool.display());
+    if let Some(sid) = active_session {
+        println!(
+            "[VISUALIS] spool={} experiment_id={eid} session={sid}",
+            spool.display()
+        );
+    } else {
+        println!("[VISUALIS] spool={} experiment_id={eid}", spool.display());
+    }
     Ok(Box::new(sink))
 }
 
 fn main() -> Result<()> {
     let cli = Cli::parse();
+    let _ = CLI_SESSION_OPTS.set((
+        cli.visualis_session.clone(),
+        cli.visualis_session_title.clone(),
+    ));
     let backend_lower = cli.backend.trim().to_ascii_lowercase();
     let (req_backend, sat_backend_override) =
         if matches!(cli.cmd, Command::SatLns { .. }) && matches!(backend_lower.as_str(), "nodus" | "kissat") {
@@ -2272,8 +2299,8 @@ fn main() -> Result<()> {
             }
             for (i, c) in sum.candidates.iter().take(15).enumerate() {
                 println!(
-                    "  new{i:03} rank={} est_core={} bp={:?} uniq={:?} (sum={}) nnz={} pairs={} from_m={} src={}",
-                    c.rank, c.est_core, c.bp_split, c.unique_counts, c.uniq_sum, c.nnz, c.pairs, c.from_m, c.label
+                    "  new{i:03} rank={} est_core={} bp={:?} uniq={:?} (sum={}) deps3={:?} same_multiset={} nnz={} pairs={} from_m={} src={}",
+                    c.rank, c.est_core, c.bp_split, c.unique_counts, c.uniq_sum, c.deps3, c.same_multiset_as_seed, c.nnz, c.pairs, c.from_m, c.label
                 );
             }
             if let Some(od) = out_dir {

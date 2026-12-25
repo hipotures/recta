@@ -109,6 +109,12 @@ fn env_nonempty(key: &str) -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
+fn env_session_id() -> Option<String> {
+    env_nonempty("RECTA_VISUALIS_SESSION")
+        .or_else(|| env_nonempty("VISUALIS_SESSION"))
+        .or_else(|| env_nonempty("A2_SESSION"))
+}
+
 fn resolve_title(default_title: &str) -> String {
     env_nonempty("VISUALIS_TITLE").unwrap_or_else(|| default_title.to_owned())
 }
@@ -119,7 +125,7 @@ fn attach_session(
     default_group_id: &str,
     default_group_title: &str,
 ) {
-    if let Some(sess) = env_nonempty("A2_SESSION")
+    if let Some(sess) = env_session_id()
         && valid_id(&sess)
     {
         def["session"] = json!({
@@ -129,6 +135,58 @@ fn attach_session(
             "group_title": env_nonempty("VISUALIS_GROUP_TITLE").unwrap_or_else(|| default_group_title.to_owned())
         });
     }
+}
+
+/// Apply an explicit Visualis v1 session (or env fallback) onto a definition JSON.
+///
+/// Precedence for session ID: explicit `session_id` -> `RECTA_VISUALIS_SESSION`
+/// -> `VISUALIS_SESSION` -> `A2_SESSION`. Returns the resolved session ID if attached.
+pub fn apply_session(
+    def: &mut Value,
+    session_id: Option<&str>,
+    session_title: Option<&str>,
+    fallback_group_id: &str,
+    fallback_group_title: &str,
+) -> Result<Option<String>> {
+    let resolved_id = match session_id.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(s) => {
+            if !valid_id(s) {
+                bail!("invalid Visualis session ID '{s}' (must match ^[A-Za-z0-9_-]{{1,80}}$)");
+            }
+            Some(s.to_owned())
+        }
+        None => env_session_id().filter(|s| valid_id(s)),
+    };
+    let Some(sid) = resolved_id else {
+        return Ok(None);
+    };
+    let existing = def.get("session").and_then(|v| v.as_object());
+    let title = session_title
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .or_else(|| env_nonempty("VISUALIS_SESSION_TITLE"))
+        .or_else(|| existing.and_then(|m| m.get("title")).and_then(|v| v.as_str()).map(str::to_owned))
+        .or_else(|| def.get("title").and_then(|v| v.as_str()).map(str::to_owned))
+        .unwrap_or_else(|| sid.clone());
+    let group_id = env_nonempty("VISUALIS_GROUP_ID")
+        .or_else(|| existing.and_then(|m| m.get("group_id")).and_then(|v| v.as_str()).map(str::to_owned))
+        .filter(|s| valid_id(s))
+        .unwrap_or_else(|| fallback_group_id.to_owned());
+    let group_title = env_nonempty("VISUALIS_GROUP_TITLE")
+        .or_else(|| existing.and_then(|m| m.get("group_title")).and_then(|v| v.as_str()).map(str::to_owned))
+        .unwrap_or_else(|| fallback_group_title.to_owned());
+    let mut obj = json!({
+        "id": sid,
+        "title": title.chars().take(256).collect::<String>(),
+        "group_id": group_id,
+        "group_title": group_title.chars().take(256).collect::<String>(),
+    });
+    if let Some(pt) = existing.and_then(|m| m.get("planned_trials")) {
+        obj["planned_trials"] = pt.clone();
+    }
+    def["session"] = obj;
+    Ok(Some(sid))
 }
 
 fn summary_dataset_defs() -> (Value, Value) {

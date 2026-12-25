@@ -365,3 +365,89 @@ shape=4x4x4
     let _ = fs::remove_dir_all(&spool_rl_off);
     let _ = fs::remove_dir_all(&work);
 }
+
+#[test]
+fn visualis_session_groups_experiments_and_validates_layout() {
+    let work = fresh_temp_dir("sess-work");
+    let spool = fresh_temp_dir("sess-spool");
+    let sid = "recta_test_session_01";
+    let stitle = "Recta Multi-Command Session";
+
+    let sms = work.join("m.sms");
+    fs::write(
+        &sms,
+        "2 4 M\n1 1 1\n1 2 1\n1 3 1\n2 1 1\n2 2 1\n2 4 1\n0 0 0\n",
+    )
+    .unwrap();
+
+    let exp1 = "sess-exp-opt";
+    run_ok(&[
+        "opt",
+        sms.to_str().unwrap(),
+        "--ring",
+        "f2",
+        "--trials",
+        "4",
+        "--visualis-spool",
+        spool.to_str().unwrap(),
+        "--experiment-id",
+        exp1,
+        "--visualis-session",
+        sid,
+        "--visualis-session-title",
+        stitle,
+    ]);
+    let exp2 = "sess-exp-verify";
+    let slp = work.join("m.slp");
+    fs::write(&slp, "t0:=i0+i1;\no0:=t0+i2;\no1:=t0+i3;\n").unwrap();
+    run_ok(&[
+        "verify",
+        sms.to_str().unwrap(),
+        slp.to_str().unwrap(),
+        "--ring",
+        "f2",
+        "--visualis-spool",
+        spool.to_str().unwrap(),
+        "--experiment-id",
+        exp2,
+        "--visualis-session",
+        sid,
+        "--visualis-session-title",
+        stitle,
+    ]);
+
+    for exp_id in [exp1, exp2] {
+        assert_valid_spool(&spool, exp_id);
+        let def_path = spool.join(exp_id).join("definitions/00000001.json");
+        let def: Value = serde_json::from_slice(&fs::read(&def_path).unwrap()).unwrap();
+        assert_eq!(def["session"]["id"].as_str(), Some(sid));
+        assert_eq!(def["session"]["title"].as_str(), Some(stitle));
+        assert!(def["session"]["group_id"].as_str().is_some_and(|s| !s.is_empty()));
+        assert!(def["session"]["group_title"].as_str().is_some_and(|s| !s.is_empty()));
+
+        if let Some(home) = std::env::var_os("HOME") {
+            let vis = PathBuf::from(home).join(".local/bin/visualis");
+            if vis.is_file() {
+                let exp_dir = spool.join(exp_id);
+                let mut files = vec![def_path];
+                for e in fs::read_dir(exp_dir.join("pending")).unwrap() {
+                    files.push(e.unwrap().path());
+                }
+                let out = Command::new(&vis)
+                    .arg("validate")
+                    .arg("--check-layout")
+                    .args(&files)
+                    .output()
+                    .unwrap();
+                assert!(
+                    out.status.success(),
+                    "visualis validate --check-layout failed for session exp {exp_id}:\nstdout:\n{}\nstderr:\n{}",
+                    String::from_utf8_lossy(&out.stdout),
+                    String::from_utf8_lossy(&out.stderr),
+                );
+            }
+        }
+    }
+    let _ = fs::remove_dir_all(&spool);
+    let _ = fs::remove_dir_all(&work);
+}

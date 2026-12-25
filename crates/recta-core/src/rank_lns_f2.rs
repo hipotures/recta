@@ -1820,6 +1820,27 @@ fn eval_bp_3leg(terms: &[(u16, u16, u16)], runs: usize, rng: &mut Rng, sc: &mut 
 }
 
 #[inline]
+fn canonical_sorted_triples(terms: &[(u16, u16, u16)]) -> Vec<(u16, u16, u16)> {
+    let mut v = terms.to_vec();
+    v.sort_unstable();
+    v
+}
+
+#[inline]
+fn scheme_deps3(terms: &[(u16, u16, u16)]) -> [usize; 3] {
+    let mut out = [0usize; 3];
+    let mut buf = Vec::with_capacity(terms.len());
+    for leg in 0..3 {
+        buf.clear();
+        for &t in terms {
+            buf.push(get_leg(t, leg));
+        }
+        out[leg] = crate::catalog_f2::count_deps3_u16(&buf);
+    }
+    out
+}
+
+#[inline]
 fn scheme_gl_sig(terms: &[(u16, u16, u16)]) -> ([usize; 3], usize, u64) {
     let mut u = [0usize; 3];
     let mut hs = [0u64; 3];
@@ -1896,6 +1917,8 @@ pub struct RankLnsCandidate {
     pub bp_split: [usize; 3],
     pub unique_counts: [usize; 3],
     pub uniq_sum: usize,
+    pub deps3: [usize; 3],
+    pub same_multiset_as_seed: bool,
     pub nnz: usize,
     pub pairs: usize,
     pub from_m: usize,
@@ -1977,7 +2000,8 @@ pub fn run_rank_lns_f2<P: FnMut(&RankLnsProgress) + Send>(
     let t0 = Instant::now();
 
     let mut work: Vec<WorkItem> = Vec::new();
-    let mut seed_sigs: HashSet<([usize; 3], usize, u64)> = HashSet::new();
+    let mut seed_gl_sigs: HashSet<([usize; 3], usize, u64)> = HashSet::new();
+    let mut seed_triples: HashSet<Vec<(u16, u16, u16)>> = HashSet::new();
     let mut min_rank_seen = usize::MAX;
     let mut spectrum = BTreeMap::new();
 
@@ -1986,7 +2010,8 @@ pub fn run_rank_lns_f2<P: FnMut(&RankLnsProgress) + Send>(
         for (si, (_name, sch)) in cfg.seeds.iter().enumerate() {
             sch.verify_brent()?;
             min_rank_seen = min_rank_seen.min(sch.rank());
-            seed_sigs.insert(scheme_gl_sig(&sch.terms));
+            seed_gl_sigs.insert(scheme_gl_sig(&sch.terms));
+            seed_triples.insert(canonical_sorted_triples(&sch.terms));
             let mined = mine_kruskal_subsets(
                 sch,
                 si,
@@ -2010,7 +2035,8 @@ pub fn run_rank_lns_f2<P: FnMut(&RankLnsProgress) + Send>(
         for (si, (_name, sch)) in cfg.seeds.iter().enumerate() {
             sch.verify_brent()?;
             min_rank_seen = min_rank_seen.min(sch.rank());
-            seed_sigs.insert(scheme_gl_sig(&sch.terms));
+            seed_gl_sigs.insert(scheme_gl_sig(&sch.terms));
+            seed_triples.insert(canonical_sorted_triples(&sch.terms));
             let mined = mine_pinned_subsets(
                 sch,
                 si,
@@ -2054,7 +2080,8 @@ pub fn run_rank_lns_f2<P: FnMut(&RankLnsProgress) + Send>(
     let to_cnt = AtomicUsize::new(0);
     let pairs_cnt = AtomicUsize::new(0);
     let min_rank_atom = AtomicUsize::new(min_rank_seen);
-    let found_sigs: Mutex<HashSet<([usize; 3], usize, u64)>> = Mutex::new(seed_sigs);
+    let found_triples: Mutex<HashSet<Vec<(u16, u16, u16)>>> = Mutex::new(seed_triples);
+    let seed_gl_ref = &seed_gl_sigs;
     let found_cands: Mutex<Vec<RankLnsCandidate>> = Mutex::new(Vec::new());
     let bucket_map: Mutex<BTreeMap<(String, String, usize, usize), (usize, usize, usize, f64, f64)>> =
         Mutex::new(BTreeMap::new());
@@ -2112,7 +2139,7 @@ pub fn run_rank_lns_f2<P: FnMut(&RankLnsProgress) + Send>(
             let to = &to_cnt;
             let pa = &pairs_cnt;
             let mr = &min_rank_atom;
-            let fs_m = &found_sigs;
+            let fs_m = &found_triples;
             let fc_m = &found_cands;
             let bm_m = &bucket_map;
             handles.push(scope.spawn(move || {
@@ -2215,12 +2242,15 @@ pub fn run_rank_lns_f2<P: FnMut(&RankLnsProgress) + Send>(
                                     }
                                 }
                                 let sig = scheme_gl_sig(&cand.terms);
+                                let canon = canonical_sorted_triples(&cand.terms);
                                 {
                                     let mut sg = fs_m.lock().unwrap();
-                                    if !sg.insert(sig) {
+                                    if !sg.insert(canon) {
                                         continue;
                                     }
                                 }
+                                let same_multiset_as_seed = seed_gl_ref.contains(&sig);
+                                let deps3 = scheme_deps3(&cand.terms);
                                 let crank = cand.rank();
                                 mr.fetch_min(crank, Ordering::Relaxed);
                                 let (bp_split, est_core) = eval_bp_3leg(&cand.terms, cfg.bp_runs, &mut rng, &mut sc);
@@ -2237,6 +2267,8 @@ pub fn run_rank_lns_f2<P: FnMut(&RankLnsProgress) + Send>(
                                     bp_split,
                                     unique_counts: uniq,
                                     uniq_sum: usum,
+                                    deps3,
+                                    same_multiset_as_seed,
                                     nnz,
                                     pairs: pcnt,
                                     from_m,
@@ -2287,8 +2319,8 @@ pub fn run_rank_lns_f2<P: FnMut(&RankLnsProgress) + Send>(
             write_atomic_text(&od.join(format!("new{i:03}.scheme.txt")), &txt)?;
             let _ = writeln!(
                 manifest,
-                "new{i:03} rank={} est_core={} bp={:?} uniq={:?} (sum={}) nnz={} pairs={} from_m={} src={}",
-                c.rank, c.est_core, c.bp_split, c.unique_counts, c.uniq_sum, c.nnz, c.pairs, c.from_m, c.label
+                "new{i:03} rank={} est_core={} bp={:?} uniq={:?} (sum={}) deps3={:?} same_multiset={} nnz={} pairs={} from_m={} src={}",
+                c.rank, c.est_core, c.bp_split, c.unique_counts, c.uniq_sum, c.deps3, c.same_multiset_as_seed, c.nnz, c.pairs, c.from_m, c.label
             );
         }
         write_atomic_text(&od.join("manifest.txt"), &manifest)?;
