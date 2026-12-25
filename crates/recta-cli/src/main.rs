@@ -5,6 +5,7 @@ use clap::{Parser, Subcommand};
 use recta_core::algebra::{RingKind, exact_leading_constant};
 use recta_core::backend::{BackendKind, CpuBackend, KernelBounds, SearchBackend};
 use recta_core::bundle::{parse_dims_triple, verify_bundle};
+use recta_core::catalog_f2::{CatalogScanConfig, scan_catalog_npy};
 use recta_core::circuit::Circuit;
 use recta_core::flip_f2::{F2Scheme4x4, FlipHuntConfig, run_flip_hunt_with_progress};
 use recta_core::rank_lns_f2::{
@@ -570,6 +571,41 @@ enum Command {
         spectrum_only: bool,
 
         /// Optional output directory for unique new `.scheme.txt` and `.sms` triples.
+        #[arg(long)]
+        out_dir: Option<PathBuf>,
+    },
+
+    /// Scan a NumPy `.npy` catalog of `4x4x4` `F_2` factorizations by `GL(16, F_2)` invariants.
+    CatalogScan {
+        /// Path to the `.npy` file (e.g. extracted `factorizations.npy` or `4,4,4.npy`).
+        #[arg(long)]
+        input: PathBuf,
+
+        /// Total number of diverse top-K schemes to export.
+        #[arg(long, default_value_t = 60)]
+        top_k: usize,
+
+        /// Bucket cap: highest `sum(deps3)`.
+        #[arg(long, default_value_t = 25)]
+        bucket_deps3: usize,
+
+        /// Bucket cap: highest `min(deps3)`, then `sum(deps3)`.
+        #[arg(long, default_value_t = 15)]
+        bucket_balanced: usize,
+
+        /// Bucket cap: lowest `sum(unique_rows)` (highest duplicate pairs).
+        #[arg(long, default_value_t = 10)]
+        bucket_low_uniq: usize,
+
+        /// Bucket cap: lowest quick RREF-normalized BP gate sum.
+        #[arg(long, default_value_t = 10)]
+        bucket_rref_bp: usize,
+
+        /// Compute quick RREF-normalized BP across the entire catalog (not just selected).
+        #[arg(long)]
+        rref_bp_all: bool,
+
+        /// Optional output directory for exported `.sms` triples, `.scheme.txt`, and `manifest.txt`.
         #[arg(long)]
         out_dir: Option<PathBuf>,
     },
@@ -2243,6 +2279,112 @@ fn main() -> Result<()> {
             if let Some(od) = out_dir {
                 println!("  wrote {} new schemes to {}", sum.candidates.len(), od.display());
             }
+        }
+
+        Command::CatalogScan {
+            input,
+            top_k,
+            bucket_deps3,
+            bucket_balanced,
+            bucket_low_uniq,
+            bucket_rref_bp,
+            rref_bp_all,
+            out_dir,
+        } => {
+            let mut sink = open_sink(
+                cli.no_telemetry,
+                cli.visualis_spool.as_deref(),
+                cli.experiment_id.as_deref(),
+                |eid| {
+                    subcommand_definition(
+                        eid,
+                        &format!("catalog-scan F2 · {}", input.display()),
+                        "catalog-scan",
+                        "Max sum(deps3)",
+                        "Verified",
+                        &input.display().to_string(),
+                    )
+                },
+            )?;
+            let cfg = CatalogScanConfig {
+                top_k,
+                bucket_deps3,
+                bucket_balanced,
+                bucket_low_uniq,
+                bucket_rref_bp,
+                threads: cli.threads,
+                out_dir: out_dir.clone(),
+                compute_rref_bp_all: rref_bp_all,
+            };
+            let sum = match scan_catalog_npy(&input, &cfg) {
+                Ok(v) => v,
+                Err(e) => {
+                    sink.finish("failed");
+                    return Err(e);
+                }
+            };
+            let ori = sum.orientation.unwrap();
+            println!(
+                "CATALOG-SCAN shape={:?} raw_rank={} verified={}/{} failed={} ori=perm{:?}/tr{:?} t={:.2}s",
+                sum.input_shape,
+                sum.raw_rank,
+                sum.verified_schemes,
+                sum.total_schemes,
+                sum.failed_schemes,
+                ori.perm,
+                ori.tr,
+                sum.elapsed_s,
+            );
+            println!(
+                "  RANKS {:?}  deps3_sum=[{}..{}]  max_leg_deps3={}  min_uniq_sum={}  max_pairs_sum={}  schemes_with_pairs={}",
+                sum.rank_hist,
+                sum.min_sum_deps3,
+                sum.max_sum_deps3,
+                sum.max_leg_deps3,
+                sum.min_sum_uniq,
+                sum.max_sum_pairs,
+                sum.schemes_with_pairs,
+            );
+            for (i, e) in sum.selected.iter().take(20).enumerate() {
+                println!(
+                    "  cat{i:03} idx={:<5} r={} deps3={:?} (sum={} min={}) uniq={:?} (sum={}) pairs={:?} rref_bp={:?} ({}) nnz={} [{}]",
+                    e.orig_idx,
+                    e.rank,
+                    e.deps3,
+                    e.sum_deps3,
+                    e.min_deps3,
+                    e.uniq,
+                    e.sum_uniq,
+                    e.pairs,
+                    e.rref_bp,
+                    e.rref_bp_sum,
+                    e.nnz,
+                    e.reason,
+                );
+            }
+            if let Some(od) = out_dir {
+                println!("  wrote {} selected schemes to {}", sum.selected.len(), od.display());
+            }
+            sink.emit_subcommand(&SubcommandSample {
+                status: "completed",
+                elapsed_s: sum.elapsed_s,
+                subcommand: "catalog-scan",
+                phase: "verified".into(),
+                step_idx: 1,
+                steps_total: 1,
+                primary_label: "Max sum(deps3)",
+                primary_metric: sum.max_sum_deps3,
+                secondary_label: "Verified",
+                secondary_metric: sum.verified_schemes,
+                verified: sum.failed_schemes == 0,
+                metrics: vec![
+                    ("total".into(), sum.total_schemes),
+                    ("failed".into(), sum.failed_schemes),
+                    ("max_leg_deps3".into(), sum.max_leg_deps3),
+                    ("min_uniq_sum".into(), sum.min_sum_uniq),
+                    ("pairs_schemes".into(), sum.schemes_with_pairs),
+                ],
+            });
         }
     }
     Ok(())
