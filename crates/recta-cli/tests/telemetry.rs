@@ -156,3 +156,141 @@ fn all_instrumented_subcommands_emit_valid_visualis_and_respect_no_telemetry() {
 
     let _ = fs::remove_dir_all(&work);
 }
+
+#[test]
+fn flip_hunt_emits_valid_visualis_layout_and_respects_no_telemetry() {
+    let work = fresh_temp_dir("fliphunt");
+    let seed_path = work.join("r47.scheme.txt");
+    fs::write(
+        &seed_path,
+        "\
+# name=test_r47
+# rank=47
+# field=F2
+shape=4x4x4
+0: 2346 bbb8 2000
+1: a0f5 998 30f0
+2: 13fd 9999 b068
+3: 364 696a 2022
+4: af5 995 80c8
+5: 505 90c c0cc
+6: 504 f0c cecc
+7: 500 f48 cccc
+8: ff 999 b0f8
+9: 6306 b08 ceee
+10: a34e b888 a878
+11: 6305 908 c0ff
+12: 1045 3 20e0
+13: 6006 808 ce11
+14: 630a 4948 f0ff
+15: 44 333 a8e8
+16: 300 838 31e1
+17: 50a 948 c3cc
+18: 1bf5 9995 8088
+19: a3c6 b998 f0
+20: 88 a999 90
+21: 365 90a 20c2
+22: 93f5 9998 3000
+23: 36c 6948 3333
+24: eb0a 4448 4000
+25: 303 909 20f1
+26: a00a 888 3878
+27: af0a 448 c888
+28: 6b02 4848 5e11
+29: 366 928 33c3
+30: a0a 959 83c8
+31: 1405 c c088
+32: be4 6995 40
+33: 55 993 c0
+34: 404 c0c ce88
+35: b6c 6959 1351
+36: 808 5959 9099
+37: ab4e b448 8888
+38: 8008 8888 9000
+39: 66 939 13c1
+40: 100 f3f 8ac8
+41: 144 ff3 88c8
+42: 800 7848 9999
+43: f00 848 c788
+44: 5005 8 c000
+45: 6302 4b48 eeee
+46: 1375 999a e0
+",
+    )
+    .unwrap();
+    let seed_s = seed_path.to_str().unwrap();
+
+    let spool_on = fresh_temp_dir("fliphunt-on");
+    let exp_id = "test-fliphunt-on";
+    run_ok(&[
+        "flip-hunt",
+        "--seeds",
+        seed_s,
+        "--kick-plus",
+        "2",
+        "--kick-flips",
+        "12",
+        "--time-budget-s",
+        "0.6",
+        "--top-k",
+        "4",
+        "--bp-runs",
+        "1",
+        "--threads",
+        "2",
+        "--visualis-spool",
+        spool_on.to_str().unwrap(),
+        "--experiment-id",
+        exp_id,
+        "--telemetry-interval-s",
+        "0.25",
+    ]);
+    assert_valid_spool(&spool_on, exp_id);
+
+    if let Some(home) = std::env::var_os("HOME") {
+        let vis = PathBuf::from(home).join(".local/bin/visualis");
+        if vis.is_file() {
+            let exp_dir = spool_on.join(exp_id);
+            let mut files = vec![exp_dir.join("definitions/00000001.json")];
+            for e in fs::read_dir(exp_dir.join("pending")).unwrap() {
+                files.push(e.unwrap().path());
+            }
+            let out = Command::new(&vis)
+                .arg("validate")
+                .arg("--check-layout")
+                .args(&files)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "visualis validate --check-layout failed:\nstdout:\n{}\nstderr:\n{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr),
+            );
+        }
+    }
+    let _ = fs::remove_dir_all(&spool_on);
+
+    let spool_off = fresh_temp_dir("fliphunt-off");
+    run_ok(&[
+        "flip-hunt",
+        "--seeds",
+        seed_s,
+        "--kick-plus",
+        "2",
+        "--time-budget-s",
+        "0.2",
+        "--top-k",
+        "2",
+        "--bp-runs",
+        "1",
+        "--visualis-spool",
+        spool_off.to_str().unwrap(),
+        "--experiment-id",
+        "test-fliphunt-off",
+        "--no-telemetry",
+    ]);
+    assert_spool_empty(&spool_off);
+    let _ = fs::remove_dir_all(&spool_off);
+    let _ = fs::remove_dir_all(&work);
+}

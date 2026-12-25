@@ -357,6 +357,61 @@ fn apply_flip(terms: &mut [(u16, u16, u16)], i: usize, j: usize, leg: usize, var
     }
 }
 
+/// Apply `k_plus` consecutive Kauers–Moosbauer `plus` moves (`R -> R + K`) followed by
+/// `f_flips` mixing flips (without reducing) so a rigid `r47` scheme (`pairs == 0`) escapes
+/// its original point while staying close to the `r47` manifold (far from `Strassen^2`).
+pub fn kick_scheme_multi_plus(
+    base: &F2Scheme4x4,
+    k_plus: usize,
+    f_flips: usize,
+    rng: &mut Rng,
+) -> F2Scheme4x4 {
+    let mut terms = base.terms.clone();
+    let mut plus_hits: Vec<(usize, usize, usize)> = Vec::with_capacity(128);
+    let mut partner_buf: Vec<usize> = Vec::with_capacity(64);
+    for _ in 0..k_plus {
+        if terms.len() < 2 {
+            break;
+        }
+        let (a, b, mode) = pick_targeted_plus(&terms, rng, &mut plus_hits);
+        apply_plus_move(&mut terms, a, b, mode);
+    }
+    let mut applied = 0usize;
+    let mut attempts = 0usize;
+    while applied < f_flips && attempts < f_flips.saturating_mul(24).max(32) {
+        attempts += 1;
+        let r = terms.len();
+        let x = (rng.next_u64() as usize) % r;
+        let d = (rng.next_u64() as usize) % 3;
+        let key = match d {
+            0 => terms[x].0,
+            1 => terms[x].1,
+            _ => terms[x].2,
+        };
+        partner_buf.clear();
+        for (y, &(uy, vy, wy)) in terms.iter().enumerate() {
+            if y == x {
+                continue;
+            }
+            let yk = match d {
+                0 => uy,
+                1 => vy,
+                _ => wy,
+            };
+            if yk == key {
+                partner_buf.push(y);
+            }
+        }
+        if partner_buf.is_empty() {
+            continue;
+        }
+        let y = partner_buf[(rng.next_u64() as usize) % partner_buf.len()];
+        apply_flip(&mut terms, x, y, d, (rng.next_u64() & 1) != 0);
+        applied += 1;
+    }
+    F2Scheme4x4 { terms }
+}
+
 /// Standard naive 4x4x4 matrix multiplication scheme (rank 64, 192 nonzeros).
 fn naive_4x4x4() -> Vec<(u16, u16, u16)> {
     let mut terms = Vec::with_capacity(64);
@@ -521,6 +576,30 @@ pub struct FlipHuntConfig {
     pub threads: usize,
     pub seed: u64,
     pub out_dir: Option<PathBuf>,
+    /// Number of consecutive `plus` moves (`47 -> 47 + K`) when escaping rigid `r47` seeds.
+    /// `0` uses `naive 64` descent.
+    pub kick_plus: usize,
+    /// Number of mixing flips applied after `kick_plus` before walking.
+    pub kick_flips: usize,
+    /// When `> 0`, emit `N` Brent-verified kicked `r47+K` `.scheme.txt` / `.sms` files to `out_dir`.
+    pub emit_kicked: usize,
+    /// Telemetry checkpoint cadence in seconds.
+    pub telemetry_interval_s: f64,
+}
+
+/// Live checkpoint snapshot emitted by [`run_flip_hunt_with_progress`].
+#[derive(Clone, Debug)]
+pub struct FlipHuntProgress {
+    pub status: &'static str,
+    pub elapsed_s: f64,
+    pub flips: u64,
+    pub plus_moves: u64,
+    pub best_rank: usize,
+    pub r47_hits: u64,
+    pub unique_r47: u64,
+    pub best_est_core: usize,
+    pub best_uniq: usize,
+    pub top: Vec<FlipHuntCandidate>,
 }
 
 /// A discovered, Brent-verified rank-47 (or better!) `4x4x4` `F_2` scheme.
@@ -551,6 +630,15 @@ pub struct FlipHuntSummary {
 
 /// Run a multi-threaded `F_2` flip-graph walk with plus-transitions and CoB-friendly BP scoring.
 pub fn run_flip_hunt(cfg: &FlipHuntConfig, stop: &AtomicBool) -> Result<FlipHuntSummary> {
+    run_flip_hunt_with_progress(cfg, stop, |_| {})
+}
+
+/// Run [`run_flip_hunt`] while invoking `on_progress` periodically with live Visualis-ready snapshots.
+pub fn run_flip_hunt_with_progress<P: FnMut(&FlipHuntProgress) + Send>(
+    cfg: &FlipHuntConfig,
+    stop: &AtomicBool,
+    mut on_progress: P,
+) -> Result<FlipHuntSummary> {
     if cfg.seeds.is_empty() {
         bail!("flip-hunt requires at least one seed scheme");
     }
@@ -560,6 +648,59 @@ pub fn run_flip_hunt(cfg: &FlipHuntConfig, stop: &AtomicBool) -> Result<FlipHunt
     }
 
     let t0 = Instant::now();
+    // Optional fast export of K-plus kicked perturbed starts (e.g. for RTX 4090 `fmm gpu --start`).
+    if cfg.emit_kicked > 0 {
+        let od = cfg.out_dir.as_ref().context("--emit-kicked requires --out-dir")?;
+        fs::create_dir_all(od)?;
+        let k = cfg.kick_plus.max(2);
+        let f = cfg.kick_flips.max(8);
+        let mut rng = Rng::from_seed(cfg.seed ^ 0xBEEF_CAFE_1234_5678);
+        let mut manifest = String::new();
+        for idx in 0..cfg.emit_kicked {
+            let base = &cfg.seeds[idx % cfg.seeds.len()];
+            let kicked = kick_scheme_multi_plus(base, k, f, &mut rng);
+            kicked
+                .verify_brent()
+                .with_context(|| format!("kicked start {idx} failed Brent 4096 verification"))?;
+            let pfx = od.join(format!("kick{idx:02}"));
+            let txt = kicked.to_scheme_txt(&format!("kick{idx:02}_s{}_k{k}_f{f}", idx % cfg.seeds.len()));
+            write_atomic_text(&od.join(format!("kick{idx:02}.scheme.txt")), &txt)?;
+            kicked.write_sms_prefix(&pfx)?;
+            let _ = writeln!(
+                manifest,
+                "kick{idx:02} seed_idx={} rank={} k_plus={k} f_flips={f} uniq={:?} nnz={}",
+                idx % cfg.seeds.len(),
+                kicked.rank(),
+                kicked.unique_counts(),
+                kicked.nnz()
+            );
+        }
+        write_atomic_text(&od.join("kicks_manifest.txt"), &manifest)?;
+        let elapsed_s = t0.elapsed().as_secs_f64();
+        on_progress(&FlipHuntProgress {
+            status: "completed",
+            elapsed_s,
+            flips: (cfg.emit_kicked * f) as u64,
+            plus_moves: (cfg.emit_kicked * k) as u64,
+            best_rank: cfg.seeds[0].rank() + k,
+            r47_hits: 0,
+            unique_r47: 0,
+            best_est_core: 0,
+            best_uniq: 0,
+            top: Vec::new(),
+        });
+        return Ok(FlipHuntSummary {
+            candidates: Vec::new(),
+            total_flips: (cfg.emit_kicked * f) as u64,
+            plus_attempts: (cfg.emit_kicked * k) as u64,
+            plus_success: (cfg.emit_kicked * k) as u64,
+            unique_seen: 0,
+            bp_evals: 0,
+            elapsed_s,
+            min_rank_seen: cfg.seeds[0].rank() + k,
+        });
+    }
+
     let deadline = t0 + Duration::from_secs_f64(cfg.time_budget_s.max(0.0));
     let n_threads = cfg.threads.max(1);
     let total_flips = AtomicU64::new(0);
@@ -569,6 +710,9 @@ pub fn run_flip_hunt(cfg: &FlipHuntConfig, stop: &AtomicBool) -> Result<FlipHunt
     let bp_evals = AtomicU64::new(0);
     let best_uniq_global = AtomicU64::new(u64::MAX);
     let best_nnz_global = AtomicU64::new(u64::MAX);
+    let kick_plus = cfg.kick_plus;
+    let kick_flips = cfg.kick_flips;
+    let interval = Duration::from_secs_f64(cfg.telemetry_interval_s.max(0.25));
 
     let seed_rank = cfg.seeds.iter().map(|s| s.rank()).min().unwrap_or(47);
     let pool: Mutex<Vec<FlipHuntCandidate>> = Mutex::new(Vec::new());
@@ -607,10 +751,48 @@ pub fn run_flip_hunt(cfg: &FlipHuntConfig, stop: &AtomicBool) -> Result<FlipHunt
 
     let seeds_ref = &cfg.seeds;
     let pool_cap = cfg.top_k.max(1).saturating_mul(2).max(16);
-    let naive_best_rank = AtomicU64::new(64);
+    let naive_best_rank = AtomicU64::new(if kick_plus > 0 { (seed_rank + kick_plus) as u64 } else { 64 });
+    let done_flag = AtomicBool::new(false);
+    let on_prog_mutex: Mutex<&mut P> = Mutex::new(&mut on_progress);
 
     thread::scope(|scope| {
-        let mut handles = Vec::with_capacity(n_threads);
+        let mut handles = Vec::with_capacity(n_threads + 1);
+        // Dedicated telemetry ticker thread so live progress emits strictly every `interval`.
+        let ticker = (cfg.time_budget_s > 0.0).then(|| {
+            let pool_ref = &pool;
+            let flips_ref = &total_flips;
+            let pa_ref = &plus_attempts;
+            let ps_ref = &plus_success;
+            let uniq_ref = &unique_seen;
+            let nbr_ref = &naive_best_rank;
+            let df_ref = &done_flag;
+            let op_ref = &on_prog_mutex;
+            scope.spawn(move || {
+                while !df_ref.load(Ordering::Relaxed) && Instant::now() < deadline {
+                    thread::sleep(interval.min(Duration::from_millis(250)));
+                    if df_ref.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    let mut top = pool_ref.lock().unwrap().clone();
+                    top.sort_by_key(|c| (c.rank, c.est_core, c.uniq_sum, c.nnz));
+                    let best_core = top.first().map(|c| c.est_core).unwrap_or(0);
+                    let best_u = top.iter().map(|c| c.uniq_sum).min().unwrap_or(0);
+                    let snap = FlipHuntProgress {
+                        status: "running",
+                        elapsed_s: t0.elapsed().as_secs_f64(),
+                        flips: flips_ref.load(Ordering::Relaxed),
+                        plus_moves: pa_ref.load(Ordering::Relaxed),
+                        best_rank: nbr_ref.load(Ordering::Relaxed) as usize,
+                        r47_hits: ps_ref.load(Ordering::Relaxed),
+                        unique_r47: uniq_ref.load(Ordering::Relaxed),
+                        best_est_core: best_core,
+                        best_uniq: best_u,
+                        top: top.into_iter().take(12).collect(),
+                    };
+                    (op_ref.lock().unwrap())(&snap);
+                }
+            })
+        });
         for tid in 0..n_threads {
             let pool_ref = &pool;
             let seen_ref = &seen_pool_sigs;
@@ -634,22 +816,27 @@ pub fn run_flip_hunt(cfg: &FlipHuntConfig, stop: &AtomicBool) -> Result<FlipHunt
                 let mut local_ps = 0u64;
                 let mut local_uniq = 0u64;
                 let mut local_bp = 0u64;
-                let from_naive = true; // All 16 workers descend from naive 64 (Kauers-Moosbauer) to discover genuinely new r47 schemes.
+                let from_naive = kick_plus == 0;
                 let slack = 2usize;
 
                 let init_walk = |rng: &mut Rng, plus_hits: &mut Vec<(usize, usize, usize)>| -> Vec<(u16, u16, u16)> {
                     if from_naive {
                         naive_4x4x4()
                     } else {
-                        let mut t = seeds_ref[(rng.next_u64() as usize) % seeds_ref.len()].terms.clone();
-                        let climb = 2 + ((rng.next_u64() as usize) % 3);
-                        for _ in 0..climb {
-                            if t.len() >= 2 {
-                                let (a, b, mode) = pick_targeted_plus(&t, rng, plus_hits);
-                                apply_plus_move(&mut t, a, b, mode);
+                        // Pick either an input seed or a discovered r47 pool member and apply
+                        // multi-plus escape (47 -> 47 + kick_plus -> kick_flips mixing flips).
+                        let base = if (rng.next_u64() & 1) == 0 {
+                            seeds_ref[(rng.next_u64() as usize) % seeds_ref.len()].clone()
+                        } else {
+                            let pg = pool_ref.lock().unwrap();
+                            if !pg.is_empty() {
+                                pg[(rng.next_u64() as usize) % pg.len()].scheme.clone()
+                            } else {
+                                seeds_ref[(rng.next_u64() as usize) % seeds_ref.len()].clone()
                             }
-                        }
-                        t
+                        };
+                        let _ = plus_hits;
+                        kick_scheme_multi_plus(&base, kick_plus, kick_flips.max(8), rng).terms
                     }
                 };
                 let mut cur = init_walk(&mut rng, &mut plus_hits);
@@ -658,9 +845,24 @@ pub fn run_flip_hunt(cfg: &FlipHuntConfig, stop: &AtomicBool) -> Result<FlipHunt
                 let mut plateau = 0usize;
                 let mut probes_since_flip = 0usize;
                 let mut partner_buf: Vec<usize> = Vec::with_capacity(64);
-                let mut plateau_limit = 120_000usize;
+                let mut plateau_limit = if from_naive { 120_000usize } else { 40_000usize };
+                let mut flush_tick = 0usize;
 
                 while Instant::now() < deadline && !stop.load(Ordering::Relaxed) {
+                    flush_tick += 1;
+                    if flush_tick >= 65_536 {
+                        flush_tick = 0;
+                        flips_ref.fetch_add(local_flips, Ordering::Relaxed);
+                        pa_ref.fetch_add(local_pa, Ordering::Relaxed);
+                        ps_ref.fetch_add(local_ps, Ordering::Relaxed);
+                        uniq_ref.fetch_add(local_uniq, Ordering::Relaxed);
+                        bp_ref.fetch_add(local_bp, Ordering::Relaxed);
+                        local_flips = 0;
+                        local_pa = 0;
+                        local_ps = 0;
+                        local_uniq = 0;
+                        local_bp = 0;
+                    }
                     // Fast O(R) probe_flip: pick random term x and leg d, find partners sharing cur[x][d].
                     let r = cur.len();
                     let x = (rng.next_u64() as usize) % r;
@@ -891,8 +1093,12 @@ pub fn run_flip_hunt(cfg: &FlipHuntConfig, stop: &AtomicBool) -> Result<FlipHunt
         for h in handles {
             let _ = h.join();
         }
+        done_flag.store(true, Ordering::Relaxed);
+        if let Some(th) = ticker {
+            let _ = th.join();
+        }
     });
-    eprintln!("[flip-hunt] naive64_best_rank={}", naive_best_rank.load(Ordering::Relaxed));
+    eprintln!("[flip-hunt] best_walk_rank={}", naive_best_rank.load(Ordering::Relaxed));
 
     let mut all = pool.into_inner().unwrap();
     // Deduplicate strictly and pick top_k balancing est_core and unique_counts diversity.
@@ -920,6 +1126,21 @@ pub fn run_flip_hunt(cfg: &FlipHuntConfig, stop: &AtomicBool) -> Result<FlipHunt
     final_cands.sort_by_key(|c| (c.rank, c.est_core, c.uniq_sum, c.nnz));
 
     let min_rank_seen = final_cands.iter().map(|c| c.rank).min().unwrap_or(seed_rank);
+    let best_est_core = final_cands.first().map(|c| c.est_core).unwrap_or(0);
+    let best_uniq = final_cands.iter().map(|c| c.uniq_sum).min().unwrap_or(0);
+    let final_elapsed = t0.elapsed().as_secs_f64();
+    on_progress(&FlipHuntProgress {
+        status: if stop.load(Ordering::Relaxed) { "interrupted" } else { "completed" },
+        elapsed_s: final_elapsed,
+        flips: total_flips.load(Ordering::Relaxed),
+        plus_moves: plus_attempts.load(Ordering::Relaxed),
+        best_rank: min_rank_seen,
+        r47_hits: plus_success.load(Ordering::Relaxed),
+        unique_r47: unique_seen.load(Ordering::Relaxed),
+        best_est_core,
+        best_uniq,
+        top: final_cands.iter().take(12).cloned().collect(),
+    });
 
     if let Some(ref od) = cfg.out_dir {
         fs::create_dir_all(od)
@@ -1081,6 +1302,10 @@ shape=4x4x4
             threads: 2,
             seed: 99,
             out_dir: None,
+            kick_plus: 0,
+            kick_flips: 0,
+            emit_kicked: 0,
+            telemetry_interval_s: 1.0,
         };
         let stop = AtomicBool::new(false);
         let sum = run_flip_hunt(&cfg, &stop).unwrap();
@@ -1089,5 +1314,23 @@ shape=4x4x4
         for c in &sum.candidates {
             assert_eq!(c.scheme.verify_brent().unwrap(), COrder::RowMajor);
         }
+    }
+
+    #[test]
+    fn kick_multi_plus_preserves_brent_and_escapes_rigid_point() {
+        let base = F2Scheme4x4::from_scheme_txt(SAMPLE_RAD_47).unwrap();
+        let mut rng = Rng::from_seed(777);
+        let k2 = kick_scheme_multi_plus(&base, 2, 16, &mut rng);
+        assert_eq!(k2.rank(), 49);
+        assert_eq!(k2.verify_brent().unwrap(), COrder::RowMajor);
+        let mut fb = Vec::new();
+        collect_flip_pairs(&k2.terms, &mut fb);
+        assert!(!fb.is_empty(), "kicked r49 start should have available flip pairs");
+
+        let k3 = kick_scheme_multi_plus(&base, 3, 24, &mut rng);
+        assert_eq!(k3.rank(), 50);
+        assert_eq!(k3.verify_brent().unwrap(), COrder::RowMajor);
+        collect_flip_pairs(&k3.terms, &mut fb);
+        assert!(!fb.is_empty(), "kicked r50 start should have available flip pairs");
     }
 }

@@ -330,6 +330,32 @@ pub struct SubcommandSample {
     pub verified: bool,
 }
 
+#[derive(Clone, Debug)]
+pub struct FlipHuntRow {
+    pub cand: String,
+    pub rank: usize,
+    pub est_core: usize,
+    pub bp_split: String,
+    pub uniq_counts: String,
+    pub uniq_sum: usize,
+    pub nnz: usize,
+}
+
+#[derive(Clone, Debug)]
+pub struct FlipHuntSample {
+    pub status: &'static str,
+    pub elapsed_s: f64,
+    pub flips: u64,
+    pub flips_per_s: f64,
+    pub plus_moves: u64,
+    pub best_rank: usize,
+    pub r47_hits: u64,
+    pub unique_r47: u64,
+    pub best_est_core: usize,
+    pub best_uniq: usize,
+    pub top_rows: Vec<FlipHuntRow>,
+}
+
 /// Modular telemetry sink boundary. Zero allocations when disabled (`NoopSink`).
 pub trait TelemetrySink: Send {
     fn experiment_id(&self) -> Option<&str> {
@@ -340,6 +366,7 @@ pub trait TelemetrySink: Send {
     fn emit_opt(&mut self, _sample: &OptSample) {}
     fn emit_sat_lns(&mut self, _sample: &SatLnsSample) {}
     fn emit_subcommand(&mut self, _sample: &SubcommandSample) {}
+    fn emit_flip_hunt(&mut self, _sample: &FlipHuntSample) {}
     fn finish(&mut self, _status: &str) {}
 }
 
@@ -999,6 +1026,130 @@ pub fn subcommand_definition(
     def
 }
 
+/// Build a canonical Visualis v1 definition for `recta flip-hunt`.
+pub fn flip_hunt_definition(
+    experiment_id: &str,
+    title: &str,
+    source: &str,
+) -> Value {
+    let num = |id: &str, label: &str, unit: &str, nullable: bool, precision: u64| {
+        json!({"id": id, "type": "number", "label": label, "unit": unit, "nullable": nullable, "precision": precision})
+    };
+    let int_dim = |id: &str, label: &str, min: u64| {
+        json!({"id": id, "type": "integer", "domain": "discrete", "min": min, "quantization": 1, "label": label})
+    };
+    let eff_title = resolve_title(title);
+    let mut def = json!({
+        "protocol_version": 1,
+        "experiment_id": experiment_id,
+        "version": 1,
+        "title": eff_title,
+        "description": format!("recta F2 4x4x4 flip-graph explorer on {source}. Every retained scheme verified 4096/4096 Brent F2."),
+        "datasets": [
+            {
+                "id": "fliphunt-progress-v1",
+                "mode": "append",
+                "dimensions": [
+                    {"id": "time", "type": "time", "domain": "temporal"},
+                    num("elapsed_s", "Elapsed", "s", false, 2),
+                    int_dim("flips", "Flips", 0),
+                    num("flips_per_s", "Flips/s", "flips/s", true, 0),
+                    int_dim("plus_moves", "Plus moves", 0),
+                    int_dim("best_rank", "Best rank", 0),
+                    int_dim("r47_hits", "r47 hits", 0),
+                    int_dim("unique_r47", "Unique r47", 0),
+                    int_dim("best_est_core", "Best est CORE", 0)
+                ]
+            },
+            {
+                "id": "fliphunt-kpis-v1",
+                "mode": "snapshot",
+                "dimensions": [
+                    int_dim("flips", "Flips", 0),
+                    num("flips_per_s", "Flips/s", "flips/s", true, 0),
+                    int_dim("plus_moves", "Plus moves", 0),
+                    int_dim("best_rank", "Best rank", 0),
+                    int_dim("r47_hits", "r47 hits", 0),
+                    int_dim("unique_r47", "Unique r47", 0),
+                    int_dim("best_est_core", "Best est CORE", 0),
+                    int_dim("best_uniq", "Min unique rows", 0),
+                    {"id": "a2_run_id", "type": "string", "label": "A2 run"}
+                ]
+            },
+            {
+                "id": "fliphunt-top-v1",
+                "mode": "snapshot",
+                "dimensions": [
+                    {"id": "cand", "type": "string", "domain": "categorical", "label": "Candidate"},
+                    int_dim("rank", "Rank", 0),
+                    int_dim("est_core", "Est CORE", 0),
+                    {"id": "bp_split", "type": "string", "label": "BP split"},
+                    {"id": "uniq_counts", "type": "string", "label": "Unique rows"},
+                    int_dim("uniq_sum", "Unique sum", 0),
+                    int_dim("nnz", "NNZ", 0)
+                ]
+            }
+        ],
+        "widgets": [
+            {"id": "kpi-flips", "title": "Flips", "kind": "kpi", "datasets": ["fliphunt-kpis-v1"], "field": "flips", "reduce": "last"},
+            {"id": "kpi-rate", "title": "Flips/s", "kind": "kpi", "datasets": ["fliphunt-kpis-v1"], "field": "flips_per_s", "reduce": "last"},
+            {"id": "kpi-plus", "title": "Plus moves", "kind": "kpi", "datasets": ["fliphunt-kpis-v1"], "field": "plus_moves", "reduce": "last"},
+            {"id": "kpi-rank", "title": "Best rank", "kind": "kpi", "datasets": ["fliphunt-kpis-v1"], "field": "best_rank", "reduce": "min"},
+            {"id": "kpi-hits", "title": "r47 hits", "kind": "kpi", "datasets": ["fliphunt-kpis-v1"], "field": "r47_hits", "reduce": "last"},
+            {"id": "kpi-uniq", "title": "Unique r47", "kind": "kpi", "datasets": ["fliphunt-kpis-v1"], "field": "unique_r47", "reduce": "last"},
+            {"id": "kpi-core", "title": "Best est CORE", "kind": "kpi", "datasets": ["fliphunt-kpis-v1"], "field": "best_est_core", "reduce": "min"},
+            {
+                "id": "rate-progress",
+                "title": "Flip throughput and plus moves",
+                "kind": "chart",
+                "datasets": ["fliphunt-progress-v1"],
+                "option": {
+                    "xAxis": {"type": "value", "name": "Elapsed (s)"},
+                    "yAxis": [
+                        {"type": "value", "min": 0, "name": "flips/s", "position": "left"},
+                        {"type": "value", "min": 0, "minInterval": 1, "name": "Plus moves", "position": "right"}
+                    ],
+                    "series": [
+                        {"name": "Flips/s", "type": "line", "showSymbol": false, "datasetIndex": 0, "yAxisIndex": 0, "encode": {"x": "elapsed_s", "y": "flips_per_s", "tooltip": ["flips", "best_rank"]}},
+                        {"name": "Plus moves", "type": "line", "showSymbol": false, "datasetIndex": 0, "yAxisIndex": 1, "encode": {"x": "elapsed_s", "y": "plus_moves"}}
+                    ]
+                }
+            },
+            {
+                "id": "core-uniq-progress",
+                "title": "Best est CORE and unique r47 discoveries",
+                "kind": "chart",
+                "datasets": ["fliphunt-progress-v1"],
+                "option": {
+                    "xAxis": {"type": "value", "name": "Elapsed (s)"},
+                    "yAxis": [
+                        {"type": "value", "scale": true, "minInterval": 1, "name": "Est CORE", "position": "left"},
+                        {"type": "value", "min": 0, "minInterval": 1, "name": "Unique r47", "position": "right"}
+                    ],
+                    "series": [
+                        {"name": "Best est CORE", "type": "line", "step": "end", "showSymbol": true, "datasetIndex": 0, "yAxisIndex": 0, "encode": {"x": "elapsed_s", "y": "best_est_core", "tooltip": ["r47_hits", "best_rank"]}},
+                        {"name": "Unique r47", "type": "line", "step": "end", "showSymbol": true, "datasetIndex": 0, "yAxisIndex": 1, "encode": {"x": "elapsed_s", "y": "unique_r47"}}
+                    ]
+                }
+            },
+            {"id": "top-table", "title": "Top discovered schemes", "kind": "table", "datasets": ["fliphunt-top-v1"]}
+        ],
+        "layout": [
+            {
+                "title": eff_title,
+                "panels": [
+                    {"title": "Throughput & rank", "columns": 4, "widgets": ["kpi-flips", "kpi-rate", "kpi-plus", "kpi-rank"]},
+                    {"title": "Discoveries", "columns": 3, "widgets": ["kpi-hits", "kpi-uniq", "kpi-core"]},
+                    {"title": "Progress", "columns": 2, "widgets": ["rate-progress", "core-uniq-progress"]},
+                    {"title": "Top schemes", "columns": 1, "widgets": ["top-table"]}
+                ]
+            }
+        ]
+    });
+    attach_session(&mut def, &eff_title, "flip-hunt", "F2 Flip Hunt");
+    def
+}
+
 /// Asynchronous bounded Visualis v1 publisher (never blocks the solver hot path).
 pub struct VisualisSink {
     experiment_id: String,
@@ -1402,6 +1553,61 @@ impl TelemetrySink for VisualisSink {
         self.send_datasets(ds, s.status);
     }
 
+    fn emit_flip_hunt(&mut self, s: &FlipHuntSample) {
+        let a2_run_id = std::env::var("A2_RUN_ID").unwrap_or_default();
+        let fps = if s.elapsed_s > 0.0 {
+            Some(s.flips_per_s)
+        } else {
+            None
+        };
+        let mut ds = Map::new();
+        ds.insert(
+            "fliphunt-progress-v1".into(),
+            json!([{
+                "time": now_utc_rfc3339(),
+                "elapsed_s": s.elapsed_s,
+                "flips": s.flips,
+                "flips_per_s": fps,
+                "plus_moves": s.plus_moves,
+                "best_rank": s.best_rank,
+                "r47_hits": s.r47_hits,
+                "unique_r47": s.unique_r47,
+                "best_est_core": s.best_est_core
+            }]),
+        );
+        ds.insert(
+            "fliphunt-kpis-v1".into(),
+            json!([{
+                "flips": s.flips,
+                "flips_per_s": fps,
+                "plus_moves": s.plus_moves,
+                "best_rank": s.best_rank,
+                "r47_hits": s.r47_hits,
+                "unique_r47": s.unique_r47,
+                "best_est_core": s.best_est_core,
+                "best_uniq": s.best_uniq,
+                "a2_run_id": a2_run_id
+            }]),
+        );
+        let rows: Vec<Value> = s
+            .top_rows
+            .iter()
+            .map(|r| {
+                json!({
+                    "cand": r.cand,
+                    "rank": r.rank,
+                    "est_core": r.est_core,
+                    "bp_split": r.bp_split,
+                    "uniq_counts": r.uniq_counts,
+                    "uniq_sum": r.uniq_sum,
+                    "nnz": r.nnz
+                })
+            })
+            .collect();
+        ds.insert("fliphunt-top-v1".into(), Value::Array(rows));
+        self.send_datasets(ds, s.status);
+    }
+
     fn finish(&mut self, status: &str) {
         if !self.finished {
             self.send_datasets(Map::new(), status);
@@ -1564,6 +1770,35 @@ mod tests {
         let sub_dir = root.join("recta-sub-test-1");
         assert!(sub_dir.join("definitions/00000001.json").exists());
         assert_eq!(fs::read_dir(sub_dir.join("pending")).unwrap().count(), 2);
+
+        let fh_def = flip_hunt_definition("recta-fh-test-1", "Test Flip Hunt", "seeds");
+        {
+            let mut sink = VisualisSink::open(&root, fh_def).unwrap();
+            sink.emit_flip_hunt(&FlipHuntSample {
+                status: "completed",
+                elapsed_s: 2.5,
+                flips: 1_000_000,
+                flips_per_s: 400_000.0,
+                plus_moves: 120,
+                best_rank: 47,
+                r47_hits: 5,
+                unique_r47: 4,
+                best_est_core: 174,
+                best_uniq: 108,
+                top_rows: vec![FlipHuntRow {
+                    cand: "cand00".into(),
+                    rank: 47,
+                    est_core: 174,
+                    bp_split: "[44,44,55]".into(),
+                    uniq_counts: "[37,37,34]".into(),
+                    uniq_sum: 108,
+                    nnz: 522,
+                }],
+            });
+        }
+        let fh_dir = root.join("recta-fh-test-1");
+        assert!(fh_dir.join("definitions/00000001.json").exists());
+        assert_eq!(fs::read_dir(fh_dir.join("pending")).unwrap().count(), 2);
 
         let _ = fs::remove_dir_all(&root);
     }

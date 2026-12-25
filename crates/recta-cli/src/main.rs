@@ -6,7 +6,7 @@ use recta_core::algebra::{RingKind, exact_leading_constant};
 use recta_core::backend::{BackendKind, CpuBackend, KernelBounds, SearchBackend};
 use recta_core::bundle::{parse_dims_triple, verify_bundle};
 use recta_core::circuit::Circuit;
-use recta_core::flip_f2::{F2Scheme4x4, FlipHuntConfig, run_flip_hunt};
+use recta_core::flip_f2::{F2Scheme4x4, FlipHuntConfig, run_flip_hunt_with_progress};
 use recta_core::cob_f2::{
     CobF2Config, CobF2Leg, dims_from_cols, load_triple, run_cob_exact_f2, run_cob_f2,
     run_cob_iso_f2, verify_cob_factorization_f2,
@@ -23,10 +23,10 @@ use recta_core::synth_f2::{BpConfig, synthesize_f2_matrix, synthesize_f2_matrix_
 use recta_core::synth_q::{OptQConfig, synthesize_matrix, synthesize_matrix_with_progress};
 use recta_core::topology::{CpuTopology, PinMode};
 use recta_telemetry::{
-    CobF2Sample, CobQSample, NoopSink, OptSample, SatLnsQRemBucket, SatLnsSample,
-    SubcommandSample, TelemetrySink, VisualisSink, a2_stop_requested, cob_f2_definition,
-    cob_q_definition, configured_spool, fresh_uuid_hex, opt_definition, register_a2_experiment,
-    sat_lns_definition, subcommand_definition,
+    CobF2Sample, CobQSample, FlipHuntRow, FlipHuntSample, NoopSink, OptSample, SatLnsQRemBucket,
+    SatLnsSample, SubcommandSample, TelemetrySink, VisualisSink, a2_stop_requested,
+    cob_f2_definition, cob_q_definition, configured_spool, flip_hunt_definition, fresh_uuid_hex,
+    opt_definition, register_a2_experiment, sat_lns_definition, subcommand_definition,
 };
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -484,6 +484,18 @@ enum Command {
         /// Optional output directory (`cand{00..K-1}_{L,R,P}.sms`, `.scheme.txt`, `manifest.txt`).
         #[arg(long)]
         out_dir: Option<PathBuf>,
+
+        /// Apply K consecutive `plus` moves (`47 -> 47+K`) when restarting from rigid `r47` seeds (0 = naive 64 descent).
+        #[arg(long, default_value_t = 0)]
+        kick_plus: usize,
+
+        /// Mixing flips applied after `--kick-plus`.
+        #[arg(long, default_value_t = 16)]
+        kick_flips: usize,
+
+        /// Emit N Brent-verified kicked `.scheme.txt`/`.sms` starts to `--out-dir` and exit.
+        #[arg(long, default_value_t = 0)]
+        emit_kicked: usize,
     },
 }
 
@@ -1846,6 +1858,9 @@ fn main() -> Result<()> {
             bp_runs,
             seed,
             out_dir,
+            kick_plus,
+            kick_flips,
+            emit_kicked,
         } => {
             let mut loaded = Vec::new();
             for raw in seeds.split(',') {
@@ -1861,20 +1876,16 @@ fn main() -> Result<()> {
             if loaded.is_empty() {
                 bail!("--seeds must specify at least one valid scheme");
             }
+            let src = if kick_plus > 0 {
+                format!("r47-escape(k={kick_plus},f={kick_flips})")
+            } else {
+                "naive64-descent".to_string()
+            };
             let mut sink = open_sink(
                 cli.no_telemetry,
                 cli.visualis_spool.as_deref(),
                 cli.experiment_id.as_deref(),
-                |eid| {
-                    subcommand_definition(
-                        eid,
-                        "F2 flip-hunt 4x4x4 r47",
-                        "flip-hunt",
-                        "Est CORE",
-                        "Min uniq",
-                        "flip-graph",
-                    )
-                },
+                |eid| flip_hunt_definition(eid, &format!("F2 flip-hunt · {src}"), &src),
             )?;
             let stop = AtomicBool::new(false);
             let cfg = FlipHuntConfig {
@@ -1885,8 +1896,48 @@ fn main() -> Result<()> {
                 threads: cli.threads,
                 seed,
                 out_dir: out_dir.clone(),
+                kick_plus,
+                kick_flips,
+                emit_kicked,
+                telemetry_interval_s: cli.telemetry_interval_s,
             };
-            let sum = match run_flip_hunt(&cfg, &stop) {
+            let sum = match run_flip_hunt_with_progress(&cfg, &stop, |p| {
+                if a2_stop_requested() {
+                    stop.store(true, Ordering::Relaxed);
+                }
+                let fps = if p.elapsed_s > 0.0 {
+                    p.flips as f64 / p.elapsed_s
+                } else {
+                    0.0
+                };
+                let rows: Vec<FlipHuntRow> = p
+                    .top
+                    .iter()
+                    .enumerate()
+                    .map(|(i, c)| FlipHuntRow {
+                        cand: format!("cand{i:02}"),
+                        rank: c.rank,
+                        est_core: c.est_core,
+                        bp_split: format!("{:?}", c.bp_split),
+                        uniq_counts: format!("{:?}", c.unique_counts),
+                        uniq_sum: c.uniq_sum,
+                        nnz: c.nnz,
+                    })
+                    .collect();
+                sink.emit_flip_hunt(&FlipHuntSample {
+                    status: p.status,
+                    elapsed_s: p.elapsed_s,
+                    flips: p.flips,
+                    flips_per_s: fps,
+                    plus_moves: p.plus_moves,
+                    best_rank: p.best_rank,
+                    r47_hits: p.r47_hits,
+                    unique_r47: p.unique_r47,
+                    best_est_core: p.best_est_core,
+                    best_uniq: p.best_uniq,
+                    top_rows: rows,
+                });
+            }) {
                 Ok(v) => v,
                 Err(e) => {
                     sink.finish("failed");
@@ -1918,24 +1969,6 @@ fn main() -> Result<()> {
             if let Some(od) = out_dir {
                 println!("  wrote {} candidates to {}", sum.candidates.len(), od.display());
             }
-            sink.emit_subcommand(&SubcommandSample {
-                status: "completed",
-                elapsed_s: sum.elapsed_s,
-                subcommand: "flip-hunt",
-                phase: "completed".into(),
-                step_idx: 1,
-                steps_total: 1,
-                primary_label: "Est CORE",
-                primary_metric: best_core,
-                secondary_label: "Min uniq",
-                secondary_metric: best_uniq,
-                metrics: vec![
-                    ("best_est_core".into(), best_core),
-                    ("best_uniq".into(), best_uniq),
-                    ("candidates".into(), sum.candidates.len()),
-                ],
-                verified: true,
-            });
         }
     }
     Ok(())
