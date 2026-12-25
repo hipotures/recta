@@ -650,6 +650,187 @@ pub struct EncodedWindow {
     pub sel_b: Vec<Vec<i32>>,
 }
 
+/// Incremental exact monotone `P^2` target peeling.
+///
+/// Whenever a remaining uncovered target `t` equals `cur_pool[i] ^ cur_pool[j]`
+/// (`0 <= i < j < cur_pool.len()`), append `(i, j)` to `peeled`, push `t` onto
+/// `cur_pool`, remove `t` from `cur_targets`, and decrement `*rem_k`.
+/// Repeats to an exact fixpoint (or until `*rem_k == 0` / `cur_targets.is_empty()`).
+fn peel_p2_targets(
+    cur_pool: &mut Vec<u64>,
+    cur_targets: &mut Vec<u64>,
+    rem_k: &mut usize,
+    peeled: &mut Vec<(usize, usize)>,
+) {
+    if *rem_k == 0 || cur_targets.is_empty() {
+        return;
+    }
+    let mut target_set: HashSet<u64> = cur_targets.iter().copied().collect();
+    let mut pending: Vec<(usize, usize, u64)> = Vec::new();
+    // Initial scan of all pairs in cur_pool.
+    let n0 = cur_pool.len();
+    for i in 0..n0 {
+        let pi = cur_pool[i];
+        for j in (i + 1)..n0 {
+            let x = pi ^ cur_pool[j];
+            if target_set.contains(&x) {
+                pending.push((i, j, x));
+            }
+        }
+    }
+    let mut head = 0usize;
+    while *rem_k > 0 && !target_set.is_empty() && head < pending.len() {
+        let (a, b, t) = pending[head];
+        head += 1;
+        if !target_set.remove(&t) {
+            continue;
+        }
+        let new_idx = cur_pool.len();
+        cur_pool.push(t);
+        peeled.push((a, b));
+        *rem_k -= 1;
+        if *rem_k == 0 || target_set.is_empty() {
+            break;
+        }
+        for i in 0..new_idx {
+            let x = cur_pool[i] ^ t;
+            if target_set.contains(&x) {
+                pending.push((i, new_idx, x));
+            }
+        }
+    }
+    cur_targets.retain(|t| target_set.contains(t));
+}
+
+/// Outcome of exact zero-SAT algebraic pre-reduction (`P^2` peeling + 1-helper fast solver).
+#[derive(Clone, Debug)]
+pub enum PreReduceResult {
+    /// Proven SAT without invoking the SAT backend. `full_gates` contains the remapped
+    /// kept prefix followed by all peeled (and optional 1-helper) gates.
+    FastSat {
+        full_gates: Vec<(usize, usize)>,
+        peeled_gates: usize,
+    },
+    /// Proven UNSAT without invoking the SAT backend.
+    FastUnsat {
+        peeled_gates: usize,
+    },
+    /// Reduced instance requiring SAT solving. `peeled` must be prepended before decoded gates.
+    NeedSat {
+        pool_vecs: Vec<u64>,
+        rem_targets: Vec<u64>,
+        rem_q: usize,
+        peeled: Vec<(usize, usize)>,
+        old_to_pool: HashMap<usize, usize>,
+    },
+}
+
+/// Apply exact monotone `P^2` target peeling and the exact 1-helper fast pre-solver
+/// (`k == T + 1`) to a SAT-LNS window before invoking the SAT backend.
+pub fn pre_reduce_window_f2(
+    win: &Window,
+    gates: &[(usize, usize)],
+    vals: &[u64],
+    n_in: usize,
+    all_targets: &[u64],
+) -> PreReduceResult {
+    let k_kept = win.kept_old_ids.len();
+    let mut cur_pool: Vec<u64> = Vec::with_capacity(n_in + k_kept + win.q_rem);
+    let mut old_to_pool: HashMap<usize, usize> = HashMap::with_capacity(n_in + k_kept);
+    for (u, &v) in vals.iter().enumerate().take(n_in) {
+        cur_pool.push(v);
+        old_to_pool.insert(u, u);
+    }
+    for (idx, &old_g) in win.kept_old_ids.iter().enumerate() {
+        cur_pool.push(vals[n_in + old_g]);
+        old_to_pool.insert(n_in + old_g, n_in + idx);
+    }
+    let covered: HashSet<u64> = cur_pool.iter().copied().collect();
+    let mut seen_targets: HashSet<u64> = HashSet::new();
+    let mut cur_targets: Vec<u64> = all_targets
+        .iter()
+        .copied()
+        .filter(|t| !covered.contains(t) && seen_targets.insert(*t))
+        .collect();
+
+    let kept_remapped = |old_to_pool: &HashMap<usize, usize>| -> Vec<(usize, usize)> {
+        win.kept_old_ids
+            .iter()
+            .map(|&old_g| {
+                let (oa, ob) = gates[old_g];
+                (old_to_pool[&oa], old_to_pool[&ob])
+            })
+            .collect()
+    };
+
+    let mut rem_k = win.q_rem;
+    let mut peeled: Vec<(usize, usize)> = Vec::new();
+    peel_p2_targets(&mut cur_pool, &mut cur_targets, &mut rem_k, &mut peeled);
+    let base_peeled = peeled.len();
+
+    if cur_targets.is_empty() {
+        let mut full_gates = kept_remapped(&old_to_pool);
+        full_gates.extend(peeled);
+        return PreReduceResult::FastSat { full_gates, peeled_gates: base_peeled };
+    }
+    if rem_k <= cur_targets.len() {
+        // Fixpoint: no remaining target is in cur_pool^2, so k <= T is strictly UNSAT.
+        return PreReduceResult::FastUnsat { peeled_gates: base_peeled };
+    }
+
+    // Exact 1-helper fast pre-solver when rem_k == |T| + 1.
+    if rem_k == cur_targets.len() + 1 {
+        let mut cur_pool_set: HashSet<u64> = cur_pool.iter().copied().collect();
+        cur_pool_set.insert(0);
+        let mut target_xor_pool: HashSet<u64> =
+            HashSet::with_capacity(cur_targets.len() * cur_pool.len());
+        for &t in &cur_targets {
+            for &p in &cur_pool {
+                target_xor_pool.insert(t ^ p);
+            }
+        }
+        let mut seen_h: HashSet<u64> = HashSet::new();
+        let np = cur_pool.len();
+        for i in 0..np {
+            let pi = cur_pool[i];
+            for j in (i + 1)..np {
+                let h = pi ^ cur_pool[j];
+                if cur_pool_set.contains(&h) || !target_xor_pool.contains(&h) || !seen_h.insert(h)
+                {
+                    continue;
+                }
+                let mut trial_pool = Vec::with_capacity(np + 1 + cur_targets.len());
+                trial_pool.extend_from_slice(&cur_pool);
+                trial_pool.push(h);
+                let mut trial_targets = cur_targets.clone();
+                let mut trial_k = cur_targets.len();
+                let mut post_peeled: Vec<(usize, usize)> = Vec::with_capacity(cur_targets.len());
+                peel_p2_targets(&mut trial_pool, &mut trial_targets, &mut trial_k, &mut post_peeled);
+                if trial_targets.is_empty() {
+                    let post_len = post_peeled.len();
+                    let mut full_gates = kept_remapped(&old_to_pool);
+                    full_gates.extend(peeled);
+                    full_gates.push((i, j));
+                    full_gates.extend(post_peeled);
+                    return PreReduceResult::FastSat {
+                        full_gates,
+                        peeled_gates: base_peeled + post_len,
+                    };
+                }
+            }
+        }
+        return PreReduceResult::FastUnsat { peeled_gates: base_peeled };
+    }
+
+    PreReduceResult::NeedSat {
+        pool_vecs: cur_pool,
+        rem_targets: cur_targets,
+        rem_q: rem_k,
+        peeled,
+        old_to_pool,
+    }
+}
+
 /// Encode a single `F_2` SAT-LNS window into `backend` with Kahn canonical DAG ordering
 /// and unconditional algebraic tightenings (`P^2`/`P^3` reachability + explicit exclusivity) enabled.
 ///
@@ -691,8 +872,6 @@ pub fn encode_window_f2_with_opts<B: SatBackend + ?Sized>(
         pool_vecs.push(vals[n_in + old_g]);
         old_to_pool.insert(n_in + old_g, n_in + idx);
     }
-    let n_pool = pool_vecs.len();
-
     let covered: HashSet<u64> = pool_vecs.iter().copied().collect();
     let mut seen_targets: HashSet<u64> = HashSet::new();
     let rem_targets: Vec<u64> = all_targets
@@ -700,6 +879,33 @@ pub fn encode_window_f2_with_opts<B: SatBackend + ?Sized>(
         .copied()
         .filter(|t| !covered.contains(t) && seen_targets.insert(*t))
         .collect();
+    encode_pool_f2_with_opts(
+        backend,
+        &pool_vecs,
+        &rem_targets,
+        q_rem,
+        n_in,
+        old_to_pool,
+        kahn_order,
+        algebraic_tighten,
+    )
+}
+
+/// Encode an already-reduced `(pool_vecs, rem_targets, q_rem)` `F_2` synthesis problem into `backend`.
+///
+/// Returns `None` if `q_rem < rem_targets.len()`.
+pub fn encode_pool_f2_with_opts<B: SatBackend + ?Sized>(
+    backend: &mut B,
+    pool_vecs: &[u64],
+    rem_targets: &[u64],
+    q_rem: usize,
+    n_in: usize,
+    old_to_pool: HashMap<usize, usize>,
+    kahn_order: bool,
+    algebraic_tighten: bool,
+) -> Option<EncodedWindow> {
+    let n_pool = pool_vecs.len();
+    let covered: HashSet<u64> = pool_vecs.iter().copied().collect();
     let n_targets = rem_targets.len();
     if q_rem < n_targets {
         return None;
@@ -907,18 +1113,20 @@ pub fn encode_window_f2_with_opts<B: SatBackend + ?Sized>(
     Some(EncodedWindow { n_pool, q_rem, old_to_pool, sel_a, sel_b })
 }
 
-/// Decode a SAT model into the full gate list (kept gates remapped + synthesized gates).
-pub fn decode_window_model(
+/// Decode a SAT model into the full gate list (kept gates remapped + optional peeled prefix + synthesized gates).
+pub fn decode_window_model_with_peeled(
     enc: &EncodedWindow,
     win: &Window,
     gates: &[(usize, usize)],
+    peeled: &[(usize, usize)],
     model: &[bool],
 ) -> Result<Vec<(usize, usize)>> {
     let is_true = |v: i32| -> bool {
         let idx = v as usize;
         model.get(idx).copied().unwrap_or(false)
     };
-    let mut full_gates: Vec<(usize, usize)> = Vec::with_capacity(win.kept_old_ids.len() + enc.q_rem);
+    let mut full_gates: Vec<(usize, usize)> =
+        Vec::with_capacity(win.kept_old_ids.len() + peeled.len() + enc.q_rem);
     for &old_g in &win.kept_old_ids {
         let (oa, ob) = gates[old_g];
         let a = *enc
@@ -931,6 +1139,7 @@ pub fn decode_window_model(
             .with_context(|| format!("missing remapped input node {ob}"))?;
         full_gates.push((a, b));
     }
+    full_gates.extend_from_slice(peeled);
     for g in 0..enc.q_rem {
         let a = enc.sel_a[g]
             .iter()
@@ -949,6 +1158,16 @@ pub fn decode_window_model(
         full_gates.push((a, b));
     }
     Ok(full_gates)
+}
+
+/// Decode a SAT model into the full gate list (kept gates remapped + synthesized gates).
+pub fn decode_window_model(
+    enc: &EncodedWindow,
+    win: &Window,
+    gates: &[(usize, usize)],
+    model: &[bool],
+) -> Result<Vec<(usize, usize)>> {
+    decode_window_model_with_peeled(enc, win, gates, &[], model)
 }
 
 /// Build an [`F2Circuit`] from a full gate list and target matrix rows, verifying every row.
@@ -1040,6 +1259,9 @@ pub struct SatLnsSummary {
     pub windows_done: usize,
     pub unsat: usize,
     pub timeout: usize,
+    pub fast_sat: usize,
+    pub fast_unsat: usize,
+    pub peeled_gates_total: usize,
     pub per_q_rem: Vec<QRemBucketStat>,
     pub dumped_cnfs: usize,
     pub elapsed_s: f64,
@@ -1177,6 +1399,9 @@ where
             windows_done: dumped,
             unsat: 0,
             timeout: 0,
+            fast_sat: 0,
+            fast_unsat: 0,
+            peeled_gates_total: 0,
             per_q_rem: summarize_window_buckets(&windows),
             dumped_cnfs: dumped,
             elapsed_s: t0.elapsed().as_secs_f64(),
@@ -1189,6 +1414,9 @@ where
     let mut total_windows_done = 0usize;
     let mut total_unsat = 0usize;
     let mut total_timeout = 0usize;
+    let mut total_fast_sat = 0usize;
+    let mut total_fast_unsat = 0usize;
+    let mut total_peeled_gates = 0usize;
     let mut last_buckets: Vec<QRemBucketStat> = Vec::new();
     let mut interrupted = false;
     let mut improved = false;
@@ -1237,6 +1465,9 @@ where
         let done_cnt = AtomicUsize::new(0);
         let unsat_cnt = AtomicUsize::new(0);
         let to_cnt = AtomicUsize::new(0);
+        let fast_sat_cnt = AtomicUsize::new(0);
+        let fast_unsat_cnt = AtomicUsize::new(0);
+        let peeled_cnt = AtomicUsize::new(0);
         let unsat_by_q: Vec<AtomicUsize> = (0..=max_q_seen).map(|_| AtomicUsize::new(0)).collect();
         let to_by_q: Vec<AtomicUsize> = (0..=max_q_seen).map(|_| AtomicUsize::new(0)).collect();
         let sat_by_q: Vec<AtomicUsize> = (0..=max_q_seen).map(|_| AtomicUsize::new(0)).collect();
@@ -1260,8 +1491,48 @@ where
                             break;
                         }
                         let w = &windows[idx];
+                        let (pool_vecs, rem_targets, rem_q, peeled, old_to_pool) =
+                            match pre_reduce_window_f2(w, gates_ref, vals_ref, n_in, all_targets_ref) {
+                                PreReduceResult::FastSat { full_gates, peeled_gates } => {
+                                    peeled_cnt.fetch_add(peeled_gates, Ordering::Relaxed);
+                                    fast_sat_cnt.fetch_add(1, Ordering::Relaxed);
+                                    done_cnt.fetch_add(1, Ordering::Relaxed);
+                                    if !found.swap(true, Ordering::SeqCst) {
+                                        sat_by_q[w.q_rem].fetch_add(1, Ordering::Relaxed);
+                                        *winner.lock().unwrap() = Some((idx, full_gates));
+                                    }
+                                    break;
+                                }
+                                PreReduceResult::FastUnsat { peeled_gates } => {
+                                    peeled_cnt.fetch_add(peeled_gates, Ordering::Relaxed);
+                                    fast_unsat_cnt.fetch_add(1, Ordering::Relaxed);
+                                    done_cnt.fetch_add(1, Ordering::Relaxed);
+                                    unsat_cnt.fetch_add(1, Ordering::Relaxed);
+                                    unsat_by_q[w.q_rem].fetch_add(1, Ordering::Relaxed);
+                                    continue;
+                                }
+                                PreReduceResult::NeedSat {
+                                    pool_vecs,
+                                    rem_targets,
+                                    rem_q,
+                                    peeled,
+                                    old_to_pool,
+                                } => {
+                                    peeled_cnt.fetch_add(peeled.len(), Ordering::Relaxed);
+                                    (pool_vecs, rem_targets, rem_q, peeled, old_to_pool)
+                                }
+                            };
                         let mut backend = make_backend(passes_run - 1, idx);
-                        let enc = match encode_window_f2(&mut backend, w, vals_ref, n_in, all_targets_ref) {
+                        let enc = match encode_pool_f2_with_opts(
+                            &mut backend,
+                            &pool_vecs,
+                            &rem_targets,
+                            rem_q,
+                            n_in,
+                            old_to_pool,
+                            true,
+                            true,
+                        ) {
                             Some(e) => e,
                             None => {
                                 done_cnt.fetch_add(1, Ordering::Relaxed);
@@ -1273,7 +1544,7 @@ where
                         match backend.solve(timeout_ms) {
                             SatResult::Sat(model) => {
                                 done_cnt.fetch_add(1, Ordering::Relaxed);
-                                match decode_window_model(&enc, w, gates_ref, &model) {
+                                match decode_window_model_with_peeled(&enc, w, gates_ref, &peeled, &model) {
                                     Ok(full) => {
                                         if !found.swap(true, Ordering::SeqCst) {
                                             sat_by_q[w.q_rem].fetch_add(1, Ordering::Relaxed);
@@ -1312,6 +1583,9 @@ where
         total_windows_done += pass_done;
         total_unsat += pass_unsat;
         total_timeout += pass_to;
+        total_fast_sat += fast_sat_cnt.load(Ordering::Relaxed);
+        total_fast_unsat += fast_unsat_cnt.load(Ordering::Relaxed);
+        total_peeled_gates += peeled_cnt.load(Ordering::Relaxed);
 
         let mut pass_buckets = Vec::new();
         for qr in 0..=max_q_seen {
@@ -1416,6 +1690,9 @@ where
         windows_done: total_windows_done,
         unsat: total_unsat,
         timeout: total_timeout,
+        fast_sat: total_fast_sat,
+        fast_unsat: total_fast_unsat,
+        peeled_gates_total: total_peeled_gates,
         per_q_rem: last_buckets,
         dumped_cnfs: 0,
         elapsed_s: t0.elapsed().as_secs_f64(),
@@ -2063,5 +2340,223 @@ mod tests {
         assert!(n_sat >= 20 && n_unsat >= 20 && n_slack >= 15, "weak fuzz mix: sat={n_sat} unsat={n_unsat} slack={n_slack}");
         assert!(saw_in_p2 > 0 && saw_only_p3 > 0 && saw_not_p3 > 0, "missing P^2/P^3 coverage: p2={saw_in_p2} p3={saw_only_p3} out={saw_not_p3}");
         assert!(saw_k_eq_t > 0 && saw_k_gt_t > 0, "missing k==T / k>T coverage: eq={saw_k_eq_t} gt={saw_k_gt_t}");
+    }
+
+    #[test]
+    fn peel_chain_and_one_helper_exact() {
+        // 1. Multi-step peeling chain: t0 = i0^i1, t1 = t0^i2, t2 = t1^i3 (all 3 peel in order!).
+        let n_in = 4;
+        let targets = [0b0011u64, 0b0111u64, 0b1111u64];
+        let vals = eval_dag_f2(&[], n_in);
+        let win = Window { kept_mask: vec![0], kept_old_ids: vec![], q_rem: 3, t_rem: 3 };
+        match pre_reduce_window_f2(&win, &[], &vals, n_in, &targets) {
+            PreReduceResult::FastSat { full_gates, peeled_gates } => {
+                assert_eq!(peeled_gates, 3);
+                assert_eq!(full_gates.len(), 3);
+                let circ = build_f2_circuit_from_gates(full_gates, &targets, n_in).unwrap();
+                verify_slp_text(&circ.to_slp_string(), &SmsMatrix::from_f2_rows(n_in, &targets), RingKind::F2).unwrap();
+            }
+            other => panic!("expected FastSat on 3-step peel chain, got {other:?}"),
+        }
+
+        // 2. Exact 1-helper SAT: targets = {0b0111, 0b1011} (neither in P^2).
+        // Helper h = i0^i1 peels BOTH in 2 more gates (total 3 = T + 1)!
+        let targets_1h = [0b0111u64, 0b1011u64];
+        let win_1h_sat = Window { kept_mask: vec![0], kept_old_ids: vec![], q_rem: 3, t_rem: 2 };
+        match pre_reduce_window_f2(&win_1h_sat, &[], &vals, n_in, &targets_1h) {
+            PreReduceResult::FastSat { full_gates, peeled_gates } => {
+                assert_eq!(full_gates.len(), 3);
+                assert_eq!(peeled_gates, 2);
+                let circ = build_f2_circuit_from_gates(full_gates, &targets_1h, n_in).unwrap();
+                verify_slp_text(&circ.to_slp_string(), &SmsMatrix::from_f2_rows(n_in, &targets_1h), RingKind::F2).unwrap();
+            }
+            other => panic!("expected FastSat on 1-helper window, got {other:?}"),
+        }
+
+        // 3. Exact 1-helper UNSAT: target = {0b1111} (popcount 4 needs >= 3 gates; k = T + 1 = 2 is UNSAT!).
+        let targets_1h_unsat = [0b1111u64];
+        let win_1h_unsat = Window { kept_mask: vec![0], kept_old_ids: vec![], q_rem: 2, t_rem: 1 };
+        match pre_reduce_window_f2(&win_1h_unsat, &[], &vals, n_in, &targets_1h_unsat) {
+            PreReduceResult::FastUnsat { .. } => {}
+            other => panic!("expected FastUnsat on impossible 1-helper window, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn pre_reduce_equivalence_fuzz_160_windows() {
+        // Verify 100% exact SAT/UNSAT verdict equivalence between `pre_reduce + SAT`
+        // and raw `SAT` (no pre-reduction) across 160 randomized windows covering:
+        // k == T, k == T + 1, k >= T + 2, multi-step peel chains, SAT, UNSAT, and slack.
+        use crate::rng::Rng;
+        let mut rng = Rng::from_seed(0xBEEF_9EE1_F202);
+        let mut n_fast_sat = 0usize;
+        let mut n_fast_unsat = 0usize;
+        let mut n_need_sat_sat = 0usize;
+        let mut n_need_sat_unsat = 0usize;
+        let mut saw_k_eq_t = 0usize;
+        let mut saw_k_eq_t1 = 0usize;
+        let mut saw_k_ge_t2 = 0usize;
+        let mut saw_peeled_nonzero = 0usize;
+
+        for trial in 0..160usize {
+            let n_in = if trial % 3 == 0 { 5 } else { 4 };
+            let full_mask = (1u64 << n_in) - 1;
+            let mut targets: Vec<u64> = Vec::new();
+            let mut target_set: HashSet<u64> = HashSet::new();
+
+            if trial % 4 == 0 {
+                // Multi-step peeling chain (with optional extra target).
+                let a = rng.gen_range_usize(n_in);
+                let b = (a + 1) % n_in;
+                let c = (a + 2) % n_in;
+                let t0 = (1u64 << a) | (1u64 << b);
+                let t1 = t0 | (1u64 << c);
+                for v in [t0, t1] {
+                    if target_set.insert(v) {
+                        targets.push(v);
+                    }
+                }
+            } else if trial % 4 == 1 {
+                // 1-helper friendly pair: share 2 bits, differ in 1 bit each.
+                let t0 = 0b0111u64;
+                let t1 = 0b1011u64;
+                targets.push(t0);
+                targets.push(t1);
+                target_set.insert(t0);
+                target_set.insert(t1);
+            } else if trial % 4 == 2 {
+                // Single popcount-4 target (requires 3 gates).
+                let v = 0b1111u64;
+                targets.push(v);
+                target_set.insert(v);
+            } else {
+                // Random 1-2 targets.
+                let want = 1 + (trial % 2);
+                let mut tries = 0usize;
+                while targets.len() < want && tries < 64 {
+                    tries += 1;
+                    let v = (rng.next_u64() & full_mask).max(1);
+                    if v.count_ones() >= 2 && target_set.insert(v) {
+                        targets.push(v);
+                    }
+                }
+            }
+            let n_targets = targets.len();
+
+            // Optionally keep 0 or 1 non-target helper gate.
+            let mut gates = Vec::new();
+            let mut kept_old_ids = Vec::new();
+            if trial % 5 == 2 {
+                let a = rng.gen_range_usize(n_in);
+                let b = (a + 1) % n_in;
+                let (lo, hi) = if a < b { (a, b) } else { (b, a) };
+                let gval = (1u64 << lo) ^ (1u64 << hi);
+                if !target_set.contains(&gval) {
+                    gates.push((lo, hi));
+                    kept_old_ids.push(0);
+                }
+            }
+            let vals = eval_dag_f2(&gates, n_in);
+
+            let q_rem = match trial % 3 {
+                0 => {
+                    saw_k_eq_t += 1;
+                    n_targets
+                }
+                1 => {
+                    saw_k_eq_t1 += 1;
+                    n_targets + 1
+                }
+                _ => {
+                    saw_k_ge_t2 += 1;
+                    (n_targets + 2).min(3)
+                }
+            };
+            if q_rem < n_targets {
+                continue;
+            }
+            let words = gates.len().max(1).div_ceil(64);
+            let win = Window {
+                kept_mask: vec![0u64; words],
+                kept_old_ids,
+                q_rem,
+                t_rem: n_targets,
+            };
+
+            // Raw SAT baseline (no pre-reduction).
+            let mut s_raw = MiniDpll::new();
+            let _ = encode_window_f2_with_opts(&mut s_raw, &win, &vals, n_in, &targets, true, true).unwrap();
+            let r_raw = s_raw.solve(5000);
+            let raw_sat = matches!(r_raw, SatResult::Sat(_));
+
+            // Pre-reduce + SAT.
+            let (pr_sat, pr_gates) = match pre_reduce_window_f2(&win, &gates, &vals, n_in, &targets) {
+                PreReduceResult::FastSat { full_gates, peeled_gates } => {
+                    n_fast_sat += 1;
+                    if peeled_gates > 0 { saw_peeled_nonzero += 1; }
+                    (true, Some(full_gates))
+                }
+                PreReduceResult::FastUnsat { peeled_gates } => {
+                    n_fast_unsat += 1;
+                    if peeled_gates > 0 { saw_peeled_nonzero += 1; }
+                    (false, None)
+                }
+                PreReduceResult::NeedSat { pool_vecs, rem_targets, rem_q, peeled, old_to_pool } => {
+                    if !peeled.is_empty() { saw_peeled_nonzero += 1; }
+                    let mut s_red = MiniDpll::new();
+                    let enc = encode_pool_f2_with_opts(
+                        &mut s_red,
+                        &pool_vecs,
+                        &rem_targets,
+                        rem_q,
+                        n_in,
+                        old_to_pool,
+                        true,
+                        true,
+                    )
+                    .unwrap();
+                    match s_red.solve(5000) {
+                        SatResult::Sat(m) => {
+                            n_need_sat_sat += 1;
+                            let fg = decode_window_model_with_peeled(&enc, &win, &gates, &peeled, &m).unwrap();
+                            (true, Some(fg))
+                        }
+                        SatResult::Unsat => {
+                            n_need_sat_unsat += 1;
+                            (false, None)
+                        }
+                        SatResult::Timeout => panic!("unexpected timeout on trial {trial}"),
+                    }
+                }
+            };
+
+            match (raw_sat, pr_sat) {
+                (true, true) | (false, false) => {}
+                (false, true) => {
+                    // When targets peel completely in fewer than `q_rem` gates (slack),
+                    // `FastSat` finds the strictly smaller valid circuit directly even when
+                    // fixed-`q_rem` SAT has no non-duplicate dummy padding gate.
+                    let fg_len = pr_gates.as_ref().unwrap().len();
+                    assert!(
+                        fg_len < win.kept_old_ids.len() + win.q_rem,
+                        "trial {trial} (n_in={n_in}, q_rem={q_rem}, targets={targets:?}): raw_sat=false vs pr_sat=true without strictly smaller witness (len={fg_len})"
+                    );
+                }
+                (true, false) => {
+                    panic!(
+                        "trial {trial} (n_in={n_in}, q_rem={q_rem}, targets={targets:?}, kept={:?}): UNSOUND pre-reduce rejected a valid SAT window!",
+                        win.kept_old_ids
+                    );
+                }
+            }
+            if let Some(fg) = pr_gates {
+                let circ = build_f2_circuit_from_gates(fg, &targets, n_in).unwrap();
+                verify_slp_text(&circ.to_slp_string(), &SmsMatrix::from_f2_rows(n_in, &targets), RingKind::F2).unwrap();
+            }
+        }
+        assert!(n_fast_sat > 0 && n_fast_unsat > 0, "expected both FastSat and FastUnsat: fs={n_fast_sat} fu={n_fast_unsat}");
+        assert!(n_need_sat_sat + n_need_sat_unsat > 0, "expected NeedSat cases");
+        assert!(saw_k_eq_t > 0 && saw_k_eq_t1 > 0 && saw_k_ge_t2 > 0, "missing q_rem regimes");
+        assert!(saw_peeled_nonzero > 0, "expected non-zero peeled gates");
     }
 }

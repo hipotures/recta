@@ -1593,7 +1593,7 @@ fn main() -> Result<()> {
                     }
                     if summary.improved {
                         println!(
-                            "SAT_LNS_F2_HIT work_q={}->{} out_q={}->{} in {:.2}s (passes={} done={} unsat={} timeout={}) [q_rem:{bd}] VERIFIED",
+                            "SAT_LNS_F2_HIT work_q={}->{} out_q={}->{} in {:.2}s (passes={} done={} unsat={} timeout={} fast_sat={} fast_unsat={} peeled={}) [q_rem:{bd}] VERIFIED",
                             summary.initial_work_q,
                             summary.best_work_q,
                             summary.initial_out_q,
@@ -1603,10 +1603,13 @@ fn main() -> Result<()> {
                             summary.windows_done,
                             summary.unsat,
                             summary.timeout,
+                            summary.fast_sat,
+                            summary.fast_unsat,
+                            summary.peeled_gates_total,
                         );
                     } else {
                         println!(
-                            "SAT_LNS_F2_NONE work_q={} out_q={} in {:.2}s (passes={} done={} unsat={} timeout={}) [q_rem:{bd}] VERIFIED",
+                            "SAT_LNS_F2_NONE work_q={} out_q={} in {:.2}s (passes={} done={} unsat={} timeout={} fast_sat={} fast_unsat={} peeled={}) [q_rem:{bd}] VERIFIED",
                             summary.best_work_q,
                             summary.best_out_q,
                             summary.elapsed_s,
@@ -1614,6 +1617,9 @@ fn main() -> Result<()> {
                             summary.windows_done,
                             summary.unsat,
                             summary.timeout,
+                            summary.fast_sat,
+                            summary.fast_unsat,
+                            summary.peeled_gates_total,
                         );
                     }
                 }
