@@ -653,6 +653,7 @@ pub struct CatalogScanConfig {
     pub threads: usize,
     pub out_dir: Option<std::path::PathBuf>,
     pub compute_rref_bp_all: bool,
+    pub export_colmajor_txt: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -800,9 +801,25 @@ pub fn extract_bitmask_schemes_from_json(json_text: &str) -> Vec<(String, Vec<[u
     out
 }
 
-/// Scan one or more `.npy` or `.json` `4x4x4` `F_2` catalogs in parallel,
-/// optionally filtering strictly to `only_rank` (e.g., `Some(47)`) and excluding
-/// schemes matching `exclude_prefixes` (`<prefix>_{L,R,P}.sms`).
+fn collect_scheme_txt_files(dir: &Path, out: &mut Vec<std::path::PathBuf>) -> Result<()> {
+    let mut entries: Vec<_> = fs::read_dir(dir)
+        .with_context(|| format!("failed to read dir {}", dir.display()))?
+        .collect::<std::io::Result<Vec<_>>>()?;
+    entries.sort_by_key(|e| e.file_name());
+    for e in entries {
+        let p = e.path();
+        if p.is_dir() {
+            collect_scheme_txt_files(&p, out)?;
+        } else if p.to_string_lossy().ends_with(".scheme.txt") {
+            out.push(p);
+        }
+    }
+    Ok(())
+}
+
+/// Scan one or more `.npy`, `.json`, `.scheme.txt` files, or directories of `.scheme.txt`
+/// files in parallel, optionally filtering strictly to `only_rank` (after mod-2 reduction)
+/// and excluding schemes matching `exclude_schemes`.
 pub fn scan_catalog_files(
     paths: &[std::path::PathBuf],
     only_rank: Option<usize>,
@@ -815,18 +832,51 @@ pub fn scan_catalog_files(
     let mut raw_rank = 0usize;
 
     for path in paths {
+        if path.is_dir() {
+            let mut files = Vec::new();
+            collect_scheme_txt_files(path, &mut files)?;
+            for f in files {
+                let text = match fs::read_to_string(&f) {
+                    Ok(t) => t,
+                    Err(_) => continue,
+                };
+                if let Ok(sch) = F2Scheme4x4::from_scheme_txt(&text) {
+                    if let Some(rk) = only_rank
+                        && sch.rank() != rk
+                    {
+                        continue;
+                    }
+                    raw_rank = raw_rank.max(sch.rank());
+                    raw_schemes.push(sch.terms.into_iter().map(|(u, v, w)| [u, v, w]).collect());
+                }
+            }
+            if input_shape.is_empty() {
+                input_shape = vec![raw_schemes.len(), raw_rank, 3, 16];
+            }
+            continue;
+        }
+        let s_path = path.to_string_lossy();
         let ext = path
             .extension()
             .and_then(|s| s.to_str())
             .unwrap_or("")
             .to_ascii_lowercase();
-        if ext == "json" {
+        if s_path.ends_with(".scheme.txt") || ext == "txt" {
+            let text = fs::read_to_string(path)
+                .with_context(|| format!("failed to read scheme file {}", path.display()))?;
+            let sch = F2Scheme4x4::from_scheme_txt(&text)?;
+            raw_rank = raw_rank.max(sch.rank());
+            raw_schemes.push(sch.terms.into_iter().map(|(u, v, w)| [u, v, w]).collect());
+            if input_shape.is_empty() {
+                input_shape = vec![raw_schemes.len(), raw_rank, 3, 16];
+            }
+        } else if ext == "json" {
             let text = fs::read_to_string(path)
                 .with_context(|| format!("failed to read JSON catalog {}", path.display()))?;
             let found = extract_bitmask_schemes_from_json(&text);
             for (_k, triples) in found {
                 if let Some(rk) = only_rank
-                    && triples.len() != rk
+                    && triples.len() < rk
                 {
                     continue;
                 }
@@ -844,7 +894,7 @@ pub fn scan_catalog_files(
             let (mut rs, rr) = extract_raw_schemes(&npy)?;
             raw_rank = raw_rank.max(rr);
             if let Some(rk) = only_rank {
-                rs.retain(|t| t.len() == rk);
+                rs.retain(|t| t.len() >= rk);
             }
             raw_schemes.extend(rs);
         }
@@ -1174,7 +1224,11 @@ fn scan_raw_schemes_inner(
             let stem = format!("cat{i:03}_idx{}_{}", e.orig_idx, e.reason);
             let pfx = od.join(&stem);
             e.scheme.write_sms_prefix(&pfx)?;
-            let txt = e.scheme.to_scheme_txt(&stem);
+            let txt = if cfg.export_colmajor_txt {
+                e.scheme.to_scheme_txt_colmajor(&stem)
+            } else {
+                e.scheme.to_scheme_txt(&stem)
+            };
             write_atomic_text(&od.join(format!("{stem}.scheme.txt")), &txt)?;
             let _ = writeln!(
                 manifest,
@@ -1337,5 +1391,42 @@ mod tests {
         assert_eq!(found[0].1, vec![[1, 2, 3], [4, 5, 6]]);
         assert_eq!(found[1].0, "best_scheme");
         assert_eq!(found[1].1, vec![[10, 20, 30], [40, 50, 60]]);
+    }
+
+    #[test]
+    fn scan_catalog_directory_of_scheme_txt() {
+        let dir = std::env::temp_dir().join(format!(
+            "recta-cat-dir-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(dir.join("sub")).unwrap();
+        let src = std::path::Path::new("/home/user/tmp/plinopt-ref/data/4x4x4_47_mod_2");
+        if !std::path::Path::new(&format!("{}_L.sms", src.display())).is_file() {
+            let _ = fs::remove_dir_all(&dir);
+            return;
+        }
+        let sch = F2Scheme4x4::from_sms_prefix(src).unwrap();
+        let txt_cm = sch.to_scheme_txt_colmajor("s0_cm");
+        fs::write(dir.join("sub/s0.scheme.txt"), &txt_cm).unwrap();
+        let cfg = CatalogScanConfig {
+            top_k: 4,
+            bucket_deps3: 2,
+            bucket_balanced: 1,
+            bucket_low_uniq: 1,
+            bucket_rref_bp: 1,
+            threads: 2,
+            out_dir: None,
+            compute_rref_bp_all: false,
+            export_colmajor_txt: false,
+        };
+        let sum = scan_catalog_files(&[dir.clone()], Some(47), &[], &cfg).unwrap();
+        assert_eq!(sum.verified_schemes, 1);
+        assert_eq!(sum.selected[0].rank, 47);
+        assert_eq!(sum.selected[0].deps3, [24, 24, 3]);
+        let _ = fs::remove_dir_all(&dir);
     }
 }

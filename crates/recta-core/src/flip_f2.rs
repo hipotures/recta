@@ -181,7 +181,7 @@ impl F2Scheme4x4 {
         Ok(())
     }
 
-    /// Format as `.scheme.txt` (`idx: u_hex v_hex w_hex`).
+    /// Format as `.scheme.txt` (`idx: u_hex v_hex w_hex`) in `RowMajor` order.
     pub fn to_scheme_txt(&self, name: &str) -> String {
         let mut s = String::new();
         let _ = writeln!(s, "# name={name}");
@@ -190,6 +190,20 @@ impl F2Scheme4x4 {
         let _ = writeln!(s, "shape=4x4x4");
         for (i, &(u, v, w)) in self.terms.iter().enumerate() {
             let _ = writeln!(s, "{i}: {u:x} {v:x} {w:x}");
+        }
+        s
+    }
+
+    /// Format as `.scheme.txt` with `w` transposed (`ColMajor` convention used by `rad`/`fmm gpu`).
+    pub fn to_scheme_txt_colmajor(&self, name: &str) -> String {
+        let mut s = String::new();
+        let _ = writeln!(s, "# name={name}");
+        let _ = writeln!(s, "# rank={}", self.terms.len());
+        let _ = writeln!(s, "# field=F2");
+        let _ = writeln!(s, "shape=4x4x4");
+        for (i, &(u, v, w)) in self.terms.iter().enumerate() {
+            let wt = transpose_4x4_mask(w);
+            let _ = writeln!(s, "{i}: {u:x} {v:x} {wt:x}");
         }
         s
     }

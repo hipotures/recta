@@ -622,6 +622,10 @@ enum Command {
         #[arg(long)]
         rref_bp_all: bool,
 
+        /// Export `.scheme.txt` with `w` transposed (`ColMajor` convention for `rad`/`fmm gpu`).
+        #[arg(long)]
+        export_colmajor_txt: bool,
+
         /// Optional output directory for exported `.sms` triples, `.scheme.txt`, and `manifest.txt`.
         #[arg(long)]
         out_dir: Option<PathBuf>,
@@ -2326,6 +2330,7 @@ fn main() -> Result<()> {
             bucket_low_uniq,
             bucket_rref_bp,
             rref_bp_all,
+            export_colmajor_txt,
             out_dir,
         } => {
             let mut exclude_schemes = Vec::with_capacity(excludes.len());
@@ -2359,6 +2364,7 @@ fn main() -> Result<()> {
                 threads: cli.threads,
                 out_dir: out_dir.clone(),
                 compute_rref_bp_all: rref_bp_all,
+                export_colmajor_txt,
             };
             let sum = match scan_catalog_files(&inputs, only_rank, &exclude_schemes, &cfg) {
                 Ok(v) => v,
