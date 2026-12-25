@@ -626,7 +626,7 @@ pub fn scan_f2_scheme_txt_dirs_opts(
 
         let (mut lf, mut rf, mut pf) = (lf, rf, pf);
         let (mut pl, mut dl) = f2_vec_invariants(&lf);
-        let (mut pr, mut dr) = f2_vec_invariants(&rf);
+        let (pr, dr) = f2_vec_invariants(&rf);
         let (mut pp, mut dp) = f2_vec_invariants(&pf);
         if orient_max_p && k == n && pl > pp {
             // Valid `<m,k,n>` symmetry when `k == n`: `(L, R, P^T) -> (P^T, R_mat^T, L)`.
