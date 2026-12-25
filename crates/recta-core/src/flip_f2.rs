@@ -357,7 +357,21 @@ fn apply_flip(terms: &mut [(u16, u16, u16)], i: usize, j: usize, leg: usize, var
     }
 }
 
+/// Standard naive 4x4x4 matrix multiplication scheme (rank 64, 192 nonzeros).
+fn naive_4x4x4() -> Vec<(u16, u16, u16)> {
+    let mut terms = Vec::with_capacity(64);
+    for i in 0..4 {
+        for k in 0..4 {
+            for j in 0..4 {
+                terms.push((1u16 << (i * 4 + k), 1u16 << (k * 4 + j), 1u16 << (i * 4 + j)));
+            }
+        }
+    }
+    terms
+}
+
 /// Collect all valid flip pairs `(i, j, leg)` into `out` (reused buffer, zero allocs).
+#[cfg(test)]
 #[inline]
 fn collect_flip_pairs(terms: &[(u16, u16, u16)], out: &mut Vec<(usize, usize, u8)>) {
     out.clear();
@@ -375,6 +389,55 @@ fn collect_flip_pairs(terms: &[(u16, u16, u16)], out: &mut Vec<(usize, usize, u8
                 out.push((i, j, 2));
             }
         }
+    }
+}
+
+/// Find a targeted exact plus-move `(a, b, mode)` where at least one of
+/// `u_a^u_b`, `v_a^v_b`, or `w_a^w_b` matches an existing vector in `terms`
+/// (immediately unlocking flip pairs with the rest of the scheme!).
+/// Falls back to a random `(a, b, mode)` if no match exists.
+fn pick_targeted_plus(
+    terms: &[(u16, u16, u16)],
+    rng: &mut Rng,
+    hits: &mut Vec<(usize, usize, usize)>,
+) -> (usize, usize, usize) {
+    let n = terms.len();
+    hits.clear();
+    let mut su = [0u64; 1024];
+    let mut sv = [0u64; 1024];
+    let mut sw = [0u64; 1024];
+    for &(u, v, w) in terms {
+        su[(u >> 6) as usize] |= 1u64 << (u & 63);
+        sv[(v >> 6) as usize] |= 1u64 << (v & 63);
+        sw[(w >> 6) as usize] |= 1u64 << (w & 63);
+    }
+    // Check a random subset of pairs so targeted plus stays O(1) microseconds.
+    let samples = 96usize;
+    for _ in 0..samples {
+        let a = (rng.next_u64() as usize) % n;
+        let mut b = (rng.next_u64() as usize) % (n - 1);
+        if b >= a {
+            b += 1;
+        }
+        let xu = terms[a].0 ^ terms[b].0;
+        let xv = terms[a].1 ^ terms[b].1;
+        let xw = terms[a].2 ^ terms[b].2;
+        if (su[(xu >> 6) as usize] >> (xu & 63)) & 1 != 0
+            || (sv[(xv >> 6) as usize] >> (xv & 63)) & 1 != 0
+            || (sw[(xw >> 6) as usize] >> (xw & 63)) & 1 != 0
+        {
+            hits.push((a, b, (rng.next_u64() as usize) % 3));
+        }
+    }
+    if !hits.is_empty() {
+        hits[(rng.next_u64() as usize) % hits.len()]
+    } else {
+        let a = (rng.next_u64() as usize) % n;
+        let mut b = (rng.next_u64() as usize) % (n - 1);
+        if b >= a {
+            b += 1;
+        }
+        (a, b, (rng.next_u64() as usize) % 3)
     }
 }
 
@@ -544,6 +607,7 @@ pub fn run_flip_hunt(cfg: &FlipHuntConfig, stop: &AtomicBool) -> Result<FlipHunt
 
     let seeds_ref = &cfg.seeds;
     let pool_cap = cfg.top_k.max(1).saturating_mul(2).max(16);
+    let naive_best_rank = AtomicU64::new(64);
 
     thread::scope(|scope| {
         let mut handles = Vec::with_capacity(n_threads);
@@ -557,126 +621,176 @@ pub fn run_flip_hunt(cfg: &FlipHuntConfig, stop: &AtomicBool) -> Result<FlipHunt
             let bp_ref = &bp_evals;
             let bu_ref = &best_uniq_global;
             let bn_ref = &best_nnz_global;
+            let nbr_ref = &naive_best_rank;
             handles.push(scope.spawn(move || {
                 let mut rng = Rng::from_seed(
                     cfg.seed ^ ((tid as u64).wrapping_add(1).wrapping_mul(0x9E37_79B9_7F4A_7C15)),
                 );
                 let mut sc = BpScratch::new(16);
-                let mut cur = seeds_ref[tid % seeds_ref.len()].terms.clone();
-                let mut flip_buf: Vec<(usize, usize, u8)> = Vec::with_capacity(256);
-                let mut trial_buf: Vec<(u16, u16, u16)> = Vec::with_capacity(50);
-                let mut local_seen: HashSet<u64> = HashSet::with_capacity(4096);
+                let mut plus_hits: Vec<(usize, usize, usize)> = Vec::with_capacity(128);
+                let mut local_seen: HashSet<u64> = HashSet::with_capacity(32768);
                 let mut local_flips = 0u64;
                 let mut local_pa = 0u64;
                 let mut local_ps = 0u64;
                 let mut local_uniq = 0u64;
                 let mut local_bp = 0u64;
-                let mut steps_since_restart = 0usize;
-                let pure_random_worker = tid % 2 == 1;
+                let from_naive = true; // All 16 workers descend from naive 64 (Kauers-Moosbauer) to discover genuinely new r47 schemes.
+                let slack = 2usize;
+
+                let init_walk = |rng: &mut Rng, plus_hits: &mut Vec<(usize, usize, usize)>| -> Vec<(u16, u16, u16)> {
+                    if from_naive {
+                        naive_4x4x4()
+                    } else {
+                        let mut t = seeds_ref[(rng.next_u64() as usize) % seeds_ref.len()].terms.clone();
+                        let climb = 2 + ((rng.next_u64() as usize) % 3);
+                        for _ in 0..climb {
+                            if t.len() >= 2 {
+                                let (a, b, mode) = pick_targeted_plus(&t, rng, plus_hits);
+                                apply_plus_move(&mut t, a, b, mode);
+                            }
+                        }
+                        t
+                    }
+                };
+                let mut cur = init_walk(&mut rng, &mut plus_hits);
+                let mut best_walk_rank = cur.len();
+                let mut max_rank = if from_naive { 64 } else { cur.len() + 2 };
+                let mut plateau = 0usize;
+                let mut probes_since_flip = 0usize;
+                let mut partner_buf: Vec<usize> = Vec::with_capacity(64);
+                let mut plateau_limit = 120_000usize;
 
                 while Instant::now() < deadline && !stop.load(Ordering::Relaxed) {
-                    // Periodic restart from a seed or strong pool member for wide exploration.
-                    if steps_since_restart > 4000 {
-                        steps_since_restart = 0;
-                        if rng.next_u64() % 3 == 0 {
-                            cur = seeds_ref[(rng.next_u64() as usize) % seeds_ref.len()].terms.clone();
-                        } else {
-                            let pg = pool_ref.lock().unwrap();
-                            if !pg.is_empty() {
-                                let pick = (rng.next_u64() as usize) % pg.len();
-                                cur = pg[pick].scheme.terms.clone();
-                            }
+                    // Fast O(R) probe_flip: pick random term x and leg d, find partners sharing cur[x][d].
+                    let r = cur.len();
+                    let x = (rng.next_u64() as usize) % r;
+                    let d = (rng.next_u64() as usize) % 3;
+                    let key = match d {
+                        0 => cur[x].0,
+                        1 => cur[x].1,
+                        _ => cur[x].2,
+                    };
+                    partner_buf.clear();
+                    for (y, &(uy, vy, wy)) in cur.iter().enumerate() {
+                        if y == x {
+                            continue;
                         }
-                        if local_seen.len() > 200_000 {
-                            local_seen.clear();
-                        }
-                    }
-                    steps_since_restart += 1;
-
-                    let cur_uniq = unique_counts_raw(&cur);
-                    let cur_usum = cur_uniq[0] + cur_uniq[1] + cur_uniq[2];
-                    let cur_nnz = nnz_raw(&cur);
-                    let cur_obj = cur_usum * 4 + cur_nnz;
-
-                    // Decide between a standard rank-preserving flip vs a plus-transition (R -> R+1 -> R).
-                    collect_flip_pairs(&cur, &mut flip_buf);
-                    let do_plus = flip_buf.is_empty() || (rng.next_u64() % 24 == 0);
-                    let mut accepted = false;
-                    let mut candidate_terms: Option<Vec<(u16, u16, u16)>> = None;
-
-                    if !do_plus {
-                        let &(i, j, leg) = &flip_buf[(rng.next_u64() as usize) % flip_buf.len()];
-                        let variant = (rng.next_u64() & 1) != 0;
-                        trial_buf.clear();
-                        trial_buf.extend_from_slice(&cur);
-                        apply_flip(&mut trial_buf, i, j, leg as usize, variant);
-                        local_flips += 1;
-                        if trial_buf.len() < cur.len() {
-                            reduce_terms(&mut trial_buf);
-                        } else {
-                            // Fast check if this flip created a zero leg or duplicate pair (rank drop!).
-                            let (ui, vi, wi) = trial_buf[i];
-                            let (uj, vj, wj) = trial_buf[j];
-                            if ui == 0 || vi == 0 || wi == 0 || uj == 0 || vj == 0 || wj == 0 {
-                                reduce_terms(&mut trial_buf);
-                            }
-                        }
-                        let nu = unique_counts_raw(&trial_buf);
-                        let nusum = nu[0] + nu[1] + nu[2];
-                        let nnnz = nnz_raw(&trial_buf);
-                        let nobj = nusum * 4 + nnnz;
-                        if trial_buf.len() < cur.len()
-                            || pure_random_worker
-                            || nobj <= cur_obj + ((rng.next_u64() as usize) % 24)
-                        {
-                            accepted = true;
-                            candidate_terms = Some(trial_buf.clone());
-                        }
-                    } else {
-                        local_pa += 1;
-                        let n = cur.len();
-                        if n >= 2 {
-                            let a = (rng.next_u64() as usize) % n;
-                            let mut b = (rng.next_u64() as usize) % (n - 1);
-                            if b >= a {
-                                b += 1;
-                            }
-                            let mode = (rng.next_u64() as usize) % 3;
-                            trial_buf.clear();
-                            trial_buf.extend_from_slice(&cur);
-                            apply_plus_move(&mut trial_buf, a, b, mode);
-                            let burst = 2 + ((rng.next_u64() as usize) % 14);
-                            let mut reduced = false;
-                            for _ in 0..burst {
-                                reduce_terms(&mut trial_buf);
-                                if trial_buf.len() <= seed_rank {
-                                    reduced = true;
-                                    break;
-                                }
-                                collect_flip_pairs(&trial_buf, &mut flip_buf);
-                                if flip_buf.is_empty() {
-                                    break;
-                                }
-                                let &(i, j, leg) = &flip_buf[(rng.next_u64() as usize) % flip_buf.len()];
-                                let variant = (rng.next_u64() & 1) != 0;
-                                apply_flip(&mut trial_buf, i, j, leg as usize, variant);
-                                local_flips += 1;
-                            }
-                            reduce_terms(&mut trial_buf);
-                            if reduced || trial_buf.len() <= seed_rank {
-                                local_ps += 1;
-                                accepted = true;
-                                candidate_terms = Some(trial_buf.clone());
-                            }
+                        let yk = match d {
+                            0 => uy,
+                            1 => vy,
+                            _ => wy,
+                        };
+                        if yk == key {
+                            partner_buf.push(y);
                         }
                     }
 
-                    if !accepted {
+                    if partner_buf.is_empty() {
+                        probes_since_flip += 1;
+                        if probes_since_flip >= 256 || plateau >= plateau_limit {
+                            probes_since_flip = 0;
+                            if cur.len() < max_rank && cur.len() >= 2 {
+                                local_pa += 1;
+                                // Random plus on two terms differing in all 3 legs (Kauers-Moosbauer).
+                                let mut did_plus = false;
+                                for _ in 0..32 {
+                                    let a = (rng.next_u64() as usize) % cur.len();
+                                    let mut b = (rng.next_u64() as usize) % (cur.len() - 1);
+                                    if b >= a { b += 1; }
+                                    let (ua, va, wa) = cur[a];
+                                    let (ub, vb, wb) = cur[b];
+                                    if ua != ub && va != vb && wa != wb {
+                                        apply_plus_move(&mut cur, a, b, (rng.next_u64() as usize) % 3);
+                                        did_plus = true;
+                                        break;
+                                    }
+                                }
+                                if did_plus {
+                                    reduce_terms(&mut cur);
+                                    plateau = 0;
+                                } else {
+                                    cur = init_walk(&mut rng, &mut plus_hits);
+                                    best_walk_rank = cur.len();
+                                    max_rank = if from_naive { 64 } else { cur.len() + 2 };
+                                    plateau = 0;
+                                }
+                            } else {
+                                cur = init_walk(&mut rng, &mut plus_hits);
+                                best_walk_rank = cur.len();
+                                max_rank = if from_naive { 64 } else { cur.len() + 2 };
+                                plateau = 0;
+                                if local_seen.len() > 250_000 {
+                                    local_seen.clear();
+                                }
+                            }
+                        }
                         continue;
                     }
-                    let next_terms = candidate_terms.unwrap();
-                    cur = next_terms;
 
+                    probes_since_flip = 0;
+                    let y = partner_buf[(rng.next_u64() as usize) % partner_buf.len()];
+                    let prev_len = cur.len();
+                    apply_flip(&mut cur, x, y, d, (rng.next_u64() & 1) != 0);
+                    local_flips += 1;
+                    plateau += 1;
+
+                    // Fast incremental zero / 2-leg equality check on modified pair (x, y).
+                    let (ux, vx, wx) = cur[x];
+                    let (uy, vy, wy) = cur[y];
+                    if ux == 0 || vx == 0 || wx == 0 || uy == 0 || vy == 0 || wy == 0 {
+                        reduce_terms(&mut cur);
+                    } else {
+                        let mut need_reduce = false;
+                        for (k, &(uk, vk, wk)) in cur.iter().enumerate() {
+                            if k != x && ((uk == ux) as u8 + (vk == vx) as u8 + (wk == wx) as u8 >= 2) {
+                                need_reduce = true;
+                                break;
+                            }
+                            if k != y && ((uk == uy) as u8 + (vk == vy) as u8 + (wk == wy) as u8 >= 2) {
+                                need_reduce = true;
+                                break;
+                            }
+                        }
+                        if need_reduce {
+                            reduce_terms(&mut cur);
+                        }
+                    }
+
+                    if cur.len() < prev_len {
+                        if cur.len() < best_walk_rank {
+                            best_walk_rank = cur.len();
+                            if from_naive {
+                                nbr_ref.fetch_min(best_walk_rank as u64, Ordering::Relaxed);
+                            }
+                            max_rank = (best_walk_rank + slack).min(64);
+                            plateau_limit = if best_walk_rank <= 51 { 250_000 } else { 120_000 };
+                            plateau = 0;
+                        }
+                        if cur.len() <= seed_rank {
+                            local_ps += 1;
+                        }
+                    } else if plateau >= plateau_limit {
+                        // Kauers-Moosbauer plateau kick: try plus if under max_rank, else restart.
+                        if cur.len() < max_rank && cur.len() >= 2 {
+                            local_pa += 1;
+                            let a = (rng.next_u64() as usize) % cur.len();
+                            let mut b = (rng.next_u64() as usize) % (cur.len() - 1);
+                            if b >= a { b += 1; }
+                            apply_plus_move(&mut cur, a, b, (rng.next_u64() as usize) % 3);
+                            reduce_terms(&mut cur);
+                            plateau = 0;
+                        } else {
+                            cur = init_walk(&mut rng, &mut plus_hits);
+                            best_walk_rank = cur.len();
+                            max_rank = if from_naive { 64 } else { cur.len() + 2 };
+                            plateau = 0;
+                            continue;
+                        }
+                    }
+
+                    if cur.len() > seed_rank {
+                        continue;
+                    }
                     let sig = scheme_canonical_sig(&cur);
                     if !local_seen.insert(sig.2) {
                         continue;
@@ -689,86 +803,82 @@ pub fn run_flip_hunt(cfg: &FlipHuntConfig, stop: &AtomicBool) -> Result<FlipHunt
                     let bu = bu_ref.load(Ordering::Relaxed) as usize;
                     let bn = bn_ref.load(Ordering::Relaxed) as usize;
 
-                    // Stage 1 ultra-fast filter before BP scoring.
                     let interesting = rank_drop
-                        || usum <= bu.saturating_add(8)
-                        || nnz <= bn.saturating_add(24)
-                        || (local_uniq & 63) == 0;
-                    if !interesting {
-                        continue;
-                    }
-                    bu_ref.fetch_min(usum as u64, Ordering::Relaxed);
-                    bn_ref.fetch_min(nnz as u64, Ordering::Relaxed);
+                        || usum <= bu.saturating_add(16)
+                        || nnz <= bn.saturating_add(80)
+                        || (local_uniq & 3) == 0;
+                    if interesting {
+                        bu_ref.fetch_min(usum as u64, Ordering::Relaxed);
+                        bn_ref.fetch_min(nnz as u64, Ordering::Relaxed);
+                        let (bp_split, est_core) =
+                            eval_bp_est_core(&cur, cfg.bp_runs, &mut rng, &mut sc);
+                        local_bp += 1;
 
-                    let (bp_split, est_core) =
-                        eval_bp_est_core(&cur, cfg.bp_runs, &mut rng, &mut sc);
-                    local_bp += 1;
-
-                    // Quick check against pool bounds before taking mutex.
-                    let mut should_insert = rank_drop;
-                    if !should_insert {
-                        let pg = pool_ref.lock().unwrap();
-                        if pg.len() < pool_cap {
-                            should_insert = true;
-                        } else if let Some(worst_core) = pg.iter().map(|c| c.est_core).max()
-                            && est_core < worst_core
-                        {
-                            should_insert = true;
-                        } else if let Some(worst_u) = pg.iter().map(|c| c.uniq_sum).max()
-                            && usum < worst_u
-                        {
-                            should_insert = true;
-                        }
-                    }
-                    if !should_insert {
-                        continue;
-                    }
-
-                    let cand_scheme = F2Scheme4x4 { terms: cur.clone() };
-                    if cand_scheme.verify_brent().is_err() {
-                        continue;
-                    }
-
-                    let mut sg = seen_ref.lock().unwrap();
-                    if !sg.insert(sig) {
-                        continue;
-                    }
-                    drop(sg);
-
-                    let mut pg = pool_ref.lock().unwrap();
-                    pg.push(FlipHuntCandidate {
-                        scheme: cand_scheme,
-                        rank: cur.len(),
-                        bp_split,
-                        est_core,
-                        unique_counts: unique_counts_raw(&cur),
-                        uniq_sum: usum,
-                        nnz,
-                        sig,
-                    });
-                    if pg.len() > pool_cap {
-                        // Retain a balanced mix: best half by est_core, best half by uniq_sum.
-                        pg.sort_by_key(|c| (c.rank, c.est_core, c.uniq_sum, c.nnz));
-                        let keep_core = pool_cap / 2;
-                        let mut kept: Vec<FlipHuntCandidate> = Vec::with_capacity(pool_cap);
-                        let mut kept_sigs: HashSet<([usize; 3], usize, u64)> = HashSet::new();
-                        for c in pg.iter().take(keep_core) {
-                            if kept_sigs.insert(c.sig) {
-                                kept.push(c.clone());
+                        let mut should_insert = rank_drop;
+                        if !should_insert {
+                            let pg = pool_ref.lock().unwrap();
+                            if pg.len() < pool_cap {
+                                should_insert = true;
+                            } else if let Some(worst_core) = pg.iter().map(|c| c.est_core).max()
+                                && est_core < worst_core
+                            {
+                                should_insert = true;
+                            } else if let Some(worst_u) = pg.iter().map(|c| c.uniq_sum).max()
+                                && usum < worst_u
+                            {
+                                should_insert = true;
                             }
                         }
-                        let mut by_uniq = pg.clone();
-                        by_uniq.sort_by_key(|c| (c.rank, c.uniq_sum, c.est_core, c.nnz));
-                        for c in by_uniq {
-                            if kept.len() >= pool_cap {
-                                break;
-                            }
-                            if kept_sigs.insert(c.sig) {
-                                kept.push(c);
+                        if should_insert {
+                            let cand_scheme = F2Scheme4x4 { terms: cur.clone() };
+                            if cand_scheme.verify_brent().is_ok() {
+                                let mut sg = seen_ref.lock().unwrap();
+                                let is_new = sg.insert(sig);
+                                drop(sg);
+                                if is_new {
+                                    let mut pg = pool_ref.lock().unwrap();
+                                    pg.push(FlipHuntCandidate {
+                                        scheme: cand_scheme,
+                                        rank: cur.len(),
+                                        bp_split,
+                                        est_core,
+                                        unique_counts: unique_counts_raw(&cur),
+                                        uniq_sum: usum,
+                                        nnz,
+                                        sig,
+                                    });
+                                    if pg.len() > pool_cap {
+                                        pg.sort_by_key(|c| (c.rank, c.est_core, c.uniq_sum, c.nnz));
+                                        let keep_core = pool_cap / 2;
+                                        let mut kept: Vec<FlipHuntCandidate> = Vec::with_capacity(pool_cap);
+                                        let mut kept_sigs: HashSet<([usize; 3], usize, u64)> = HashSet::new();
+                                        for c in pg.iter().take(keep_core) {
+                                            if kept_sigs.insert(c.sig) {
+                                                kept.push(c.clone());
+                                            }
+                                        }
+                                        let mut by_uniq = pg.clone();
+                                        by_uniq.sort_by_key(|c| (c.rank, c.uniq_sum, c.est_core, c.nnz));
+                                        for c in by_uniq {
+                                            if kept.len() >= pool_cap {
+                                                break;
+                                            }
+                                            if kept_sigs.insert(c.sig) {
+                                                kept.push(c);
+                                            }
+                                        }
+                                        *pg = kept;
+                                    }
+                                }
                             }
                         }
-                        *pg = kept;
                     }
+
+                    // After recording a <= seed_rank hit, climb out with 2 plus moves or restart.
+                    cur = init_walk(&mut rng, &mut plus_hits);
+                    best_walk_rank = cur.len();
+                    max_rank = if from_naive { 64 } else { cur.len() + 2 };
+                    plateau = 0;
                 }
 
                 flips_ref.fetch_add(local_flips, Ordering::Relaxed);
@@ -782,6 +892,7 @@ pub fn run_flip_hunt(cfg: &FlipHuntConfig, stop: &AtomicBool) -> Result<FlipHunt
             let _ = h.join();
         }
     });
+    eprintln!("[flip-hunt] naive64_best_rank={}", naive_best_rank.load(Ordering::Relaxed));
 
     let mut all = pool.into_inner().unwrap();
     // Deduplicate strictly and pick top_k balancing est_core and unique_counts diversity.
