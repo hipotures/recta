@@ -986,7 +986,7 @@ impl NodusEngine {
                 pin: nodus::PinMode::Off,
                 base_config: nodus::SolverConfig {
                     seed,
-                    enable_xor: false,
+                    enable_xor,
                     ..nodus::SolverConfig::default()
                 },
             };
@@ -1006,7 +1006,7 @@ impl NodusEngine {
 
     #[inline]
     fn uses_xor(&self, req_xor: bool) -> bool {
-        req_xor && matches!(self, Self::Single(_))
+        req_xor
     }
 
     #[inline]

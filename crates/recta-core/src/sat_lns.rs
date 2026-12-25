@@ -156,9 +156,13 @@ pub struct NodusBackend {
 
 impl NodusBackend {
     pub fn new(seed: u64) -> Self {
+        Self::new_with_xor(seed, false)
+    }
+
+    pub fn new_with_xor(seed: u64, enable_xor: bool) -> Self {
         let cfg = nodus::SolverConfig {
             seed,
-            enable_xor: false,
+            enable_xor,
             ..nodus::SolverConfig::default()
         };
         Self::with_config(cfg)
@@ -250,16 +254,19 @@ pub struct NodusPortfolioBackend {
 
 impl NodusPortfolioBackend {
     pub fn new(seed: u64, threads: usize) -> Self {
+        Self::new_with_xor(seed, threads, false)
+    }
+
+    pub fn new_with_xor(seed: u64, threads: usize, enable_xor: bool) -> Self {
         let cfg = nodus::PortfolioConfig {
             threads: threads.max(1),
             pin: nodus::PinMode::Off,
             base_config: nodus::SolverConfig {
                 seed,
-                enable_xor: false,
+                enable_xor,
                 ..nodus::SolverConfig::default()
             },
         };
-        let enable_xor = cfg.base_config.enable_xor;
         Self {
             solver: nodus::PortfolioSolver::new(0, cfg),
             n_vars: 0,
@@ -2233,6 +2240,8 @@ pub struct SatLnsConfig {
     /// Optional cap on remaining helpers (`rem_k - |T|`) before calling the SAT backend.
     /// When `Some(cap)` and a `NeedSat` window has `rem_k - |T| > cap`, skip solving it immediately.
     pub max_helpers: Option<usize>,
+    /// Enable `nodus` native Gauss-Jordan XOR engine (`enable_xor: true`) on in-process backends.
+    pub enable_xor: bool,
     pub solver_bin: PathBuf,
     pub tmp_dir: PathBuf,
     pub dump_cnfs: Option<PathBuf>,
@@ -2794,6 +2803,7 @@ pub fn run_sat_lns_f2<P: FnMut(&SatLnsProgress)>(
     match cfg.sat_backend {
         SatBackendKind::Nodus if cfg.sat_threads > 1 => {
             let sat_threads = cfg.sat_threads;
+            let enable_xor = cfg.enable_xor;
             let mut outer_cfg = cfg.clone();
             outer_cfg.threads = (cfg.threads / sat_threads).max(1);
             run_sat_lns_f2_with_backend(
@@ -2805,24 +2815,27 @@ pub fn run_sat_lns_f2<P: FnMut(&SatLnsProgress)>(
                     let seed = 0x9E37_79B9_7F4A_7C15u64
                         ^ ((pass_idx as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9))
                         ^ ((win_idx as u64).wrapping_mul(0x94D0_49BB_1331_11EB));
-                    NodusPortfolioBackend::new(seed, sat_threads)
+                    NodusPortfolioBackend::new_with_xor(seed, sat_threads, enable_xor)
                 },
                 on_progress,
             )
         }
-        SatBackendKind::Nodus => run_sat_lns_f2_with_backend(
-            mat,
-            slp_text,
-            cfg,
-            stop,
-            |pass_idx, win_idx| {
-                let seed = 0x9E37_79B9_7F4A_7C15u64
-                    ^ ((pass_idx as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9))
-                    ^ ((win_idx as u64).wrapping_mul(0x94D0_49BB_1331_11EB));
-                NodusBackend::new(seed)
-            },
-            on_progress,
-        ),
+        SatBackendKind::Nodus => {
+            let enable_xor = cfg.enable_xor;
+            run_sat_lns_f2_with_backend(
+                mat,
+                slp_text,
+                cfg,
+                stop,
+                |pass_idx, win_idx| {
+                    let seed = 0x9E37_79B9_7F4A_7C15u64
+                        ^ ((pass_idx as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9))
+                        ^ ((win_idx as u64).wrapping_mul(0x94D0_49BB_1331_11EB));
+                    NodusBackend::new_with_xor(seed, enable_xor)
+                },
+                on_progress,
+            )
+        }
         SatBackendKind::Kissat => {
             let pid = std::process::id();
             let solver = cfg.solver_bin.clone();
@@ -3044,6 +3057,7 @@ mod tests {
             threads: 1,
             sat_threads: 1,
             max_helpers: None,
+            enable_xor: false,
             solver_bin: PathBuf::new(),
             tmp_dir: std::env::temp_dir(),
             dump_cnfs: None,
@@ -4064,6 +4078,7 @@ mod tests {
             threads: 4,
             sat_threads,
             max_helpers: None,
+            enable_xor: false,
             solver_bin: PathBuf::new(),
             tmp_dir: std::env::temp_dir(),
             dump_cnfs: None,
@@ -4072,6 +4087,14 @@ mod tests {
         let stop = AtomicBool::new(false);
         let s1 = run_sat_lns_f2(&mat, slp, &mk_cfg(1), &stop, |_| {}).unwrap();
         let s2 = run_sat_lns_f2(&mat, slp, &mk_cfg(2), &stop, |_| {}).unwrap();
+        let mut cfg_x1 = mk_cfg(1);
+        cfg_x1.enable_xor = true;
+        let sx1 = run_sat_lns_f2(&mat, slp, &cfg_x1, &stop, |_| {}).unwrap();
+        let mut cfg_x2 = mk_cfg(2);
+        cfg_x2.enable_xor = true;
+        let sx2 = run_sat_lns_f2(&mat, slp, &cfg_x2, &stop, |_| {}).unwrap();
+        assert_eq!(s1.best_work_q, sx1.best_work_q, "xor=false vs xor=true (1T) mismatch");
+        assert_eq!(s2.best_work_q, sx2.best_work_q, "xor=false vs xor=true (2T) mismatch");
 
         assert_eq!(s1.best_work_q, s2.best_work_q, "sat_threads=1 vs 2 best_work_q mismatch");
         assert_eq!(s1.best_out_q, s2.best_out_q, "sat_threads=1 vs 2 best_out_q mismatch");
@@ -4356,6 +4379,7 @@ mod tests {
             threads: 1,
             sat_threads: 1,
             max_helpers: Some(3),
+            enable_xor: false,
             solver_bin: PathBuf::new(),
             tmp_dir: std::env::temp_dir(),
             dump_cnfs: None,

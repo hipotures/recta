@@ -448,6 +448,10 @@ enum Command {
         #[arg(long)]
         max_helpers: Option<usize>,
 
+        /// Enable `nodus` native Gauss-Jordan XOR engine (`enable_xor: true`) for in-process solving.
+        #[arg(long, default_value_t = false)]
+        enable_xor: bool,
+
         /// Path to external DIMACS solver binary (defaults to `kissat` in `PATH`).
         #[arg(long)]
         solver: Option<PathBuf>,
@@ -1682,6 +1686,7 @@ fn main() -> Result<()> {
             timeout_s,
             sat_threads,
             max_helpers,
+            enable_xor,
             solver,
             dump_cnfs,
             tmp_dir,
@@ -1743,6 +1748,7 @@ fn main() -> Result<()> {
                     cli.threads,
                     sat_threads,
                     max_helpers,
+                    enable_xor,
                     &solver_bin,
                     &tmp_dir,
                     cli.telemetry_interval_s,
@@ -1785,6 +1791,7 @@ fn main() -> Result<()> {
                     cli.threads,
                     sat_threads,
                     max_helpers,
+                    enable_xor,
                     &solver_bin,
                     &tmp_dir,
                     cli.telemetry_interval_s,
@@ -1835,6 +1842,7 @@ fn main() -> Result<()> {
                     threads: cli.threads,
                     sat_threads,
                     max_helpers,
+                    enable_xor,
                     solver_bin,
                     tmp_dir,
                     dump_cnfs: dump_cnfs.clone(),
@@ -2653,6 +2661,7 @@ fn run_sat_lns_candidates(
     threads: usize,
     sat_threads: usize,
     max_helpers: Option<usize>,
+    enable_xor: bool,
     solver_bin: &Path,
     tmp_dir: &Path,
     telemetry_interval_s: f64,
@@ -2704,6 +2713,7 @@ fn run_sat_lns_candidates(
             threads,
             sat_threads,
             max_helpers,
+            enable_xor,
             solver_bin: solver_bin.to_path_buf(),
             tmp_dir: tmp_dir.to_path_buf(),
             dump_cnfs: None,
@@ -2826,6 +2836,7 @@ fn run_sat_lns_bundle(
     threads: usize,
     sat_threads: usize,
     max_helpers: Option<usize>,
+    enable_xor: bool,
     solver_bin: &Path,
     tmp_dir: &Path,
     telemetry_interval_s: f64,
@@ -2866,6 +2877,7 @@ fn run_sat_lns_bundle(
             threads,
             sat_threads,
             max_helpers,
+            enable_xor,
             solver_bin: solver_bin.to_path_buf(),
             tmp_dir: tmp_dir.to_path_buf(),
             dump_cnfs: None,
