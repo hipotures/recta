@@ -622,7 +622,7 @@ fn transpose_i64(m: &[Vec<i64>]) -> Vec<Vec<i64>> {
     out
 }
 
-fn f2_vec_invariants(rows: &[u64]) -> (usize, usize) {
+pub(crate) fn f2_vec_invariants(rows: &[u64]) -> (usize, usize) {
     let mut seen = std::collections::HashSet::new();
     let mut uniq_nz = 0usize;
     for &v in rows {

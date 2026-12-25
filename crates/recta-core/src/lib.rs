@@ -21,6 +21,7 @@ pub mod export_npy;
 pub mod fast_hash;
 pub mod flip_f2;
 pub mod format;
+pub mod import_json;
 pub mod rank_lns_f2;
 pub mod rng;
 pub mod sat_lns;

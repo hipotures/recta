@@ -19,6 +19,7 @@ use recta_core::cob_f2::{
     run_cob_iso_f2, verify_cob_factorization_f2,
 };
 use recta_core::cob_q::{CobQConfig, run_cob_exact_zt, run_cob_q};
+use recta_core::import_json::{import_json_path, scan_f2_scheme_txt_dirs};
 use recta_core::format::{
     SmsMatrix, verify_brent_f2, verify_brent_fp, verify_brent_q, verify_slp_text,
     verify_slp_text_opts, write_atomic_text,
@@ -666,6 +667,48 @@ enum Command {
         /// Output directory for verified `.sms` triples.
         #[arg(long)]
         out_dir: PathBuf,
+    },
+
+    /// Import `dronperminov` dense or sparse `_reduced.json` scheme(s) into verified `.sms` triples.
+    ImportJson {
+        /// Path to a `.json` file or directory of `.json` files.
+        #[arg(long)]
+        input: PathBuf,
+
+        /// Algebraic domain to verify and export: `q` or `f2`.
+        #[arg(long, default_value = "q")]
+        ring: String,
+
+        /// Output directory for verified `<stem>_{L,R,P}.sms` triples.
+        #[arg(long)]
+        out_dir: PathBuf,
+
+        /// Also emit `fmm`-compatible `<stem>.scheme.txt` (`F2` only).
+        #[arg(long)]
+        emit_scheme_txt: bool,
+    },
+
+    /// Scan `.scheme.txt` directories for any `<m>x<k>x<n>` `F_2` shape, dedup by `GL(d, F_2)` orbits, and export top-K `.sms` triples.
+    ScanF2Dir {
+        /// One or more input directories/files containing `.scheme.txt` schemes.
+        #[arg(long, required = true)]
+        dir: Vec<PathBuf>,
+
+        /// Tensor dimensions `MxKxN` (e.g. `3x3x3`, `3x4x4`, `2x4x4`, `4x4x4`).
+        #[arg(long)]
+        dims: String,
+
+        /// Optional maximum rank filter.
+        #[arg(long)]
+        max_rank: Option<usize>,
+
+        /// Maximum number of top distinct orbits to export.
+        #[arg(long, default_value_t = 12)]
+        top_k: usize,
+
+        /// Optional output directory for exported `orbXXX_{L,R,P}.sms` triples.
+        #[arg(long)]
+        out_dir: Option<PathBuf>,
     },
 
     /// Exact SSA sign-transfer / unary-negation absorption pass on a 6-file `Q`/`Z` CoB bundle.
@@ -2553,6 +2596,67 @@ fn main() -> Result<()> {
                         exp.rank, exp.c_order, exp.nnz
                     );
                 }
+            }
+        }
+
+        Command::ImportJson {
+            input,
+            ring,
+            out_dir,
+            emit_scheme_txt,
+        } => {
+            let rk = RingKind::parse(&ring)?;
+            let exps = import_json_path(&input, rk, &out_dir, emit_scheme_txt)?;
+            for exp in &exps {
+                println!(
+                    "IMPORT-JSON {} <{},{},{}:{}> ring={rk} order={:?} nnz={} pairs={:?} (sum={}) deps3={:?} (sum={}) BRENT=OK",
+                    exp.label,
+                    exp.m,
+                    exp.k,
+                    exp.n,
+                    exp.rank,
+                    exp.c_order,
+                    exp.nnz,
+                    exp.pairs,
+                    exp.pairs.iter().sum::<usize>(),
+                    exp.deps3,
+                    exp.deps3.iter().sum::<usize>()
+                );
+            }
+            println!("IMPORT-JSON-TOTAL {} verified", exps.len());
+        }
+
+        Command::ScanF2Dir {
+            dir,
+            dims,
+            max_rank,
+            top_k,
+            out_dir,
+        } => {
+            let (m, k, n) = parse_dims_triple(&dims)?;
+            let sum = scan_f2_scheme_txt_dirs(&dir, m, k, n, max_rank, top_k, out_dir.as_deref())?;
+            println!(
+                "SCAN-F2-DIR <{m},{k},{n}> files={} verified={} invalid={} unique_schemes={} unique_orbits={} min_rank={}",
+                sum.files_seen,
+                sum.verified,
+                sum.invalid,
+                sum.unique_schemes,
+                sum.unique_orbits,
+                sum.min_rank
+            );
+            for (i, s) in sum.exported.iter().enumerate() {
+                println!(
+                    "  orb{:03} rank={} nnz={} pairs={:?} (sum={}) deps3={:?} (sum={}) order={:?} label={}",
+                    i,
+                    s.rank,
+                    s.nnz,
+                    s.pairs,
+                    s.pairs.iter().sum::<usize>(),
+                    s.deps3,
+                    s.deps3.iter().sum::<usize>(),
+                    s.c_order,
+                    s.label
+                );
             }
         }
 
