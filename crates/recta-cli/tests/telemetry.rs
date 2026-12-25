@@ -292,5 +292,76 @@ shape=4x4x4
     ]);
     assert_spool_empty(&spool_off);
     let _ = fs::remove_dir_all(&spool_off);
+
+    // Also verify `rank-lns` emits valid Visualis v1 layout and respects `--no-telemetry`.
+    let spool_rl = fresh_temp_dir("ranklns-on");
+    let exp_rl = "test-ranklns-on";
+    run_ok(&[
+        "rank-lns",
+        "--input",
+        seed_s,
+        "--min-m",
+        "4",
+        "--max-m",
+        "5",
+        "--max-subsets",
+        "2",
+        "--timeout-s",
+        "1",
+        "--threads",
+        "2",
+        "--visualis-spool",
+        spool_rl.to_str().unwrap(),
+        "--experiment-id",
+        exp_rl,
+        "--telemetry-interval-s",
+        "0.25",
+    ]);
+    assert_valid_spool(&spool_rl, exp_rl);
+    if let Some(home) = std::env::var_os("HOME") {
+        let vis = PathBuf::from(home).join(".local/bin/visualis");
+        if vis.is_file() {
+            let exp_dir = spool_rl.join(exp_rl);
+            let mut files = vec![exp_dir.join("definitions/00000001.json")];
+            for e in fs::read_dir(exp_dir.join("pending")).unwrap() {
+                files.push(e.unwrap().path());
+            }
+            let out = Command::new(&vis)
+                .arg("validate")
+                .arg("--check-layout")
+                .args(&files)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "visualis validate --check-layout failed for rank-lns:\nstdout:\n{}\nstderr:\n{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr),
+            );
+        }
+    }
+    let _ = fs::remove_dir_all(&spool_rl);
+
+    let spool_rl_off = fresh_temp_dir("ranklns-off");
+    run_ok(&[
+        "rank-lns",
+        "--input",
+        seed_s,
+        "--min-m",
+        "4",
+        "--max-m",
+        "5",
+        "--max-subsets",
+        "1",
+        "--timeout-s",
+        "1",
+        "--visualis-spool",
+        spool_rl_off.to_str().unwrap(),
+        "--experiment-id",
+        "test-ranklns-off",
+        "--no-telemetry",
+    ]);
+    assert_spool_empty(&spool_rl_off);
+    let _ = fs::remove_dir_all(&spool_rl_off);
     let _ = fs::remove_dir_all(&work);
 }

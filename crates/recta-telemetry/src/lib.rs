@@ -356,6 +356,34 @@ pub struct FlipHuntSample {
     pub top_rows: Vec<FlipHuntRow>,
 }
 
+#[derive(Clone, Debug)]
+pub struct RankLnsRow {
+    pub cand: String,
+    pub rank: usize,
+    pub est_core: usize,
+    pub bp_split: String,
+    pub uniq_counts: String,
+    pub uniq_sum: usize,
+    pub nnz: usize,
+    pub pairs: usize,
+    pub from_m: usize,
+}
+
+#[derive(Clone, Debug)]
+pub struct RankLnsSample {
+    pub status: &'static str,
+    pub elapsed_s: f64,
+    pub subsets_tried: usize,
+    pub subsets_total: usize,
+    pub sat_hits: usize,
+    pub unsat: usize,
+    pub timeouts: usize,
+    pub unique_r47: usize,
+    pub pairs_unlocked: usize,
+    pub best_est_core: usize,
+    pub top_rows: Vec<RankLnsRow>,
+}
+
 /// Modular telemetry sink boundary. Zero allocations when disabled (`NoopSink`).
 pub trait TelemetrySink: Send {
     fn experiment_id(&self) -> Option<&str> {
@@ -367,6 +395,7 @@ pub trait TelemetrySink: Send {
     fn emit_sat_lns(&mut self, _sample: &SatLnsSample) {}
     fn emit_subcommand(&mut self, _sample: &SubcommandSample) {}
     fn emit_flip_hunt(&mut self, _sample: &FlipHuntSample) {}
+    fn emit_rank_lns(&mut self, _sample: &RankLnsSample) {}
     fn finish(&mut self, _status: &str) {}
 }
 
@@ -1150,6 +1179,136 @@ pub fn flip_hunt_definition(
     def
 }
 
+/// Build a canonical Visualis v1 definition for `recta rank-lns`.
+pub fn rank_lns_definition(
+    experiment_id: &str,
+    title: &str,
+    source: &str,
+) -> Value {
+    let num = |id: &str, label: &str, unit: &str, nullable: bool, precision: u64| {
+        json!({"id": id, "type": "number", "label": label, "unit": unit, "nullable": nullable, "precision": precision})
+    };
+    let int_dim = |id: &str, label: &str, min: u64| {
+        json!({"id": id, "type": "integer", "domain": "discrete", "min": min, "quantization": 1, "label": label})
+    };
+    let eff_title = resolve_title(title);
+    let mut def = json!({
+        "protocol_version": 1,
+        "experiment_id": experiment_id,
+        "version": 1,
+        "title": eff_title,
+        "description": format!("recta subspace-compressed F2 Subset-SAT (Rank-LNS) on {source}. Every retained replacement verified 4096/4096 Brent F2."),
+        "datasets": [
+            {
+                "id": "ranklns-progress-v1",
+                "mode": "append",
+                "dimensions": [
+                    {"id": "time", "type": "time", "domain": "temporal"},
+                    num("elapsed_s", "Elapsed", "s", false, 2),
+                    int_dim("subsets_tried", "Subsets tried", 0),
+                    int_dim("subsets_total", "Subsets total", 0),
+                    num("subsets_per_s", "Subsets/s", "sub/s", true, 2),
+                    int_dim("sat_hits", "SAT hits", 0),
+                    int_dim("unsat", "UNSAT", 0),
+                    int_dim("timeouts", "Timeouts", 0),
+                    int_dim("unique_r47", "Unique r47", 0),
+                    int_dim("pairs_unlocked", "Pairs unlocked", 0),
+                    int_dim("best_est_core", "Best est CORE", 0)
+                ]
+            },
+            {
+                "id": "ranklns-kpis-v1",
+                "mode": "snapshot",
+                "dimensions": [
+                    int_dim("subsets_tried", "Subsets tried", 0),
+                    int_dim("subsets_total", "Subsets total", 0),
+                    int_dim("sat_hits", "SAT hits", 0),
+                    int_dim("unsat", "UNSAT", 0),
+                    int_dim("timeouts", "Timeouts", 0),
+                    int_dim("unique_r47", "Unique r47", 0),
+                    int_dim("pairs_unlocked", "Pairs unlocked", 0),
+                    int_dim("best_est_core", "Best est CORE", 0),
+                    {"id": "a2_run_id", "type": "string", "label": "A2 run"}
+                ]
+            },
+            {
+                "id": "ranklns-top-v1",
+                "mode": "snapshot",
+                "dimensions": [
+                    {"id": "cand", "type": "string", "domain": "categorical", "label": "Candidate"},
+                    int_dim("rank", "Rank", 0),
+                    int_dim("est_core", "Est CORE", 0),
+                    {"id": "bp_split", "type": "string", "label": "BP split"},
+                    {"id": "uniq_counts", "type": "string", "label": "Unique rows"},
+                    int_dim("uniq_sum", "Unique sum", 0),
+                    int_dim("nnz", "NNZ", 0),
+                    int_dim("pairs", "Flip pairs", 0),
+                    int_dim("from_m", "Subset m", 0)
+                ]
+            }
+        ],
+        "widgets": [
+            {"id": "kpi-tried", "title": "Subsets tried", "kind": "kpi", "datasets": ["ranklns-kpis-v1"], "field": "subsets_tried", "reduce": "last"},
+            {"id": "kpi-sat", "title": "SAT hits", "kind": "kpi", "datasets": ["ranklns-kpis-v1"], "field": "sat_hits", "reduce": "last"},
+            {"id": "kpi-unsat", "title": "UNSAT", "kind": "kpi", "datasets": ["ranklns-kpis-v1"], "field": "unsat", "reduce": "last"},
+            {"id": "kpi-to", "title": "Timeouts", "kind": "kpi", "datasets": ["ranklns-kpis-v1"], "field": "timeouts", "reduce": "last"},
+            {"id": "kpi-uniq", "title": "Unique r47", "kind": "kpi", "datasets": ["ranklns-kpis-v1"], "field": "unique_r47", "reduce": "last"},
+            {"id": "kpi-pairs", "title": "Pairs unlocked", "kind": "kpi", "datasets": ["ranklns-kpis-v1"], "field": "pairs_unlocked", "reduce": "last"},
+            {"id": "kpi-core", "title": "Best est CORE", "kind": "kpi", "datasets": ["ranklns-kpis-v1"], "field": "best_est_core", "reduce": "min"},
+            {
+                "id": "throughput-progress",
+                "title": "Subsets solved and throughput",
+                "kind": "chart",
+                "datasets": ["ranklns-progress-v1"],
+                "option": {
+                    "xAxis": {"type": "value", "name": "Elapsed (s)"},
+                    "yAxis": [
+                        {"type": "value", "min": 0, "minInterval": 1, "name": "Subsets", "position": "left"},
+                        {"type": "value", "min": 0, "name": "sub/s", "position": "right"}
+                    ],
+                    "series": [
+                        {"name": "SAT hits", "type": "line", "step": "end", "showSymbol": false, "datasetIndex": 0, "yAxisIndex": 0, "encode": {"x": "elapsed_s", "y": "sat_hits"}},
+                        {"name": "UNSAT", "type": "line", "step": "end", "showSymbol": false, "datasetIndex": 0, "yAxisIndex": 0, "encode": {"x": "elapsed_s", "y": "unsat"}},
+                        {"name": "Subsets/s", "type": "line", "showSymbol": false, "datasetIndex": 0, "yAxisIndex": 1, "encode": {"x": "elapsed_s", "y": "subsets_per_s"}}
+                    ]
+                }
+            },
+            {
+                "id": "discovery-progress",
+                "title": "Unique r47 orbits and flip-pairs unlocked",
+                "kind": "chart",
+                "datasets": ["ranklns-progress-v1"],
+                "option": {
+                    "xAxis": {"type": "value", "name": "Elapsed (s)"},
+                    "yAxis": [
+                        {"type": "value", "min": 0, "minInterval": 1, "name": "Count", "position": "left"},
+                        {"type": "value", "scale": true, "minInterval": 1, "name": "Est CORE", "position": "right"}
+                    ],
+                    "series": [
+                        {"name": "Unique r47", "type": "line", "step": "end", "showSymbol": true, "datasetIndex": 0, "yAxisIndex": 0, "encode": {"x": "elapsed_s", "y": "unique_r47"}},
+                        {"name": "Pairs unlocked", "type": "line", "step": "end", "showSymbol": true, "datasetIndex": 0, "yAxisIndex": 0, "encode": {"x": "elapsed_s", "y": "pairs_unlocked"}},
+                        {"name": "Best est CORE", "type": "line", "step": "end", "showSymbol": true, "datasetIndex": 0, "yAxisIndex": 1, "encode": {"x": "elapsed_s", "y": "best_est_core"}}
+                    ]
+                }
+            },
+            {"id": "top-table", "title": "Top discovered schemes", "kind": "table", "datasets": ["ranklns-top-v1"]}
+        ],
+        "layout": [
+            {
+                "title": eff_title,
+                "panels": [
+                    {"title": "Solver outcomes", "columns": 4, "widgets": ["kpi-tried", "kpi-sat", "kpi-unsat", "kpi-to"]},
+                    {"title": "Discoveries", "columns": 3, "widgets": ["kpi-uniq", "kpi-pairs", "kpi-core"]},
+                    {"title": "Progress", "columns": 2, "widgets": ["throughput-progress", "discovery-progress"]},
+                    {"title": "Top discovered schemes", "columns": 1, "widgets": ["top-table"]}
+                ]
+            }
+        ]
+    });
+    attach_session(&mut def, &eff_title, "rank-lns", "F2 Rank-LNS");
+    def
+}
+
 /// Asynchronous bounded Visualis v1 publisher (never blocks the solver hot path).
 pub struct VisualisSink {
     experiment_id: String,
@@ -1605,6 +1764,65 @@ impl TelemetrySink for VisualisSink {
             })
             .collect();
         ds.insert("fliphunt-top-v1".into(), Value::Array(rows));
+        self.send_datasets(ds, s.status);
+    }
+
+    fn emit_rank_lns(&mut self, s: &RankLnsSample) {
+        let a2_run_id = std::env::var("A2_RUN_ID").unwrap_or_default();
+        let sps = if s.elapsed_s > 0.0 {
+            Some(s.subsets_tried as f64 / s.elapsed_s)
+        } else {
+            None
+        };
+        let mut ds = Map::new();
+        ds.insert(
+            "ranklns-progress-v1".into(),
+            json!([{
+                "time": now_utc_rfc3339(),
+                "elapsed_s": s.elapsed_s,
+                "subsets_tried": s.subsets_tried,
+                "subsets_total": s.subsets_total,
+                "subsets_per_s": sps,
+                "sat_hits": s.sat_hits,
+                "unsat": s.unsat,
+                "timeouts": s.timeouts,
+                "unique_r47": s.unique_r47,
+                "pairs_unlocked": s.pairs_unlocked,
+                "best_est_core": s.best_est_core
+            }]),
+        );
+        ds.insert(
+            "ranklns-kpis-v1".into(),
+            json!([{
+                "subsets_tried": s.subsets_tried,
+                "subsets_total": s.subsets_total,
+                "sat_hits": s.sat_hits,
+                "unsat": s.unsat,
+                "timeouts": s.timeouts,
+                "unique_r47": s.unique_r47,
+                "pairs_unlocked": s.pairs_unlocked,
+                "best_est_core": s.best_est_core,
+                "a2_run_id": a2_run_id
+            }]),
+        );
+        let rows: Vec<Value> = s
+            .top_rows
+            .iter()
+            .map(|r| {
+                json!({
+                    "cand": r.cand,
+                    "rank": r.rank,
+                    "est_core": r.est_core,
+                    "bp_split": r.bp_split,
+                    "uniq_counts": r.uniq_counts,
+                    "uniq_sum": r.uniq_sum,
+                    "nnz": r.nnz,
+                    "pairs": r.pairs,
+                    "from_m": r.from_m
+                })
+            })
+            .collect();
+        ds.insert("ranklns-top-v1".into(), Value::Array(rows));
         self.send_datasets(ds, s.status);
     }
 

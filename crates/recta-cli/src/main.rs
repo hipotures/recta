@@ -7,6 +7,7 @@ use recta_core::backend::{BackendKind, CpuBackend, KernelBounds, SearchBackend};
 use recta_core::bundle::{parse_dims_triple, verify_bundle};
 use recta_core::circuit::Circuit;
 use recta_core::flip_f2::{F2Scheme4x4, FlipHuntConfig, run_flip_hunt_with_progress};
+use recta_core::rank_lns_f2::{RankLnsConfig, mine_kruskal_subsets, run_rank_lns_f2, subset_spectrum};
 use recta_core::cob_f2::{
     CobF2Config, CobF2Leg, dims_from_cols, load_triple, run_cob_exact_f2, run_cob_f2,
     run_cob_iso_f2, verify_cob_factorization_f2,
@@ -23,10 +24,11 @@ use recta_core::synth_f2::{BpConfig, synthesize_f2_matrix, synthesize_f2_matrix_
 use recta_core::synth_q::{OptQConfig, synthesize_matrix, synthesize_matrix_with_progress};
 use recta_core::topology::{CpuTopology, PinMode};
 use recta_telemetry::{
-    CobF2Sample, CobQSample, FlipHuntRow, FlipHuntSample, NoopSink, OptSample, SatLnsQRemBucket,
-    SatLnsSample, SubcommandSample, TelemetrySink, VisualisSink, a2_stop_requested,
-    cob_f2_definition, cob_q_definition, configured_spool, flip_hunt_definition, fresh_uuid_hex,
-    opt_definition, register_a2_experiment, sat_lns_definition, subcommand_definition,
+    CobF2Sample, CobQSample, FlipHuntRow, FlipHuntSample, NoopSink, OptSample, RankLnsRow,
+    RankLnsSample, SatLnsQRemBucket, SatLnsSample, SubcommandSample, TelemetrySink, VisualisSink,
+    a2_stop_requested, cob_f2_definition, cob_q_definition, configured_spool,
+    flip_hunt_definition, fresh_uuid_hex, opt_definition, rank_lns_definition,
+    register_a2_experiment, sat_lns_definition, subcommand_definition,
 };
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -496,6 +498,61 @@ enum Command {
         /// Emit N Brent-verified kicked `.scheme.txt`/`.sms` starts to `--out-dir` and exit.
         #[arg(long, default_value_t = 0)]
         emit_kicked: usize,
+    },
+
+    /// Exact subspace-compressed `F_2` Subset-SAT (`Rank-LNS`) over Kruskal-violation subsets.
+    RankLns {
+        /// Seed scheme path (`.scheme.txt` or `<prefix>` for `<prefix>_{L,R,P}.sms`). Repeatable.
+        #[arg(long = "input", required = true)]
+        inputs: Vec<String>,
+
+        /// Minimum subset size `m`.
+        #[arg(long, default_value_t = 4)]
+        min_m: usize,
+
+        /// Maximum subset size `m`.
+        #[arg(long, default_value_t = 7)]
+        max_m: usize,
+
+        /// Maximum mined subsets to solve (sorted by tightest Kruskal slack, then volume).
+        #[arg(long, default_value_t = 200)]
+        max_subsets: usize,
+
+        /// Maximum projected tensor volume `d_U * d_V * d_W`.
+        #[arg(long, default_value_t = 256)]
+        max_vol: usize,
+
+        /// Augment smallest-dim leg with external vectors (`0` or `1`).
+        #[arg(long, default_value_t = 0)]
+        augment_ext: usize,
+
+        /// Maximum distinct alternative decompositions to harvest per subset.
+        #[arg(long, default_value_t = 4)]
+        max_alts_per_subset: usize,
+
+        /// Per-subset SAT timeout in seconds.
+        #[arg(long, default_value_t = 2)]
+        timeout_s: u64,
+
+        /// Enable `nodus` native XOR engine (`enable_xor: true`).
+        #[arg(long)]
+        enable_xor: bool,
+
+        /// Fast BP evaluation runs per leg on each new unique `r47` scheme.
+        #[arg(long, default_value_t = 4)]
+        bp_runs: usize,
+
+        /// Deterministic PRNG seed.
+        #[arg(long, default_value_t = 42)]
+        seed: u64,
+
+        /// Print the `(m, d_U, d_V, d_W)` Kruskal-violation spectrum and exit without solving.
+        #[arg(long)]
+        spectrum_only: bool,
+
+        /// Optional output directory for unique new `.scheme.txt` and `.sms` triples.
+        #[arg(long)]
+        out_dir: Option<PathBuf>,
     },
 }
 
@@ -1968,6 +2025,146 @@ fn main() -> Result<()> {
             }
             if let Some(od) = out_dir {
                 println!("  wrote {} candidates to {}", sum.candidates.len(), od.display());
+            }
+        }
+
+        Command::RankLns {
+            inputs,
+            min_m,
+            max_m,
+            max_subsets,
+            max_vol,
+            augment_ext,
+            max_alts_per_subset,
+            timeout_s,
+            enable_xor,
+            bp_runs,
+            seed,
+            spectrum_only,
+            out_dir,
+        } => {
+            let mut seeds = Vec::with_capacity(inputs.len());
+            for raw in &inputs {
+                let p = Path::new(raw);
+                let name = p
+                    .file_stem()
+                    .map(|s| s.to_string_lossy().to_string())
+                    .unwrap_or_else(|| raw.clone());
+                let sch = F2Scheme4x4::load_auto(p)
+                    .with_context(|| format!("failed to load rank-lns seed {raw}"))?;
+                seeds.push((name, sch));
+            }
+            let aug = augment_ext > 0;
+            if spectrum_only {
+                for (si, (name, sch)) in seeds.iter().enumerate() {
+                    let insts = mine_kruskal_subsets(
+                        sch,
+                        si,
+                        min_m,
+                        max_m,
+                        max_subsets,
+                        max_vol,
+                        aug,
+                        seed ^ ((si as u64 + 1) * 0xBF58_476D_1CE4_E5B9),
+                    );
+                    let spec = subset_spectrum(&insts);
+                    let tight = insts.iter().filter(|i| i.kruskal_slack() <= 0).count();
+                    let s1 = insts.iter().filter(|i| i.kruskal_slack() == 1).count();
+                    println!(
+                        "SPECTRUM {name}: total={} (slack<=0: {tight}, slack==1: {s1}) aug={aug} max_vol={max_vol}",
+                        insts.len()
+                    );
+                    for ((m, d0, d1, d2), cnt) in spec {
+                        let slack = (d0 + d1 + d2) as isize - (2 * m) as isize;
+                        println!("  m={m} dims=({d0},{d1},{d2}) vol={} slack={slack:+} count={cnt}", d0 * d1 * d2);
+                    }
+                }
+                return Ok(());
+            }
+            let src = format!("m={min_m}..{max_m} aug={} xor={enable_xor}", usize::from(aug));
+            let mut sink = open_sink(
+                cli.no_telemetry,
+                cli.visualis_spool.as_deref(),
+                cli.experiment_id.as_deref(),
+                |eid| rank_lns_definition(eid, &format!("F2 Rank-LNS · {src}"), &src),
+            )?;
+            let stop = AtomicBool::new(false);
+            let cfg = RankLnsConfig {
+                seeds,
+                min_m,
+                max_m,
+                max_subsets,
+                max_vol,
+                augment_ext: aug,
+                max_alts_per_subset,
+                timeout_ms: timeout_s.saturating_mul(1000).max(1),
+                threads: cli.threads,
+                enable_xor,
+                bp_runs,
+                seed,
+                out_dir: out_dir.clone(),
+                telemetry_interval_s: cli.telemetry_interval_s,
+            };
+            let sum = match run_rank_lns_f2(&cfg, &stop, |p| {
+                if a2_stop_requested() {
+                    stop.store(true, Ordering::Relaxed);
+                }
+                let rows: Vec<RankLnsRow> = p
+                    .top
+                    .iter()
+                    .enumerate()
+                    .map(|(i, c)| RankLnsRow {
+                        cand: format!("new{i:03}"),
+                        rank: c.rank,
+                        est_core: c.est_core,
+                        bp_split: format!("{:?}", c.bp_split),
+                        uniq_counts: format!("{:?}", c.unique_counts),
+                        uniq_sum: c.uniq_sum,
+                        nnz: c.nnz,
+                        pairs: c.pairs,
+                        from_m: c.from_m,
+                    })
+                    .collect();
+                sink.emit_rank_lns(&RankLnsSample {
+                    status: p.status,
+                    elapsed_s: p.elapsed_s,
+                    subsets_tried: p.subsets_tried,
+                    subsets_total: p.subsets_total,
+                    sat_hits: p.sat_hits,
+                    unsat: p.unsat,
+                    timeouts: p.timeouts,
+                    unique_r47: p.unique_r47,
+                    pairs_unlocked: p.pairs_unlocked,
+                    best_est_core: p.best_est_core,
+                    top_rows: rows,
+                });
+            }) {
+                Ok(v) => v,
+                Err(e) => {
+                    sink.finish("failed");
+                    return Err(e);
+                }
+            };
+            println!(
+                "RANK-LNS tried={}/{} sat_hits={} unsat={} timeout={} unique_new={} pairs_unlocked={} min_rank={} t={:.2}s VERIFIED",
+                sum.subsets_tried,
+                sum.subsets_total,
+                sum.sat_hits,
+                sum.unsat,
+                sum.timeouts,
+                sum.unique_new_r47,
+                sum.pairs_unlocked,
+                sum.min_rank_seen,
+                sum.elapsed_s,
+            );
+            for (i, c) in sum.candidates.iter().take(15).enumerate() {
+                println!(
+                    "  new{i:03} rank={} est_core={} bp={:?} uniq={:?} (sum={}) nnz={} pairs={} from_m={} src={}",
+                    c.rank, c.est_core, c.bp_split, c.unique_counts, c.uniq_sum, c.nnz, c.pairs, c.from_m, c.label
+                );
+            }
+            if let Some(od) = out_dir {
+                println!("  wrote {} new schemes to {}", sum.candidates.len(), od.display());
             }
         }
     }

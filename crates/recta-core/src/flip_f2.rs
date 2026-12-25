@@ -328,6 +328,17 @@ fn reduce_terms(terms: &mut Vec<(u16, u16, u16)>) {
 
 /// Apply one exact rank-preserving flip to `(terms[i], terms[j])` on `leg` with orientation `variant`.
 #[inline]
+pub(crate) fn apply_flip_pub(terms: &mut [(u16, u16, u16)], i: usize, j: usize, leg: usize, variant: bool) {
+    apply_flip(terms, i, j, leg, variant);
+}
+
+/// Simplify zero terms or pairs agreeing on 2 legs (instant rank reduction).
+pub(crate) fn reduce_terms_pub(terms: &mut Vec<(u16, u16, u16)>) {
+    reduce_terms(terms);
+}
+
+/// Apply one exact rank-preserving flip to `(terms[i], terms[j])` on `leg` with orientation `variant`.
+#[inline]
 fn apply_flip(terms: &mut [(u16, u16, u16)], i: usize, j: usize, leg: usize, variant: bool) {
     match (leg, variant) {
         (0, false) => {
