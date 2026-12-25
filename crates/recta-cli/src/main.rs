@@ -6,6 +6,7 @@ use recta_core::algebra::{RingKind, exact_leading_constant};
 use recta_core::backend::{BackendKind, CpuBackend, KernelBounds, SearchBackend};
 use recta_core::bundle::{parse_dims_triple, verify_bundle};
 use recta_core::catalog_f2::{CatalogScanConfig, scan_catalog_files};
+use recta_core::export_npy::{extract_raw_triples_from_npy, orient_and_verify_triple, write_verified_export};
 use recta_core::circuit::Circuit;
 use recta_core::flip_f2::{F2Scheme4x4, FlipHuntConfig, run_flip_hunt_with_progress};
 use recta_core::rank_lns_f2::{
@@ -155,6 +156,10 @@ enum Command {
         /// Alternative-basis dimension `d`.
         #[arg(long)]
         d: usize,
+
+        /// Optional tensor dimensions `MxKxN` (required for rectangular `F_2` single-leg CoB).
+        #[arg(long)]
+        dims: Option<String>,
 
         /// Restrict `F_2` CoB search to a single leg (`all`, `l`, `r`, or `p`).
         #[arg(long, default_value = "all")]
@@ -630,6 +635,33 @@ enum Command {
         #[arg(long)]
         out_dir: Option<PathBuf>,
     },
+
+    /// Export exact signed-integer (`Q`) or `F_2` `.sms` triples from NumPy `.npy` (including pickled `|O` 3-arrays).
+    ExportNpy {
+        /// Path to the `.npy` file.
+        #[arg(long)]
+        input: PathBuf,
+
+        /// Tensor dimensions `MxKxN` (e.g. `4x4x4`, `3x3x3`, `3x4x4`, `2x4x4`).
+        #[arg(long)]
+        dims: String,
+
+        /// Algebraic domain to verify and export: `q` (exact signed integers) or `f2`.
+        #[arg(long, default_value = "q")]
+        ring: String,
+
+        /// Comma-separated factorization indices for `(N, R, 3, D)` catalogs (empty = all).
+        #[arg(long)]
+        indices: Option<String>,
+
+        /// Stem prefix for written `<out_dir>/<stem>[_<idx>]_{L,R,P}.sms` files.
+        #[arg(long, default_value = "scheme")]
+        name: String,
+
+        /// Output directory for verified `.sms` triples.
+        #[arg(long)]
+        out_dir: PathBuf,
+    },
 }
 
 static CLI_SESSION_OPTS: OnceLock<(Option<String>, Option<String>)> = OnceLock::new();
@@ -1025,6 +1057,7 @@ fn main() -> Result<()> {
             matrix,
             ring,
             d,
+            dims,
             leg,
             top_k,
             transpose,
@@ -1046,6 +1079,7 @@ fn main() -> Result<()> {
             if ring_kind == RingKind::F2 {
                 let pfx = prefix.context("F2 cob requires --prefix")?;
                 let leg_kind = CobF2Leg::parse(&leg)?;
+                let dims_opt = dims.as_deref().map(parse_dims_triple).transpose()?;
                 let (l, _, _) = load_triple(&pfx)?;
                 let rank = l.rows;
                 let floor_core = match leg_kind {
@@ -1054,10 +1088,13 @@ fn main() -> Result<()> {
                     CobF2Leg::L | CobF2Leg::R => rank.saturating_sub(d),
                 };
                 let src = pfx.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "scheme".into());
+                let dims_lbl = dims_opt
+                    .map(|(m, k, n)| format!("{m}x{k}x{n}"))
+                    .unwrap_or_else(|| "auto".into());
                 let vis_title = if leg_kind == CobF2Leg::All {
-                    format!("4x4:{rank} F2 CoB d={d} · {src}")
+                    format!("{dims_lbl}:{rank} F2 CoB d={d} · {src}")
                 } else {
-                    format!("4x4:{rank} F2 CoB d={d} leg={} · {src}", leg_kind.label())
+                    format!("{dims_lbl}:{rank} F2 CoB d={d} leg={} · {src}", leg_kind.label())
                 };
                 let mut sink = open_sink(
                     cli.no_telemetry,
@@ -1067,6 +1104,7 @@ fn main() -> Result<()> {
                 )?;
                 let cfg = CobF2Config {
                     prefix: pfx,
+                    dims: dims_opt,
                     d,
                     leg: leg_kind,
                     top_k: top_k.max(1),
@@ -2436,6 +2474,51 @@ fn main() -> Result<()> {
                 ],
             });
         }
+
+        Command::ExportNpy {
+            input,
+            dims,
+            ring,
+            indices,
+            name,
+            out_dir,
+        } => {
+            let (m, k, n) = parse_dims_triple(&dims)?;
+            let rk = RingKind::parse(&ring)?;
+            let idxs: Vec<usize> = match indices {
+                Some(s) if !s.trim().is_empty() => s
+                    .split(',')
+                    .map(|tok| tok.trim().parse::<usize>().context("invalid index in --indices"))
+                    .collect::<Result<Vec<_>>>()?,
+                _ => Vec::new(),
+            };
+            let raws = extract_raw_triples_from_npy(&input, &idxs)?;
+            for raw in &raws {
+                let exp = orient_and_verify_triple(raw, m, k, n, rk)?;
+                let stem = if raws.len() == 1 && idxs.is_empty() {
+                    name.clone()
+                } else {
+                    format!("{name}_{}", raw.label)
+                };
+                write_verified_export(&exp, &out_dir, &stem)?;
+                if rk == RingKind::F2 {
+                    println!(
+                        "EXPORT-NPY {stem} <{m},{k},{n}:{}> ring=F2 order={:?} nnz={} pairs={:?} deps3={:?} (sum={}) BRENT=OK",
+                        exp.rank,
+                        exp.c_order,
+                        exp.nnz,
+                        exp.pairs,
+                        exp.deps3,
+                        exp.deps3.iter().sum::<usize>()
+                    );
+                } else {
+                    println!(
+                        "EXPORT-NPY {stem} <{m},{k},{n}:{}> ring={rk} order={:?} nnz={} BRENT=OK",
+                        exp.rank, exp.c_order, exp.nnz
+                    );
+                }
+            }
+        }
     }
     Ok(())
 }
@@ -2886,7 +2969,7 @@ fn run_bench(
         let stop = AtomicBool::new(false);
         for _ in 0..repeats {
             let cfg = CobF2Config {
-                prefix: pfx.clone(), d: 16, leg: CobF2Leg::All, top_k: 1,
+                prefix: pfx.clone(), dims: None, d: 16, leg: CobF2Leg::All, top_k: 1,
                 restarts: 64, swaps: 200, bp_runs: 16,
                 threads, seed: 42, time_budget_s: 0.0, telemetry_interval_s: 30.0,
                 out_prefix: None, pin,

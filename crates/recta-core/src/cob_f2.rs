@@ -186,6 +186,7 @@ pub fn insert_top_k(pool: &mut Vec<TopKLegEntry>, cand: TopKLegEntry, top_k: usi
 #[derive(Clone, Debug)]
 pub struct CobF2Config {
     pub prefix: PathBuf,
+    pub dims: Option<(usize, usize, usize)>,
     pub d: usize,
     pub leg: CobF2Leg,
     pub top_k: usize,
@@ -248,21 +249,22 @@ pub fn dims_from_cols(cols: usize) -> Result<(usize, usize, usize)> {
 }
 
 #[inline]
-fn invert_f2_16(rows: &[u16; 16]) -> Option<[u16; 16]> {
-    let mut a = *rows;
+fn invert_f2_dim(rows: &[u16], dim: usize) -> Option<[u16; 16]> {
+    let mut a = [0u16; 16];
     let mut inv = [0u16; 16];
-    for (i, slot) in inv.iter_mut().enumerate() {
-        *slot = 1u16 << i;
+    for i in 0..dim {
+        a[i] = rows[i];
+        inv[i] = 1u16 << i;
     }
-    for col in 0..16 {
-        let piv = (col..16).find(|&r| (a[r] >> col) & 1 == 1)?;
+    for col in 0..dim {
+        let piv = (col..dim).find(|&r| (a[r] >> col) & 1 == 1)?;
         if piv != col {
             a.swap(piv, col);
             inv.swap(piv, col);
         }
         let ar = a[col];
         let ir = inv[col];
-        for r in 0..16 {
+        for r in 0..dim {
             if r != col && (a[r] >> col) & 1 == 1 {
                 a[r] ^= ar;
                 inv[r] ^= ir;
@@ -270,6 +272,12 @@ fn invert_f2_16(rows: &[u16; 16]) -> Option<[u16; 16]> {
         }
     }
     Some(inv)
+}
+
+#[inline]
+#[allow(dead_code)]
+fn invert_f2_16(rows: &[u16; 16]) -> Option<[u16; 16]> {
+    invert_f2_dim(rows, 16)
 }
 
 #[inline]
@@ -306,16 +314,22 @@ fn matmul_f2_rect_d(alt: &[u64], cob: &[u16]) -> Vec<u16> {
 }
 
 #[inline]
-fn transpose_f2_16(rows: &[u16; 16]) -> [u16; 16] {
+fn transpose_f2_dim(rows: &[u16], dim: usize) -> [u16; 16] {
     let mut out = [0u16; 16];
-    for (r, &m) in rows.iter().enumerate() {
-        for c in 0..16 {
+    for (r, &m) in rows.iter().take(dim).enumerate() {
+        for c in 0..dim {
             if (m >> c) & 1 == 1 {
                 out[c] |= 1u16 << r;
             }
         }
     }
     out
+}
+
+#[inline]
+#[allow(dead_code)]
+fn transpose_f2_16(rows: &[u16; 16]) -> [u16; 16] {
+    transpose_f2_dim(rows, 16)
 }
 
 #[inline]
@@ -363,7 +377,7 @@ pub(crate) fn apply_basis_swap_portable(m_alt: &mut [u16], basis_rows: &mut [usi
     basis_rows[slot] = r_idx;
 }
 
-fn random_invertible_basis(m_rows: &[u16], rng: &mut Rng) -> ([usize; 16], [u16; 16]) {
+fn random_invertible_basis_dim(m_rows: &[u16], dim: usize, rng: &mut Rng) -> ([usize; 16], [u16; 16]) {
     let r = m_rows.len();
     let mut perm: Vec<usize> = (0..r).collect();
     rng.shuffle(&mut perm);
@@ -384,13 +398,13 @@ fn random_invertible_basis(m_rows: &[u16], rng: &mut Rng) -> ([usize; 16], [u16;
             basis_mat[rank] = m_rows[idx];
             basis_rows[rank] = idx;
             rank += 1;
-            if rank == 16 {
+            if rank == dim {
                 break;
             }
         }
     }
-    assert_eq!(rank, 16, "matrix must have full rank 16");
-    let b_inv = invert_f2_16(&basis_mat).expect("basis must be invertible");
+    assert_eq!(rank, dim, "matrix must have full rank {dim}");
+    let b_inv = invert_f2_dim(&basis_mat, dim).expect("basis must be invertible");
     (basis_rows, b_inv)
 }
 
@@ -449,6 +463,7 @@ pub(crate) fn cob_metrics_f2(rows: &[u16], m: &[u16; 16]) -> (usize, usize) {
 
 fn search_sq_chunk(
     m_rows: &[u16],
+    dim: usize,
     batch_restarts: usize,
     swaps: usize,
     threads: usize,
@@ -457,13 +472,14 @@ fn search_sq_chunk(
     pin: PinMode,
 ) -> (Option<SqLegBest>, usize) {
     let (mut list, evals) =
-        search_sq_chunk_topk(m_rows, batch_restarts, swaps, threads, seed, current_best_gates, 1, pin);
+        search_sq_chunk_topk(m_rows, dim, batch_restarts, swaps, threads, seed, current_best_gates, 1, pin);
     (list.pop(), evals)
 }
 
 #[allow(clippy::too_many_arguments)]
 fn search_sq_chunk_topk(
     m_rows: &[u16],
+    dim: usize,
     batch_restarts: usize,
     swaps: usize,
     threads: usize,
@@ -497,23 +513,27 @@ fn search_sq_chunk_topk(
                         break;
                     }
                     let mut rng = Rng::stream(seed, tid as u64, id as u64);
-                    let (mut basis_rows, b_inv) = random_invertible_basis(m_rows, &mut rng);
+                    let (mut basis_rows, b_inv) = random_invertible_basis_dim(m_rows, dim, &mut rng);
                     let mut basis_mask = 0u64;
-                    for &br in &basis_rows {
+                    for &br in &basis_rows[..dim] {
                         basis_mask |= 1u64 << br;
                     }
                     let mut m_alt = matmul_f2_m16(m_rows, &b_inv);
                     let mut cur_w = naive_excess_u16(&m_alt);
                     let mut stagnant = 0usize;
                     for _ in 0..swaps {
-                        let slot = rng.gen_range_usize(16);
+                        let slot = rng.gen_range_usize(dim);
                         let mut best_r = None;
                         let mut best_w = cur_w;
                         for cand in 0..r {
                             if (basis_mask >> cand) & 1 != 0 || (m_alt[cand] >> slot) & 1 == 0 {
                                 continue;
                             }
-                            let nw = basis_swap_weight(&m_alt, slot, cand);
+                            let nw = if dim == 16 {
+                                basis_swap_weight(&m_alt, slot, cand)
+                            } else {
+                                basis_swap_weight_portable(&m_alt, slot, cand)
+                            };
                             if nw < best_w || (nw == best_w && rng.gen_bool(0.05)) {
                                 best_w = nw;
                                 best_r = Some(cand);
@@ -524,7 +544,11 @@ fn search_sq_chunk_topk(
                             let old_r = basis_rows[slot];
                             basis_mask &= !(1u64 << old_r);
                             basis_mask |= 1u64 << cand;
-                            apply_basis_swap(&mut m_alt, &mut basis_rows, slot, cand);
+                            if dim == 16 {
+                                apply_basis_swap(&mut m_alt, &mut basis_rows, slot, cand);
+                            } else {
+                                apply_basis_swap_portable(&mut m_alt, &mut basis_rows, slot, cand);
+                            }
                             cur_w = best_w;
                             if improved {
                                 stagnant = 0;
@@ -556,20 +580,20 @@ fn search_sq_chunk_topk(
                 }
                 let mut cands: Vec<SqLegBest> = Vec::new();
                 let mut rng = Rng::from_seed(seed ^ 0xBEEF_CAFE ^ (tid as u64));
-                let mut bp_sc = crate::synth_f2::BpScratch::new(16);
+                let mut bp_sc = crate::synth_f2::BpScratch::new(dim);
                 let bp_det = BpConfig { runs: 1, slack: 0, prob: 0.0, seed: 0, threads: 1, pin: PinMode::Off };
                 let bp_rnd = BpConfig { runs: 1, slack: 1, prob: 0.4, seed: 0, threads: 1, pin: PinMode::Off };
                 for (_, _, basis_rows, m_alt) in local_top {
                     let targets_u64: Vec<u64> = m_alt.iter().map(|&x| x as u64).collect();
-                    let mut best_c = crate::synth_f2::bp_once_f2_with_scratch(16, &targets_u64, &bp_det, &mut rng, &mut bp_sc);
+                    let mut best_c = crate::synth_f2::bp_once_f2_with_scratch(dim, &targets_u64, &bp_det, &mut rng, &mut bp_sc);
                     for _ in 0..2 {
-                        let c = crate::synth_f2::bp_once_f2_with_scratch(16, &targets_u64, &bp_rnd, &mut rng, &mut bp_sc);
+                        let c = crate::synth_f2::bp_once_f2_with_scratch(dim, &targets_u64, &bp_rnd, &mut rng, &mut bp_sc);
                         if c.gate_count() < best_c.gate_count() {
                             best_c = c;
                         }
                     }
                     let mut b_mat = [0u16; 16];
-                    for (i, &ri) in basis_rows.iter().enumerate() {
+                    for (i, &ri) in basis_rows.iter().take(dim).enumerate() {
                         b_mat[i] = m_rows[ri];
                     }
                     let cob_w: usize = b_mat.iter().map(|&x| x.count_ones() as usize).sum();
@@ -772,7 +796,7 @@ fn search_rect_chunk_topk(
                         break;
                     }
                     let mut rng = Rng::stream(seed, tid as u64, id as u64);
-                    let (b_rows, b_inv) = random_invertible_basis(m_rows, &mut rng);
+                    let (b_rows, b_inv) = random_invertible_basis_dim(m_rows, 16, &mut rng);
                     let base_alt = matmul_f2_m16(m_rows, &b_inv);
                     let mut chosen = vec![false; r];
                     for &ri in &b_rows {
@@ -872,6 +896,7 @@ fn search_rect_chunk_topk(
 #[allow(clippy::too_many_arguments)]
 fn checkpoint_sq(
     out_prefix: Option<&Path>,
+    dim: usize,
     rank: usize,
     lf16: &[u16],
     rf16: &[u16],
@@ -891,17 +916,17 @@ fn checkpoint_sq(
         bail!("CoB factorization mismatch");
     }
     let bp_cfg = BpConfig { runs: bp_runs.max(16), slack: 1, prob: 0.5, seed, threads, pin };
-    let cob_l_u64: Vec<u64> = bl.b_mat.iter().map(|&x| x as u64).collect();
-    let cob_r_u64: Vec<u64> = br.b_mat.iter().map(|&x| x as u64).collect();
-    let cob_p = transpose_f2_16(&bp.b_mat);
-    let cob_p_u64: Vec<u64> = cob_p.iter().map(|&x| x as u64).collect();
-    let cl_cob = bp_optimize_f2(16, &cob_l_u64, &bp_cfg);
-    let cr_cob = bp_optimize_f2(16, &cob_r_u64, &bp_cfg);
-    let cp_cob = bp_optimize_f2(16, &cob_p_u64, &bp_cfg);
+    let cob_l_u64: Vec<u64> = bl.b_mat[..dim].iter().map(|&x| x as u64).collect();
+    let cob_r_u64: Vec<u64> = br.b_mat[..dim].iter().map(|&x| x as u64).collect();
+    let cob_p = transpose_f2_dim(&bp.b_mat, dim);
+    let cob_p_u64: Vec<u64> = cob_p[..dim].iter().map(|&x| x as u64).collect();
+    let cl_cob = bp_optimize_f2(dim, &cob_l_u64, &bp_cfg);
+    let cr_cob = bp_optimize_f2(dim, &cob_r_u64, &bp_cfg);
+    let cp_cob = bp_optimize_f2(dim, &cob_p_u64, &bp_cfg);
 
-    let mut alt_p_rows = vec![0u64; 16];
+    let mut alt_p_rows = vec![0u64; dim];
     for (t, &mask) in bp.m_alt.iter().enumerate() {
-        for c in 0..16 {
+        for c in 0..dim {
             if (mask >> c) & 1 == 1 {
                 alt_p_rows[c] |= 1u64 << t;
             }
@@ -916,30 +941,30 @@ fn checkpoint_sq(
     let alt_l_u64: Vec<u64> = bl.m_alt.iter().map(|&x| x as u64).collect();
     let alt_r_u64: Vec<u64> = br.m_alt.iter().map(|&x| x as u64).collect();
 
-    let st_al = verify_slp_text_f2(&slp_alt_l, 16, &alt_l_u64)?;
-    let st_ar = verify_slp_text_f2(&slp_alt_r, 16, &alt_r_u64)?;
+    let st_al = verify_slp_text_f2(&slp_alt_l, dim, &alt_l_u64)?;
+    let st_ar = verify_slp_text_f2(&slp_alt_r, dim, &alt_r_u64)?;
     let st_ap = verify_slp_text_f2(&slp_alt_p, rank, &alt_p_rows)?;
-    let st_cl = verify_slp_text_f2(&slp_cob_l, 16, &cob_l_u64)?;
-    let st_cr = verify_slp_text_f2(&slp_cob_r, 16, &cob_r_u64)?;
-    let st_cp = verify_slp_text_f2(&slp_cob_p, 16, &cob_p_u64)?;
+    let st_cl = verify_slp_text_f2(&slp_cob_l, dim, &cob_l_u64)?;
+    let st_cr = verify_slp_text_f2(&slp_cob_r, dim, &cob_r_u64)?;
+    let st_cp = verify_slp_text_f2(&slp_cob_p, dim, &cob_p_u64)?;
 
     let core_tot = st_al.total() + st_ar.total() + st_ap.total();
-    let (cn, cd, cf) = exact_leading_constant(&[(core_tot, rank - 16)]);
+    let (cn, cd, cf) = exact_leading_constant(&[(core_tot, rank - dim)]);
 
     if let Some(op) = out_prefix {
         let base = op.to_string_lossy();
-        SmsMatrix::from_f2_rows(16, &alt_l_u64).write_sms(Path::new(&format!("{base}-16ALT_L.sms")))?;
-        SmsMatrix::from_f2_rows(16, &alt_r_u64).write_sms(Path::new(&format!("{base}-16ALT_R.sms")))?;
-        SmsMatrix::from_f2_rows(rank, &alt_p_rows).write_sms(Path::new(&format!("{base}-16ALT_P.sms")))?;
-        SmsMatrix::from_f2_rows(16, &cob_l_u64).write_sms(Path::new(&format!("{base}-16CoB_L.sms")))?;
-        SmsMatrix::from_f2_rows(16, &cob_r_u64).write_sms(Path::new(&format!("{base}-16CoB_R.sms")))?;
-        SmsMatrix::from_f2_rows(16, &cob_p_u64).write_sms(Path::new(&format!("{base}-16CoB_P.sms")))?;
-        write_atomic_text(Path::new(&format!("{base}-16ALT_L.slp")), &slp_alt_l)?;
-        write_atomic_text(Path::new(&format!("{base}-16ALT_R.slp")), &slp_alt_r)?;
-        write_atomic_text(Path::new(&format!("{base}-16ALT_P.slp")), &slp_alt_p)?;
-        write_atomic_text(Path::new(&format!("{base}-16CoB_L.slp")), &slp_cob_l)?;
-        write_atomic_text(Path::new(&format!("{base}-16CoB_R.slp")), &slp_cob_r)?;
-        write_atomic_text(Path::new(&format!("{base}-16CoB_P.slp")), &slp_cob_p)?;
+        SmsMatrix::from_f2_rows(dim, &alt_l_u64).write_sms(Path::new(&format!("{base}-{dim}ALT_L.sms")))?;
+        SmsMatrix::from_f2_rows(dim, &alt_r_u64).write_sms(Path::new(&format!("{base}-{dim}ALT_R.sms")))?;
+        SmsMatrix::from_f2_rows(rank, &alt_p_rows).write_sms(Path::new(&format!("{base}-{dim}ALT_P.sms")))?;
+        SmsMatrix::from_f2_rows(dim, &cob_l_u64).write_sms(Path::new(&format!("{base}-{dim}CoB_L.sms")))?;
+        SmsMatrix::from_f2_rows(dim, &cob_r_u64).write_sms(Path::new(&format!("{base}-{dim}CoB_R.sms")))?;
+        SmsMatrix::from_f2_rows(dim, &cob_p_u64).write_sms(Path::new(&format!("{base}-{dim}CoB_P.sms")))?;
+        write_atomic_text(Path::new(&format!("{base}-{dim}ALT_L.slp")), &slp_alt_l)?;
+        write_atomic_text(Path::new(&format!("{base}-{dim}ALT_R.slp")), &slp_alt_r)?;
+        write_atomic_text(Path::new(&format!("{base}-{dim}ALT_P.slp")), &slp_alt_p)?;
+        write_atomic_text(Path::new(&format!("{base}-{dim}CoB_L.slp")), &slp_cob_l)?;
+        write_atomic_text(Path::new(&format!("{base}-{dim}CoB_R.slp")), &slp_cob_r)?;
+        write_atomic_text(Path::new(&format!("{base}-{dim}CoB_P.slp")), &slp_cob_p)?;
     }
     Ok((st_al.total(), st_ar.total(), st_ap.total(), st_cl.total(), st_cr.total(), st_cp.total(), cn, cd, cf))
 }
@@ -1034,27 +1059,15 @@ pub fn run_cob_f2(
     mut on_progress: impl FnMut(&CobF2Progress),
 ) -> Result<CobF2Summary> {
     let (l, r, p) = load_triple(&cfg.prefix)?;
-    let (m, k, pp) = dims_from_cols(l.cols)?;
+    let (m, k, pp) = match cfg.dims {
+        Some(t) => t,
+        None => dims_from_cols(l.cols)?,
+    };
     let rank = l.rows;
-    if m * pp != KernelBounds::COB_F2_SQUARE_DIM {
-        bail!(
-            "specialized cob-f2 fast path targets 4x4 (m*p=16), got {}; cols={} is outside bounds",
-            m * pp,
-            l.cols
-        );
-    }
     if rank > KernelBounds::COB_F2_MAX_RANK_ROWS {
         bail!(
             "cob-f2 specialized bitmask path requires rank <= {}, got {rank}",
             KernelBounds::COB_F2_MAX_RANK_ROWS
-        );
-    }
-    let d = cfg.d;
-    if !(16..=KernelBounds::COB_F2_RECT_MAX_DIM).contains(&d) || d >= rank {
-        bail!(
-            "--d must be in 16..=min({},{}) (rank={rank}), got {d}",
-            KernelBounds::COB_F2_RECT_MAX_DIM,
-            rank - 1
         );
     }
     let lf = l.to_f2_rows()?;
@@ -1067,21 +1080,52 @@ pub fn run_cob_f2(
     let rf16: Vec<u16> = rf.iter().map(|&x| x as u16).collect();
     let ptf16: Vec<u16> = ptf.iter().map(|&x| x as u16).collect();
 
+    let d = cfg.d;
     if cfg.leg != CobF2Leg::All {
-        let (target_u16, target_orig, is_p) = match cfg.leg {
-            CobF2Leg::L => (&lf16, &lf, false),
-            CobF2Leg::R => (&rf16, &rf, false),
-            CobF2Leg::P => (&ptf16, &pf, true),
+        let (target_u16, target_orig, target_cols, is_p) = match cfg.leg {
+            CobF2Leg::L => (&lf16, &lf, l.cols, false),
+            CobF2Leg::R => (&rf16, &rf, r.cols, false),
+            CobF2Leg::P => (&ptf16, &pf, p.rows, true),
             CobF2Leg::All => unreachable!(),
         };
+        if target_cols > KernelBounds::COB_F2_SQUARE_DIM {
+            bail!("cob-f2 single-leg supports input dim <= {}, got {target_cols}", KernelBounds::COB_F2_SQUARE_DIM);
+        }
+        if d < target_cols || d > KernelBounds::COB_F2_RECT_MAX_DIM || d >= rank {
+            bail!(
+                "--d for leg {} must be in {target_cols}..=min({},{}) (rank={rank}), got {d}",
+                cfg.leg.label(),
+                KernelBounds::COB_F2_RECT_MAX_DIM,
+                rank - 1
+            );
+        }
         return run_cob_f2_single_leg(
             cfg,
             rank,
+            target_cols,
             target_u16,
             target_orig,
             is_p,
             stop,
             &mut on_progress,
+        );
+    }
+
+    if !(l.cols == r.cols && r.cols == p.rows && l.cols <= KernelBounds::COB_F2_SQUARE_DIM) {
+        bail!(
+            "cob-f2 --leg all requires equal leg dims <= {} (got L={} R={} P={}); use --leg l|r|p for rectangular <{m},{k},{pp}>",
+            KernelBounds::COB_F2_SQUARE_DIM,
+            l.cols,
+            r.cols,
+            p.rows
+        );
+    }
+    let sq_dim = l.cols;
+    if d < sq_dim || d > KernelBounds::COB_F2_RECT_MAX_DIM || d >= rank {
+        bail!(
+            "--d must be in {sq_dim}..=min({},{}) (rank={rank}), got {d}",
+            KernelBounds::COB_F2_RECT_MAX_DIM,
+            rank - 1
         );
     }
 
@@ -1103,7 +1147,7 @@ pub fn run_cob_f2(
 
     let mut last_s: Option<(usize, usize, usize, usize, usize, usize, u64, u64, f64)> = None;
 
-    if d == 16 {
+    if d == sq_dim {
         let mut best_l: Option<SqLegBest> = None;
         let mut best_r: Option<SqLegBest> = None;
         let mut best_p: Option<SqLegBest> = None;
@@ -1112,17 +1156,17 @@ pub fn run_cob_f2(
             let (cl, el) = if best_l.as_ref().is_some_and(|b| b.gates == floor_leg) {
                 (None, 0)
             } else {
-                search_sq_chunk(&lf16, batch_size, cfg.swaps, cfg.threads, cs, best_l.as_ref().map_or(usize::MAX, |b| b.gates), cfg.pin)
+                search_sq_chunk(&lf16, sq_dim, batch_size, cfg.swaps, cfg.threads, cs, best_l.as_ref().map_or(usize::MAX, |b| b.gates), cfg.pin)
             };
             let (cr, er) = if best_r.as_ref().is_some_and(|b| b.gates == floor_leg) {
                 (None, 0)
             } else {
-                search_sq_chunk(&rf16, batch_size, cfg.swaps, cfg.threads, cs ^ 0x1111, best_r.as_ref().map_or(usize::MAX, |b| b.gates), cfg.pin)
+                search_sq_chunk(&rf16, sq_dim, batch_size, cfg.swaps, cfg.threads, cs ^ 0x1111, best_r.as_ref().map_or(usize::MAX, |b| b.gates), cfg.pin)
             };
             let (cp, ep) = if best_p.as_ref().is_some_and(|b| b.gates == floor_leg) {
                 (None, 0)
             } else {
-                search_sq_chunk(&ptf16, batch_size, cfg.swaps, cfg.threads, cs ^ 0x2222, best_p.as_ref().map_or(usize::MAX, |b| b.gates), cfg.pin)
+                search_sq_chunk(&ptf16, sq_dim, batch_size, cfg.swaps, cfg.threads, cs ^ 0x2222, best_p.as_ref().map_or(usize::MAX, |b| b.gates), cfg.pin)
             };
             bases_evaluated += el + er + ep;
             let mut improved = false;
@@ -1142,6 +1186,7 @@ pub fn run_cob_f2(
             if improved && best_l.is_some() && best_r.is_some() && best_p.is_some() {
                 let s = checkpoint_sq(
                     cfg.out_prefix.as_deref(),
+                    sq_dim,
                     rank,
                     &lf16,
                     &rf16,
@@ -1320,6 +1365,7 @@ pub fn run_cob_f2(
 fn build_verified_single_leg_entry(
     d: usize,
     rank: usize,
+    orig_cols: usize,
     m_alt_rows: Vec<u64>,
     cob_work_rows: Vec<u64>,
     alt_work_circ: &F2Circuit,
@@ -1331,10 +1377,10 @@ fn build_verified_single_leg_entry(
     pin: PinMode,
 ) -> Result<TopKLegEntry> {
     let bp_cfg = BpConfig { runs: bp_runs.max(16), slack: 1, prob: 0.4, seed, threads, pin };
-    let cob_work_circ = bp_optimize_f2(16, &cob_work_rows, &bp_cfg);
+    let cob_work_circ = bp_optimize_f2(orig_cols, &cob_work_rows, &bp_cfg);
     let (alt_cols, alt_rows, alt_slp, cob_cols, cob_rows, cob_slp) = if is_p {
         let alt_p = transpose_f2_u64(&m_alt_rows, d);
-        let cob_p = transpose_f2_u64(&cob_work_rows, 16);
+        let cob_p = transpose_f2_u64(&cob_work_rows, orig_cols);
         (
             rank,
             alt_p,
@@ -1348,7 +1394,7 @@ fn build_verified_single_leg_entry(
             d,
             m_alt_rows.clone(),
             alt_work_circ.to_slp_string_compact(true),
-            16,
+            orig_cols,
             cob_work_rows.clone(),
             cob_work_circ.to_slp_string_compact(true),
         )
@@ -1387,6 +1433,7 @@ fn write_single_leg_topk(out_prefix: &Path, leg: CobF2Leg, pool: &[TopKLegEntry]
 fn run_cob_f2_single_leg(
     cfg: &CobF2Config,
     rank: usize,
+    target_cols: usize,
     target_u16: &[u16],
     target_orig: &[u64],
     is_p: bool,
@@ -1428,9 +1475,10 @@ fn run_cob_f2_single_leg(
             pool.last().unwrap().alt_ops
         };
         let mut changed = false;
-        if d == 16 {
+        if d == target_cols {
             let (cands, evals) = search_sq_chunk_topk(
                 target_u16,
+                target_cols,
                 batch_size,
                 cfg.swaps,
                 cfg.threads,
@@ -1442,10 +1490,11 @@ fn run_cob_f2_single_leg(
             bases_evaluated += evals;
             for (ci, c) in cands.into_iter().enumerate() {
                 let m_alt_u64: Vec<u64> = c.m_alt.iter().map(|&x| x as u64).collect();
-                let cob_u64: Vec<u64> = c.b_mat.iter().map(|&x| x as u64).collect();
+                let cob_u64: Vec<u64> = c.b_mat[..target_cols].iter().map(|&x| x as u64).collect();
                 let entry = build_verified_single_leg_entry(
                     d,
                     rank,
+                    target_cols,
                     m_alt_u64,
                     cob_u64,
                     &c.alt_circ,
@@ -1478,6 +1527,7 @@ fn run_cob_f2_single_leg(
                 let entry = build_verified_single_leg_entry(
                     d,
                     rank,
+                    target_cols,
                     c.m_alt,
                     cob_u64,
                     &c.alt_circ,

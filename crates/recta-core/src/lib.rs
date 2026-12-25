@@ -17,6 +17,7 @@ pub mod catalog_f2;
 pub mod circuit;
 pub mod cob_f2;
 pub mod cob_q;
+pub mod export_npy;
 pub mod fast_hash;
 pub mod flip_f2;
 pub mod format;
