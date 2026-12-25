@@ -16,7 +16,7 @@ use recta_core::format::{
     verify_slp_text_opts, write_atomic_text,
 };
 use recta_core::sat_lns::{
-    QRemBucketStat, SatBackendKind, SatLnsConfig, resolve_solver_bin, run_sat_lns_f2,
+    HelperBucketStat, QRemBucketStat, SatBackendKind, SatLnsConfig, resolve_solver_bin, run_sat_lns_f2,
 };
 use recta_core::synth_f2::{BpConfig, synthesize_f2_matrix, synthesize_f2_matrix_with_progress};
 use recta_core::synth_q::{OptQConfig, synthesize_matrix, synthesize_matrix_with_progress};
@@ -417,6 +417,10 @@ enum Command {
         /// Per-window SAT solver timeout in seconds.
         #[arg(long, default_value_t = 2)]
         timeout_s: u64,
+
+        /// Threads per `nodus` portfolio on hard `NeedSat` (`k >= T + 3`) windows (runs `threads / sat_threads` concurrent windows).
+        #[arg(long, default_value_t = 1)]
+        sat_threads: usize,
 
         /// Path to external DIMACS solver binary (defaults to `kissat` in `PATH`).
         #[arg(long)]
@@ -1415,6 +1419,7 @@ fn main() -> Result<()> {
             max_q_rem,
             max_windows,
             timeout_s,
+            sat_threads,
             solver,
             dump_cnfs,
             tmp_dir,
@@ -1474,6 +1479,7 @@ fn main() -> Result<()> {
                     max_windows,
                     timeout_s.saturating_mul(1000).max(1),
                     cli.threads,
+                    sat_threads,
                     &solver_bin,
                     &tmp_dir,
                     cli.telemetry_interval_s,
@@ -1514,6 +1520,7 @@ fn main() -> Result<()> {
                     max_windows,
                     timeout_s.saturating_mul(1000).max(1),
                     cli.threads,
+                    sat_threads,
                     &solver_bin,
                     &tmp_dir,
                     cli.telemetry_interval_s,
@@ -1562,6 +1569,7 @@ fn main() -> Result<()> {
                     max_windows,
                     timeout_ms: timeout_s.saturating_mul(1000).max(1),
                     threads: cli.threads,
+                    sat_threads,
                     solver_bin,
                     tmp_dir,
                     dump_cnfs: dump_cnfs.clone(),
@@ -1595,6 +1603,7 @@ fn main() -> Result<()> {
                     }
                 };
                 let bd = format_qrem_breakdown(&summary.per_q_rem);
+                let hb = format_helpers_breakdown(&summary.per_helpers);
                 if let Some(dir) = dump_cnfs {
                     println!(
                         "SAT_LNS_F2_DUMP dir={} dumped={} unique={} q0={} target_q={} [q_rem:{bd}]",
@@ -1610,7 +1619,7 @@ fn main() -> Result<()> {
                     }
                     if summary.improved {
                         println!(
-                            "SAT_LNS_F2_HIT work_q={}->{} out_q={}->{} in {:.2}s (passes={} done={} unsat={} timeout={} fast_sat={} fast_unsat={} peeled={}) [q_rem:{bd}] VERIFIED",
+                            "SAT_LNS_F2_HIT work_q={}->{} out_q={}->{} in {:.2}s (passes={} done={} unsat={} timeout={} fast_sat={} fast_unsat={} peeled={}) [q_rem:{bd}] [helpers:{hb}] VERIFIED",
                             summary.initial_work_q,
                             summary.best_work_q,
                             summary.initial_out_q,
@@ -1626,7 +1635,7 @@ fn main() -> Result<()> {
                         );
                     } else {
                         println!(
-                            "SAT_LNS_F2_NONE work_q={} out_q={} in {:.2}s (passes={} done={} unsat={} timeout={} fast_sat={} fast_unsat={} peeled={}) [q_rem:{bd}] VERIFIED",
+                            "SAT_LNS_F2_NONE work_q={} out_q={} in {:.2}s (passes={} done={} unsat={} timeout={} fast_sat={} fast_unsat={} peeled={}) [q_rem:{bd}] [helpers:{hb}] VERIFIED",
                             summary.best_work_q,
                             summary.best_out_q,
                             summary.elapsed_s,
@@ -1816,6 +1825,14 @@ fn format_qrem_breakdown(v: &[QRemBucketStat]) -> String {
     s
 }
 
+fn format_helpers_breakdown(v: &[HelperBucketStat]) -> String {
+    let mut s = String::new();
+    for b in v {
+        s.push_str(&format!(" {}:{}/{}/{}", b.label(), b.sat, b.unsat, b.timeout));
+    }
+    s
+}
+
 fn find_bundle_factor(dir: &Path, suffix: &str) -> Result<(PathBuf, PathBuf)> {
     let target_sms = format!("{suffix}.sms");
     let mut matches = Vec::new();
@@ -1850,6 +1867,7 @@ fn run_sat_lns_candidates(
     max_windows: usize,
     timeout_ms: u64,
     threads: usize,
+    sat_threads: usize,
     solver_bin: &Path,
     tmp_dir: &Path,
     telemetry_interval_s: f64,
@@ -1899,6 +1917,7 @@ fn run_sat_lns_candidates(
             max_windows,
             timeout_ms,
             threads,
+            sat_threads,
             solver_bin: solver_bin.to_path_buf(),
             tmp_dir: tmp_dir.to_path_buf(),
             dump_cnfs: None,
@@ -1931,7 +1950,7 @@ fn run_sat_lns_candidates(
             });
         })?;
         println!(
-            "  CAND top{idx} {leg_lbl}: ALT {} -> {} (work {}->{}) CoB={} (done={}, unsat={}, to={}, t={:.2}s) VERIFIED",
+            "  CAND top{idx} {leg_lbl}: ALT {} -> {} (work {}->{}) CoB={} (done={}, unsat={}, to={}, t={:.2}s) [helpers:{}] VERIFIED",
             summary.initial_out_q,
             summary.best_out_q,
             summary.initial_work_q,
@@ -1941,6 +1960,7 @@ fn run_sat_lns_candidates(
             summary.unsat,
             summary.timeout,
             summary.elapsed_s,
+            format_helpers_breakdown(&summary.per_helpers),
         );
         let key = (summary.best_out_q, cob_st.total());
         if best.as_ref().is_none_or(|b| key < (b.1, b.2)) {
@@ -2018,6 +2038,7 @@ fn run_sat_lns_bundle(
     max_windows: usize,
     timeout_ms: u64,
     threads: usize,
+    sat_threads: usize,
     solver_bin: &Path,
     tmp_dir: &Path,
     telemetry_interval_s: f64,
@@ -2056,6 +2077,7 @@ fn run_sat_lns_bundle(
             max_windows,
             timeout_ms,
             threads,
+            sat_threads,
             solver_bin: solver_bin.to_path_buf(),
             tmp_dir: tmp_dir.to_path_buf(),
             dump_cnfs: None,

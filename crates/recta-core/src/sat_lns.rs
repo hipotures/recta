@@ -235,6 +235,93 @@ impl SatBackend for NodusBackend {
     }
 }
 
+/// Multi-threaded in-process `nodus::PortfolioSolver` backend implementing [`SatBackend`].
+///
+/// Used when `--backend nodus --sat-threads M` with `M > 1`: fast 0/1/2-helper windows
+/// still bypass this backend completely via [`pre_reduce_window_f2`], while hard
+/// `k >= T + 3` (`NeedSat`) windows leverage `M`-thread portfolio clause sharing and
+/// pre-fork simplification.
+pub struct NodusPortfolioBackend {
+    solver: nodus::PortfolioSolver,
+    n_vars: usize,
+    lit_buf: Vec<nodus::Lit>,
+    enable_xor: bool,
+}
+
+impl NodusPortfolioBackend {
+    pub fn new(seed: u64, threads: usize) -> Self {
+        let cfg = nodus::PortfolioConfig {
+            threads: threads.max(1),
+            pin: nodus::PinMode::Off,
+            base_config: nodus::SolverConfig {
+                seed,
+                enable_xor: false,
+                ..nodus::SolverConfig::default()
+            },
+        };
+        let enable_xor = cfg.base_config.enable_xor;
+        Self {
+            solver: nodus::PortfolioSolver::new(0, cfg),
+            n_vars: 0,
+            lit_buf: Vec::with_capacity(64),
+            enable_xor,
+        }
+    }
+}
+
+impl SatBackend for NodusPortfolioBackend {
+    #[inline]
+    fn new_var(&mut self) -> i32 {
+        self.n_vars += 1;
+        self.n_vars as i32
+    }
+
+    #[inline]
+    fn add_clause(&mut self, clause: &[i32]) {
+        self.lit_buf.clear();
+        for &l in clause {
+            self.lit_buf.push(nodus::Lit::from_dimacs(l));
+        }
+        self.solver.add_clause(&self.lit_buf);
+    }
+
+    #[inline]
+    fn add_xor(&mut self, a: i32, b: i32, out: i32) {
+        if self.enable_xor {
+            let rhs = (a < 0) ^ (b < 0) ^ (out < 0);
+            let vars = [
+                a.unsigned_abs() - 1,
+                b.unsigned_abs() - 1,
+                out.unsigned_abs() - 1,
+            ];
+            self.solver.add_xor(&vars, rhs);
+        } else {
+            self.add_clause(&[-a, -b, -out]);
+            self.add_clause(&[a, b, -out]);
+            self.add_clause(&[a, -b, out]);
+            self.add_clause(&[-a, b, out]);
+        }
+    }
+
+    fn solve(&mut self, timeout_ms: u64) -> SatResult {
+        let budget = nodus::SolveBudget {
+            timeout_ms: Some(timeout_ms.max(1)),
+            ..Default::default()
+        };
+        match self.solver.solve(budget) {
+            nodus::SolveStatus::Sat => {
+                let mut model = vec![false; self.n_vars + 1];
+                for (v, slot) in model.iter_mut().enumerate().skip(1) {
+                    *slot = self.solver.value(nodus::Lit::pos((v - 1) as u32)).unwrap_or(false);
+                }
+                SatResult::Sat(model)
+            }
+            nodus::SolveStatus::Unsat => SatResult::Unsat,
+            nodus::SolveStatus::Interrupted => SatResult::Timeout,
+        }
+    }
+}
+
 /// Default external CLI backend invoking Kissat (or any DIMACS-compatible CDCL solver
 /// accepting `-q <cnf_path>` and returning exit codes 10=SAT, 20=UNSAT).
 pub struct KissatCliBackend {
@@ -1515,6 +1602,9 @@ pub struct SatLnsConfig {
     pub max_windows: usize,
     pub timeout_ms: u64,
     pub threads: usize,
+    /// Per-window SAT solver threads (for `--backend nodus`, runs `threads / sat_threads`
+    /// concurrent windows with `sat_threads`-thread `nodus::PortfolioSolver` on `NeedSat` windows).
+    pub sat_threads: usize,
     pub solver_bin: PathBuf,
     pub tmp_dir: PathBuf,
     pub dump_cnfs: Option<PathBuf>,
@@ -1528,6 +1618,27 @@ pub struct QRemBucketStat {
     pub unsat: usize,
     pub timeout: usize,
     pub sat: usize,
+}
+
+/// Per-`helpers` (`rem_k - |T|`) window outcome counts (`0..=3`, with `4` representing `h4+`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct HelperBucketStat {
+    pub bucket: usize,
+    pub unsat: usize,
+    pub timeout: usize,
+    pub sat: usize,
+}
+
+impl HelperBucketStat {
+    pub fn label(&self) -> &'static str {
+        match self.bucket {
+            0 => "h0",
+            1 => "h1",
+            2 => "h2",
+            3 => "h3",
+            _ => "h4+",
+        }
+    }
 }
 
 /// Progress snapshot emitted periodically and on hits/completion.
@@ -1568,6 +1679,7 @@ pub struct SatLnsSummary {
     pub fast_unsat: usize,
     pub peeled_gates_total: usize,
     pub per_q_rem: Vec<QRemBucketStat>,
+    pub per_helpers: Vec<HelperBucketStat>,
     pub dumped_cnfs: usize,
     pub elapsed_s: f64,
     pub interrupted: bool,
@@ -1708,6 +1820,7 @@ where
             fast_unsat: 0,
             peeled_gates_total: 0,
             per_q_rem: summarize_window_buckets(&windows),
+            per_helpers: Vec::new(),
             dumped_cnfs: dumped,
             elapsed_s: t0.elapsed().as_secs_f64(),
             interrupted: false,
@@ -1723,6 +1836,7 @@ where
     let mut total_fast_unsat = 0usize;
     let mut total_peeled_gates = 0usize;
     let mut last_buckets: Vec<QRemBucketStat> = Vec::new();
+    let mut last_helper_buckets: Vec<HelperBucketStat> = Vec::new();
     let mut interrupted = false;
     let mut improved = false;
     let mut last_emit = Instant::now();
@@ -1776,6 +1890,10 @@ where
         let unsat_by_q: Vec<AtomicUsize> = (0..=max_q_seen).map(|_| AtomicUsize::new(0)).collect();
         let to_by_q: Vec<AtomicUsize> = (0..=max_q_seen).map(|_| AtomicUsize::new(0)).collect();
         let sat_by_q: Vec<AtomicUsize> = (0..=max_q_seen).map(|_| AtomicUsize::new(0)).collect();
+        // Buckets: 0=h0, 1=h1, 2=h2, 3=h3, 4=h4+.
+        let unsat_by_h: Vec<AtomicUsize> = (0..=4).map(|_| AtomicUsize::new(0)).collect();
+        let to_by_h: Vec<AtomicUsize> = (0..=4).map(|_| AtomicUsize::new(0)).collect();
+        let sat_by_h: Vec<AtomicUsize> = (0..=4).map(|_| AtomicUsize::new(0)).collect();
         let found = AtomicBool::new(false);
         let winner: Mutex<Option<(usize, Vec<(usize, usize)>)>> = Mutex::new(None);
         let gates_ref = &best_work_f2.gates;
@@ -1796,6 +1914,7 @@ where
                             break;
                         }
                         let w = &windows[idx];
+                        let h_bucket = w.q_rem.saturating_sub(w.t_rem).min(4);
                         let (pool_vecs, rem_targets, rem_q, peeled, old_to_pool) =
                             match pre_reduce_window_f2(w, gates_ref, vals_ref, n_in, all_targets_ref) {
                                 PreReduceResult::FastSat { full_gates, peeled_gates } => {
@@ -1804,6 +1923,7 @@ where
                                     done_cnt.fetch_add(1, Ordering::Relaxed);
                                     if !found.swap(true, Ordering::SeqCst) {
                                         sat_by_q[w.q_rem].fetch_add(1, Ordering::Relaxed);
+                                        sat_by_h[h_bucket].fetch_add(1, Ordering::Relaxed);
                                         *winner.lock().unwrap() = Some((idx, full_gates));
                                     }
                                     break;
@@ -1814,6 +1934,7 @@ where
                                     done_cnt.fetch_add(1, Ordering::Relaxed);
                                     unsat_cnt.fetch_add(1, Ordering::Relaxed);
                                     unsat_by_q[w.q_rem].fetch_add(1, Ordering::Relaxed);
+                                    unsat_by_h[h_bucket].fetch_add(1, Ordering::Relaxed);
                                     continue;
                                 }
                                 PreReduceResult::NeedSat {
@@ -1827,6 +1948,7 @@ where
                                     (pool_vecs, rem_targets, rem_q, peeled, old_to_pool)
                                 }
                             };
+                        let h_bucket = rem_q.saturating_sub(rem_targets.len()).min(4);
                         let mut backend = make_backend(passes_run - 1, idx);
                         let enc = match encode_pool_f2_with_opts(
                             &mut backend,
@@ -1843,6 +1965,7 @@ where
                                 done_cnt.fetch_add(1, Ordering::Relaxed);
                                 unsat_cnt.fetch_add(1, Ordering::Relaxed);
                                 unsat_by_q[w.q_rem].fetch_add(1, Ordering::Relaxed);
+                                unsat_by_h[h_bucket].fetch_add(1, Ordering::Relaxed);
                                 continue;
                             }
                         };
@@ -1853,6 +1976,7 @@ where
                                     Ok(full) => {
                                         if !found.swap(true, Ordering::SeqCst) {
                                             sat_by_q[w.q_rem].fetch_add(1, Ordering::Relaxed);
+                                            sat_by_h[h_bucket].fetch_add(1, Ordering::Relaxed);
                                             *winner.lock().unwrap() = Some((idx, full));
                                         }
                                         break;
@@ -1860,6 +1984,7 @@ where
                                     Err(_) => {
                                         to_cnt.fetch_add(1, Ordering::Relaxed);
                                         to_by_q[w.q_rem].fetch_add(1, Ordering::Relaxed);
+                                        to_by_h[h_bucket].fetch_add(1, Ordering::Relaxed);
                                     }
                                 }
                             }
@@ -1867,11 +1992,13 @@ where
                                 done_cnt.fetch_add(1, Ordering::Relaxed);
                                 unsat_cnt.fetch_add(1, Ordering::Relaxed);
                                 unsat_by_q[w.q_rem].fetch_add(1, Ordering::Relaxed);
+                                unsat_by_h[h_bucket].fetch_add(1, Ordering::Relaxed);
                             }
                             SatResult::Timeout => {
                                 done_cnt.fetch_add(1, Ordering::Relaxed);
                                 to_cnt.fetch_add(1, Ordering::Relaxed);
                                 to_by_q[w.q_rem].fetch_add(1, Ordering::Relaxed);
+                                to_by_h[h_bucket].fetch_add(1, Ordering::Relaxed);
                             }
                         }
                     }
@@ -1902,6 +2029,17 @@ where
             }
         }
         last_buckets = pass_buckets;
+
+        let mut pass_helper_buckets = Vec::new();
+        for hb in 0..=4 {
+            let u = unsat_by_h[hb].load(Ordering::Relaxed);
+            let t = to_by_h[hb].load(Ordering::Relaxed);
+            let sa = sat_by_h[hb].load(Ordering::Relaxed);
+            if u + t + sa > 0 {
+                pass_helper_buckets.push(HelperBucketStat { bucket: hb, unsat: u, timeout: t, sat: sa });
+            }
+        }
+        last_helper_buckets = pass_helper_buckets;
 
         if stop.load(Ordering::Relaxed) {
             interrupted = true;
@@ -1999,6 +2137,7 @@ where
         fast_unsat: total_fast_unsat,
         peeled_gates_total: total_peeled_gates,
         per_q_rem: last_buckets,
+        per_helpers: last_helper_buckets,
         dumped_cnfs: 0,
         elapsed_s: t0.elapsed().as_secs_f64(),
         interrupted,
@@ -2015,6 +2154,24 @@ pub fn run_sat_lns_f2<P: FnMut(&SatLnsProgress)>(
     on_progress: P,
 ) -> Result<SatLnsSummary> {
     match cfg.sat_backend {
+        SatBackendKind::Nodus if cfg.sat_threads > 1 => {
+            let sat_threads = cfg.sat_threads;
+            let mut outer_cfg = cfg.clone();
+            outer_cfg.threads = (cfg.threads / sat_threads).max(1);
+            run_sat_lns_f2_with_backend(
+                mat,
+                slp_text,
+                &outer_cfg,
+                stop,
+                |pass_idx, win_idx| {
+                    let seed = 0x9E37_79B9_7F4A_7C15u64
+                        ^ ((pass_idx as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9))
+                        ^ ((win_idx as u64).wrapping_mul(0x94D0_49BB_1331_11EB));
+                    NodusPortfolioBackend::new(seed, sat_threads)
+                },
+                on_progress,
+            )
+        }
         SatBackendKind::Nodus => run_sat_lns_f2_with_backend(
             mat,
             slp_text,
@@ -2247,6 +2404,7 @@ mod tests {
             max_windows: 20,
             timeout_ms: 5000,
             threads: 1,
+            sat_threads: 1,
             solver_bin: PathBuf::new(),
             tmp_dir: std::env::temp_dir(),
             dump_cnfs: None,
@@ -3238,5 +3396,73 @@ mod tests {
         eprintln!(
             "two_helper_fuzz: checked={n_k2_checked} fast_sat={n_fast_sat} fast_unsat={n_fast_unsat} slack={n_slack_witness} raw_unsat_slack={n_raw_unsat_slack}"
         );
+    }
+
+    #[test]
+    fn sat_threads_2_matches_sat_threads_1_and_records_helpers() {
+        // Build a 6-input matrix with a 4-gate target (popcount 5) and a suboptimal 5-gate SLP
+        // so SAT-LNS exercises `k >= T + 3` (`NeedSat`) via both 1T and 2T `nodus` backends.
+        let mat = SmsMatrix::parse(
+            "2 6 M\n\
+             1 1 1\n1 2 1\n1 3 1\n1 4 1\n1 5 1\n\
+             2 1 1\n2 2 1\n2 3 1\n2 4 1\n2 6 1\n\
+             0 0 0\n",
+        )
+        .unwrap();
+        // Suboptimal 6-gate SLP (true optimal is 5 gates: h1=i0+i1, h2=h1+i2, h3=h2+i3, o0=h3+i4, o1=h3+i5).
+        let slp = "t0:=i0+i1;\nt1:=t0+i2;\nt2:=t1+i3;\nt3:=t2+i4;\no0:=t3;\nt4:=t3+i4;\no1:=t4+i5;\n";
+        verify_slp_text(slp, &mat, RingKind::F2).unwrap();
+
+        let mk_cfg = |sat_threads: usize| SatLnsConfig {
+            sat_backend: SatBackendKind::Nodus,
+            transpose: false,
+            grind: true,
+            target_q: None,
+            min_q_rem: 1,
+            max_q_rem: 6,
+            max_windows: 64,
+            timeout_ms: 5000,
+            threads: 4,
+            sat_threads,
+            solver_bin: PathBuf::new(),
+            tmp_dir: std::env::temp_dir(),
+            dump_cnfs: None,
+            telemetry_interval_s: 30.0,
+        };
+        let stop = AtomicBool::new(false);
+        let s1 = run_sat_lns_f2(&mat, slp, &mk_cfg(1), &stop, |_| {}).unwrap();
+        let s2 = run_sat_lns_f2(&mat, slp, &mk_cfg(2), &stop, |_| {}).unwrap();
+
+        assert_eq!(s1.best_work_q, s2.best_work_q, "sat_threads=1 vs 2 best_work_q mismatch");
+        assert_eq!(s1.best_out_q, s2.best_out_q, "sat_threads=1 vs 2 best_out_q mismatch");
+        assert_eq!(s1.improved, s2.improved, "sat_threads=1 vs 2 improved mismatch");
+        assert!(!s1.per_helpers.is_empty(), "expected non-empty per_helpers telemetry (1T)");
+        assert!(!s2.per_helpers.is_empty(), "expected non-empty per_helpers telemetry (2T)");
+        verify_slp_text(&s1.verified_slp, &mat, RingKind::F2).unwrap();
+        verify_slp_text(&s2.verified_slp, &mat, RingKind::F2).unwrap();
+
+        // Also test NodusPortfolioBackend directly on a NeedSat-scale UNSAT case (popcount 5, k=3).
+        let n_in = 5usize;
+        let targets = [0b11111u64];
+        let win = Window { kept_mask: vec![0], kept_old_ids: vec![], q_rem: 3, t_rem: 1 };
+        let vals = eval_dag_f2(&[], n_in);
+        let mut p1 = NodusBackend::new(77);
+        encode_window_f2(&mut p1, &win, &vals, n_in, &targets).unwrap();
+        let mut p2 = NodusPortfolioBackend::new(77, 2);
+        encode_window_f2(&mut p2, &win, &vals, n_in, &targets).unwrap();
+        assert_eq!(p1.solve(5000), SatResult::Unsat);
+        assert_eq!(p2.solve(5000), SatResult::Unsat);
+
+        // And on a SAT case (popcount 5, k=4) verifying the decoded SLP from 2T portfolio.
+        let win_sat = Window { kept_mask: vec![0], kept_old_ids: vec![], q_rem: 4, t_rem: 1 };
+        let mut p2s = NodusPortfolioBackend::new(78, 2);
+        let enc = encode_window_f2(&mut p2s, &win_sat, &vals, n_in, &targets).unwrap();
+        let model = match p2s.solve(5000) {
+            SatResult::Sat(m) => m,
+            other => panic!("expected SAT from 2T portfolio, got {other:?}"),
+        };
+        let fg = decode_window_model(&enc, &win_sat, &[], &model).unwrap();
+        let circ = build_f2_circuit_from_gates(fg, &targets, n_in).unwrap();
+        verify_slp_text(&circ.to_slp_string(), &SmsMatrix::from_f2_rows(n_in, &targets), RingKind::F2).unwrap();
     }
 }
