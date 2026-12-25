@@ -17,6 +17,7 @@ pub mod circuit;
 pub mod cob_f2;
 pub mod cob_q;
 pub mod fast_hash;
+pub mod flip_f2;
 pub mod format;
 pub mod rng;
 pub mod sat_lns;

@@ -6,6 +6,7 @@ use recta_core::algebra::{RingKind, exact_leading_constant};
 use recta_core::backend::{BackendKind, CpuBackend, KernelBounds, SearchBackend};
 use recta_core::bundle::{parse_dims_triple, verify_bundle};
 use recta_core::circuit::Circuit;
+use recta_core::flip_f2::{F2Scheme4x4, FlipHuntConfig, run_flip_hunt};
 use recta_core::cob_f2::{
     CobF2Config, CobF2Leg, dims_from_cols, load_triple, run_cob_exact_f2, run_cob_f2,
     run_cob_iso_f2, verify_cob_factorization_f2,
@@ -456,6 +457,33 @@ enum Command {
         /// Emit a JSON entry matching `additive-catalog.json` schema.
         #[arg(long)]
         emit_catalog_json: bool,
+    },
+
+    /// Explore the `F_2` flip graph on `4x4x4` rank-47 schemes with plus-transitions and BP scoring.
+    FlipHunt {
+        /// Comma-separated seed paths (`.scheme.txt` files or `<prefix>` for `<prefix>_{L,R,P}.sms`).
+        #[arg(long)]
+        seeds: String,
+
+        /// Wall-clock search budget in seconds (0 = verify & export seeds only).
+        #[arg(long, default_value_t = 60.0)]
+        time_budget_s: f64,
+
+        /// Number of structurally diverse top-K schemes to retain and export.
+        #[arg(long, default_value_t = 24)]
+        top_k: usize,
+
+        /// Fast BP runs per leg for candidate scoring.
+        #[arg(long, default_value_t = 4)]
+        bp_runs: usize,
+
+        /// Deterministic PRNG seed.
+        #[arg(long, default_value_t = 42)]
+        seed: u64,
+
+        /// Optional output directory (`cand{00..K-1}_{L,R,P}.sms`, `.scheme.txt`, `manifest.txt`).
+        #[arg(long)]
+        out_dir: Option<PathBuf>,
     },
 }
 
@@ -1807,6 +1835,105 @@ fn main() -> Result<()> {
                 secondary_label: "CoB ops",
                 secondary_metric: rep.cob_ops(),
                 metrics,
+                verified: true,
+            });
+        }
+
+        Command::FlipHunt {
+            seeds,
+            time_budget_s,
+            top_k,
+            bp_runs,
+            seed,
+            out_dir,
+        } => {
+            let mut loaded = Vec::new();
+            for raw in seeds.split(',') {
+                let s = raw.trim();
+                if s.is_empty() {
+                    continue;
+                }
+                let p = Path::new(s);
+                let sch = F2Scheme4x4::load_auto(p)
+                    .with_context(|| format!("failed to load flip-hunt seed {s}"))?;
+                loaded.push(sch);
+            }
+            if loaded.is_empty() {
+                bail!("--seeds must specify at least one valid scheme");
+            }
+            let mut sink = open_sink(
+                cli.no_telemetry,
+                cli.visualis_spool.as_deref(),
+                cli.experiment_id.as_deref(),
+                |eid| {
+                    subcommand_definition(
+                        eid,
+                        "F2 flip-hunt 4x4x4 r47",
+                        "flip-hunt",
+                        "Est CORE",
+                        "Min uniq",
+                        "flip-graph",
+                    )
+                },
+            )?;
+            let stop = AtomicBool::new(false);
+            let cfg = FlipHuntConfig {
+                seeds: loaded,
+                time_budget_s,
+                top_k,
+                bp_runs,
+                threads: cli.threads,
+                seed,
+                out_dir: out_dir.clone(),
+            };
+            let sum = match run_flip_hunt(&cfg, &stop) {
+                Ok(v) => v,
+                Err(e) => {
+                    sink.finish("failed");
+                    return Err(e);
+                }
+            };
+            let best_core = sum.candidates.first().map(|c| c.est_core).unwrap_or(0);
+            let best_uniq = sum.candidates.iter().map(|c| c.uniq_sum).min().unwrap_or(0);
+            println!(
+                "FLIP-HUNT candidates={} min_rank={} flips={} plus={}/{} unique={} bp_evals={} best_est_core={} best_uniq={} t={:.2}s ({:.0} flips/s) VERIFIED",
+                sum.candidates.len(),
+                sum.min_rank_seen,
+                sum.total_flips,
+                sum.plus_success,
+                sum.plus_attempts,
+                sum.unique_seen,
+                sum.bp_evals,
+                best_core,
+                best_uniq,
+                sum.elapsed_s,
+                sum.total_flips as f64 / sum.elapsed_s.max(1e-6),
+            );
+            for (i, c) in sum.candidates.iter().take(12).enumerate() {
+                println!(
+                    "  cand{i:02} rank={} est_core={} bp={:?} uniq={:?} (sum={}) nnz={}",
+                    c.rank, c.est_core, c.bp_split, c.unique_counts, c.uniq_sum, c.nnz
+                );
+            }
+            if let Some(od) = out_dir {
+                println!("  wrote {} candidates to {}", sum.candidates.len(), od.display());
+            }
+            sink.emit_subcommand(&SubcommandSample {
+                status: "completed",
+                elapsed_s: sum.elapsed_s,
+                subcommand: "flip-hunt",
+                phase: "completed".into(),
+                step_idx: 1,
+                steps_total: 1,
+                primary_label: "Est CORE",
+                primary_metric: best_core,
+                secondary_label: "Min uniq",
+                secondary_metric: best_uniq,
+                metrics: vec![
+                    ("best_est_core".into(), best_core),
+                    ("best_uniq".into(), best_uniq),
+                    ("candidates".into(), sum.candidates.len()),
+                ],
                 verified: true,
             });
         }
