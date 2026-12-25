@@ -1024,6 +1024,584 @@ pub enum PreReduceResult {
 /// Guard limit on `cur_pool.len()` for the exact 2-helper fast pre-solver.
 const TWO_HELPER_MAX_POOL: usize = 160;
 
+/// Guard limit on `cur_pool.len()` for the exact L1-bitset (`u16`) 3-helper fast pre-solver.
+const THREE_HELPER_MAX_POOL: usize = 128;
+
+/// 8 KB L1-cache-resident exact membership bitset over all `u16` (`n_in <= 16`) vectors.
+#[derive(Clone)]
+struct Bitset16([u64; 1024]);
+
+impl Bitset16 {
+    #[inline]
+    fn new() -> Self {
+        Self([0u64; 1024])
+    }
+
+    #[inline(always)]
+    fn get(&self, x: u16) -> bool {
+        (self.0[(x >> 6) as usize] & (1u64 << (x & 63))) != 0
+    }
+
+    #[inline(always)]
+    fn set(&mut self, x: u16) {
+        self.0[(x >> 6) as usize] |= 1u64 << (x & 63);
+    }
+
+    #[inline(always)]
+    fn clear(&mut self, x: u16) {
+        self.0[(x >> 6) as usize] &= !(1u64 << (x & 63));
+    }
+
+    /// Set bit `x`, returning `true` iff it was previously unset.
+    #[inline(always)]
+    fn test_and_set(&mut self, x: u16) -> bool {
+        let w = &mut self.0[(x >> 6) as usize];
+        let m = 1u64 << (x & 63);
+        let was_zero = (*w & m) == 0;
+        *w |= m;
+        was_zero
+    }
+}
+
+/// Find any pair `(i, j)` with `i < j < pool.len()` and `pool[i] ^ pool[j] == h`.
+#[inline]
+fn find_pair_u16(pool: &[u16], h: u16) -> Option<(usize, usize)> {
+    let np = pool.len();
+    for i in 0..np {
+        let need = pool[i] ^ h;
+        for (j, &pj) in pool.iter().enumerate().skip(i + 1) {
+            if pj == need {
+                return Some((i, j));
+            }
+        }
+    }
+    None
+}
+
+/// Peel all remaining targets reachable from `pool[start_idx..pool.len()] × pool[0..pool.len()]`.
+///
+/// Assumes `cur_targets` has NO pairs inside `pool[0..start_idx]^2`.
+fn peel_p2_after_added(
+    cur_pool: &mut Vec<u64>,
+    cur_targets: &mut Vec<u64>,
+    rem_k: &mut usize,
+    peeled: &mut Vec<(usize, usize)>,
+    start_idx: usize,
+) {
+    if *rem_k == 0 || cur_targets.is_empty() || start_idx >= cur_pool.len() {
+        return;
+    }
+    let mut target_set: HashSet<u64> = cur_targets.iter().copied().collect();
+    let mut pending: Vec<(usize, usize, u64)> = Vec::new();
+    for b in start_idx..cur_pool.len() {
+        let vb = cur_pool[b];
+        for a in 0..b {
+            let x = cur_pool[a] ^ vb;
+            if target_set.contains(&x) {
+                pending.push((a, b, x));
+            }
+        }
+    }
+    let mut head = 0usize;
+    while *rem_k > 0 && !target_set.is_empty() && head < pending.len() {
+        let (a, b, t) = pending[head];
+        head += 1;
+        if !target_set.remove(&t) {
+            continue;
+        }
+        let pushed_idx = cur_pool.len();
+        cur_pool.push(t);
+        peeled.push((a, b));
+        *rem_k -= 1;
+        if *rem_k == 0 || target_set.is_empty() {
+            break;
+        }
+        for i in 0..pushed_idx {
+            let x = cur_pool[i] ^ t;
+            if target_set.contains(&x) {
+                pending.push((i, pushed_idx, x));
+            }
+        }
+    }
+    cur_targets.retain(|t| target_set.contains(t));
+}
+
+/// Zero-allocation exact pure-`P^2` peeling check over `u16` using an L1-resident [`Bitset16`].
+///
+/// Precondition: `in_pool` contains `base_pool ∪ {0}`, `targets` is non-empty with
+/// `targets.len() <= 64`, disjoint from `base_pool ∪ {0}` and `base_pool^2`, and every element
+/// in `added` is not yet in `in_pool`. Always restores `in_pool` before returning.
+#[inline]
+fn try_pure_peel_u16(in_pool: &mut Bitset16, targets: &[u16], added: &[u16]) -> bool {
+    let t_len = targets.len();
+    debug_assert!(t_len > 0 && t_len <= 64);
+
+    let mut undo = [0u16; 72];
+    let mut undo_len = 0usize;
+    for &h in added {
+        if in_pool.test_and_set(h) {
+            undo[undo_len] = h;
+            undo_len += 1;
+        }
+    }
+    let peeled_start = undo_len;
+
+    let mut rem_mask: u64 = if t_len == 64 { u64::MAX } else { (1u64 << t_len) - 1 };
+
+    // Fast step-1 check: peel any target reachable via `added × (P ∪ added)`.
+    let mut peeled_any = false;
+    let mut scan = rem_mask;
+    while scan != 0 {
+        let ti = scan.trailing_zeros() as usize;
+        scan &= scan - 1;
+        let t = targets[ti];
+        let mut hit = false;
+        for &h in added {
+            if in_pool.get(t ^ h) {
+                hit = true;
+                break;
+            }
+        }
+        if hit {
+            rem_mask &= !(1u64 << ti);
+            if in_pool.test_and_set(t) {
+                undo[undo_len] = t;
+                undo_len += 1;
+            }
+            peeled_any = true;
+        }
+    }
+
+    if !peeled_any {
+        for &x in &undo[..undo_len] {
+            in_pool.clear(x);
+        }
+        return false;
+    }
+
+    // BFS expand newly peeled targets.
+    let mut q_head = peeled_start;
+    while rem_mask != 0 && q_head < undo_len {
+        let f = undo[q_head];
+        q_head += 1;
+        let mut scan2 = rem_mask;
+        while scan2 != 0 {
+            let ti = scan2.trailing_zeros() as usize;
+            scan2 &= scan2 - 1;
+            let t = targets[ti];
+            if in_pool.get(t ^ f) {
+                rem_mask &= !(1u64 << ti);
+                if in_pool.test_and_set(t) {
+                    undo[undo_len] = t;
+                    undo_len += 1;
+                }
+            }
+        }
+    }
+
+    for &x in &undo[..undo_len] {
+        in_pool.clear(x);
+    }
+    rem_mask == 0
+}
+
+/// Build `(in_pool, in_p2, p2_vals)` bitsets for `pool` (`u16`).
+fn build_p2_bitsets_u16(pool: &[u16]) -> (Bitset16, Bitset16, Vec<u16>) {
+    let mut in_pool = Bitset16::new();
+    in_pool.set(0);
+    for &v in pool {
+        in_pool.set(v);
+    }
+    let mut in_p2 = Bitset16::new();
+    let mut p2_vals = Vec::with_capacity(pool.len().saturating_mul(pool.len()) / 2);
+    for i in 0..pool.len() {
+        let pi = pool[i];
+        for &pj in pool.iter().skip(i + 1) {
+            let h = pi ^ pj;
+            if !in_pool.get(h) && in_p2.test_and_set(h) {
+                p2_vals.push(h);
+            }
+        }
+    }
+    (in_pool, in_p2, p2_vals)
+}
+
+/// Peel targets after appending `added_vals` to `pool`, returning `(new_pool, new_targets, post_gates)`.
+fn peel_after_u16(
+    pool: &[u16],
+    targets: &[u16],
+    added_vals: &[u16],
+) -> (Vec<u16>, Vec<u16>, Vec<(usize, usize)>) {
+    let np = pool.len();
+    let mut trial_pool: Vec<u64> = Vec::with_capacity(np + added_vals.len() + targets.len());
+    trial_pool.extend(pool.iter().map(|&v| v as u64));
+    for &h in added_vals {
+        trial_pool.push(h as u64);
+    }
+    let mut trial_targets: Vec<u64> = targets.iter().map(|&v| v as u64).collect();
+    let mut trial_k = targets.len() + 3;
+    let mut post: Vec<(usize, usize)> = Vec::with_capacity(targets.len());
+    peel_p2_after_added(&mut trial_pool, &mut trial_targets, &mut trial_k, &mut post, np);
+    (
+        trial_pool.into_iter().map(|v| v as u16).collect(),
+        trial_targets.into_iter().map(|v| v as u16).collect(),
+        post,
+    )
+}
+
+/// Exact `u16` L1-bitset helper solver for `rem_k == |T| + 1`.
+fn solve_one_helper_u16(
+    pool: &[u16],
+    in_pool: &mut Bitset16,
+    in_p2: &Bitset16,
+    targets: &[u16],
+) -> Option<((usize, usize), Vec<(usize, usize)>)> {
+    let mut seen_h = Bitset16::new();
+    for &t in targets {
+        for &p in pool {
+            let h = t ^ p;
+            if !in_p2.get(h) || !seen_h.test_and_set(h) {
+                continue;
+            }
+            if try_pure_peel_u16(in_pool, targets, &[h]) {
+                let (i, j) = find_pair_u16(pool, h)?;
+                let mut trial_pool: Vec<u64> = Vec::with_capacity(pool.len() + 1 + targets.len());
+                trial_pool.extend(pool.iter().map(|&v| v as u64));
+                trial_pool.push(h as u64);
+                let mut trial_targets: Vec<u64> = targets.iter().map(|&v| v as u64).collect();
+                let mut trial_k = targets.len();
+                let mut post: Vec<(usize, usize)> = Vec::with_capacity(targets.len());
+                peel_p2_with_new_idx(
+                    &mut trial_pool,
+                    &mut trial_targets,
+                    &mut trial_k,
+                    &mut post,
+                    pool.len(),
+                );
+                debug_assert!(trial_targets.is_empty());
+                return Some(((i, j), post));
+            }
+        }
+    }
+    None
+}
+
+/// Exact `u16` L1-bitset helper solver for `rem_k == |T| + 2` (100% iff, including slack `<= 1`).
+fn solve_two_helper_u16(
+    pool: &[u16],
+    in_pool: &mut Bitset16,
+    in_p2: &Bitset16,
+    p2_vals: &[u16],
+    targets: &[u16],
+) -> Option<(Vec<(usize, usize)>, usize)> {
+    let np = pool.len();
+
+    // Case 1: |H_before| == 1 => h1 ∈ P^2 ∩ (T ^ P).
+    let mut seen_h1 = Bitset16::new();
+    for &t in targets {
+        for &p in pool {
+            let h1 = t ^ p;
+            if !in_p2.get(h1) || !seen_h1.test_and_set(h1) {
+                continue;
+            }
+            let (t_pool, t_targets, post1) = peel_after_u16(pool, targets, &[h1]);
+            let (i1, j1) = find_pair_u16(pool, h1)?;
+            if t_targets.is_empty() {
+                let p1 = post1.len();
+                let mut g = Vec::with_capacity(1 + p1);
+                g.push((i1, j1));
+                g.extend(post1);
+                return Some((g, p1));
+            }
+            let (mut ip1, mut ip2_1) = (in_pool.clone(), in_p2.clone());
+            for &v in &t_pool[np..] {
+                ip1.set(v);
+            }
+            for idx in np..t_pool.len() {
+                let pv = t_pool[idx];
+                for &pr in &t_pool[..idx] {
+                    let x = pv ^ pr;
+                    if !ip1.get(x) {
+                        ip2_1.set(x);
+                    }
+                }
+            }
+            if let Some(((i2, j2), post2)) =
+                solve_one_helper_u16(&t_pool, &mut ip1, &ip2_1, &t_targets)
+            {
+                let p1 = post1.len();
+                let p2 = post2.len();
+                let mut g = Vec::with_capacity(2 + p1 + p2);
+                g.push((i1, j1));
+                g.extend(post1);
+                g.push((i2, j2));
+                g.extend(post2);
+                return Some((g, p1 + p2));
+            }
+        }
+    }
+
+    // Case 2A: {h1, h2} subset P^2, h1 < h2, h1 ^ h2 ∈ T.
+    for &h1 in p2_vals {
+        for &t in targets {
+            let h2 = h1 ^ t;
+            if h1 < h2 && in_p2.get(h2) && try_pure_peel_u16(in_pool, targets, &[h1, h2]) {
+                let (i1, j1) = find_pair_u16(pool, h1)?;
+                let (i2, j2) = find_pair_u16(pool, h2)?;
+                let (_, t_targets, post) = peel_after_u16(pool, targets, &[h1, h2]);
+                debug_assert!(t_targets.is_empty());
+                let plen = post.len();
+                let mut g = Vec::with_capacity(2 + plen);
+                g.push((i1, j1));
+                g.push((i2, j2));
+                g.extend(post);
+                return Some((g, plen));
+            }
+        }
+    }
+
+    // Case 2B: h2 ∈ (T ^ P) \ (P ∪ {0} ∪ P^2), h1 = h2 ^ p_a ∈ P^2.
+    let mut seen_h2 = Bitset16::new();
+    for &t in targets {
+        for &p in pool {
+            let h2 = t ^ p;
+            if in_pool.get(h2) || in_p2.get(h2) || !seen_h2.test_and_set(h2) {
+                continue;
+            }
+            for (idx_pa, &pa) in pool.iter().enumerate() {
+                let h1 = h2 ^ pa;
+                if !in_p2.get(h1) {
+                    continue;
+                }
+                if try_pure_peel_u16(in_pool, targets, &[h1, h2]) {
+                    let (i1, j1) = find_pair_u16(pool, h1)?;
+                    let (_, t_targets, post) = peel_after_u16(pool, targets, &[h1, h2]);
+                    debug_assert!(t_targets.is_empty());
+                    let plen = post.len();
+                    let mut g = Vec::with_capacity(2 + plen);
+                    g.push((i1, j1));
+                    g.push((np, idx_pa));
+                    g.extend(post);
+                    return Some((g, plen));
+                }
+            }
+        }
+    }
+
+    None
+}
+
+/// Exact `u16` L1-bitset 3-helper solver for `rem_k == |T| + 3` (100% iff, including slack `<= 2`).
+///
+/// Exhaustively covers:
+/// - Case 1 (`|H_before| == 1`): `h1 ∈ P^2 ∩ (T ^ P)` -> peel -> `solve_two_helper_u16`.
+/// - Case 2A (`|H_before| == 2`, independent): `h1 < h2 ∈ P^2` with `h1 ^ h2 ∈ T` -> peel -> `solve_one_helper_u16`.
+/// - Case 2B (`|H_before| == 2`, chained): `h2 ∈ (T ^ P) \ (P ∪ {0} ∪ P^2)`, `h1 = h2 ^ p_a ∈ P^2` -> peel -> `solve_one_helper_u16`.
+/// - Case 3 (`|H_before| == 3`, zero helpers left): pure `P^2` peeling over all 3 minimal DAG shapes:
+///   * Shape 1 (3-chain): `h1 ∈ P^2`, `h2 = h1 ^ p_a`, `h3 = h2 ^ p_b`, `t1 = h3 ^ p_c`.
+///   * Shape 2 (pair + join): `h1 < h2 ∈ P^2`, `h3 = h1 ^ h2`, `t1 = h3 ^ p_c`.
+///   * Shape 3 (independent + 2-chain): `h_indep ∈ P^2`, `h_mid = t1 ^ h_indep`, `h_base = h_mid ^ p_a ∈ P^2`.
+fn solve_three_helper_u16(
+    pool: &[u16],
+    targets: &[u16],
+) -> Option<(Vec<(usize, usize)>, usize)> {
+    let np = pool.len();
+    let (mut in_pool, in_p2, p2_vals) = build_p2_bitsets_u16(pool);
+
+    // Precompute deduplicated h3 = (T ^ P) \ (P ∪ {0} ∪ P^2) once for Case 2B, Shape 1, Shape 2.
+    let mut seen_h3 = Bitset16::new();
+    let mut h3_vals: Vec<u16> = Vec::new();
+    for &t in targets {
+        for &p in pool {
+            let h = t ^ p;
+            if !in_pool.get(h) && !in_p2.get(h) && seen_h3.test_and_set(h) {
+                h3_vals.push(h);
+            }
+        }
+    }
+
+    // --- Case 1: |H_before| == 1 => h1 ∈ P^2 ∩ (T ^ P) ---
+    let mut seen_h1 = Bitset16::new();
+    for &t in targets {
+        for &p in pool {
+            let h1 = t ^ p;
+            if !in_p2.get(h1) || !seen_h1.test_and_set(h1) {
+                continue;
+            }
+            let (t_pool, t_targets, post1) = peel_after_u16(pool, targets, &[h1]);
+            let (i1, j1) = find_pair_u16(pool, h1)?;
+            if t_targets.is_empty() {
+                let p1 = post1.len();
+                let mut g = Vec::with_capacity(1 + p1);
+                g.push((i1, j1));
+                g.extend(post1);
+                return Some((g, p1));
+            }
+            let (mut ip1, ip2_1, p2v_1) = build_p2_bitsets_u16(&t_pool);
+            if let Some((sub_g, sub_peeled)) =
+                solve_two_helper_u16(&t_pool, &mut ip1, &ip2_1, &p2v_1, &t_targets)
+            {
+                let p1 = post1.len();
+                let mut g = Vec::with_capacity(1 + p1 + sub_g.len());
+                g.push((i1, j1));
+                g.extend(post1);
+                g.extend(sub_g);
+                return Some((g, p1 + sub_peeled));
+            }
+        }
+    }
+
+    // --- Case 2A: |H_before| == 2 (independent) => h1 < h2 ∈ P^2, h1 ^ h2 ∈ T ---
+    for &h1 in &p2_vals {
+        for &t in targets {
+            let h2 = h1 ^ t;
+            if h1 < h2 && in_p2.get(h2) {
+                let (t_pool, t_targets, post1) = peel_after_u16(pool, targets, &[h1, h2]);
+                let (i1, j1) = find_pair_u16(pool, h1)?;
+                let (i2, j2) = find_pair_u16(pool, h2)?;
+                if t_targets.is_empty() {
+                    let p1 = post1.len();
+                    let mut g = Vec::with_capacity(2 + p1);
+                    g.push((i1, j1));
+                    g.push((i2, j2));
+                    g.extend(post1);
+                    return Some((g, p1));
+                }
+                let (mut ip1, ip2_1, _) = build_p2_bitsets_u16(&t_pool);
+                if let Some(((i3, j3), post2)) =
+                    solve_one_helper_u16(&t_pool, &mut ip1, &ip2_1, &t_targets)
+                {
+                    let p1 = post1.len();
+                    let p2 = post2.len();
+                    let mut g = Vec::with_capacity(3 + p1 + p2);
+                    g.push((i1, j1));
+                    g.push((i2, j2));
+                    g.extend(post1);
+                    g.push((i3, j3));
+                    g.extend(post2);
+                    return Some((g, p1 + p2));
+                }
+            }
+        }
+    }
+
+    // --- Case 2B: |H_before| == 2 (chained) => h2 ∈ h3_vals, h1 = h2 ^ p_a ∈ P^2 ---
+    for &h2 in &h3_vals {
+        for (idx_pa, &pa) in pool.iter().enumerate() {
+            let h1 = h2 ^ pa;
+            if !in_p2.get(h1) {
+                continue;
+            }
+            let (t_pool, t_targets, post1) = peel_after_u16(pool, targets, &[h1, h2]);
+            let (i1, j1) = find_pair_u16(pool, h1)?;
+            if t_targets.is_empty() {
+                let p1 = post1.len();
+                let mut g = Vec::with_capacity(2 + p1);
+                g.push((i1, j1));
+                g.push((np, idx_pa));
+                g.extend(post1);
+                return Some((g, p1));
+            }
+            let (mut ip1, ip2_1, _) = build_p2_bitsets_u16(&t_pool);
+            if let Some(((i3, j3), post2)) =
+                solve_one_helper_u16(&t_pool, &mut ip1, &ip2_1, &t_targets)
+            {
+                let p1 = post1.len();
+                let p2 = post2.len();
+                let mut g = Vec::with_capacity(3 + p1 + p2);
+                g.push((i1, j1));
+                g.push((np, idx_pa));
+                g.extend(post1);
+                g.push((i3, j3));
+                g.extend(post2);
+                return Some((g, p1 + p2));
+            }
+        }
+    }
+
+    // --- Case 3: |H_before| == 3 (zero helpers left after {h1, h2, h3}) ---
+    // Shape 1 (3-chain): h3 ∈ h3_vals, h2 = h3 ^ p_b (∉ P ∪ P^2), h1 = h2 ^ p_a ∈ P^2.
+    for &h3 in &h3_vals {
+        for (idx_pb, &pb) in pool.iter().enumerate() {
+            let h2 = h3 ^ pb;
+            if in_pool.get(h2) || in_p2.get(h2) {
+                continue;
+            }
+            for (idx_pa, &pa) in pool.iter().enumerate() {
+                let h1 = h2 ^ pa;
+                if !in_p2.get(h1) {
+                    continue;
+                }
+                if try_pure_peel_u16(&mut in_pool, targets, &[h1, h2, h3]) {
+                    let (i1, j1) = find_pair_u16(pool, h1)?;
+                    let (_, t_targets, post) = peel_after_u16(pool, targets, &[h1, h2, h3]);
+                    debug_assert!(t_targets.is_empty());
+                    let plen = post.len();
+                    let mut g = Vec::with_capacity(3 + plen);
+                    g.push((i1, j1));         // np     = h1
+                    g.push((np, idx_pa));     // np + 1 = h2 = h1 ^ pa
+                    g.push((np + 1, idx_pb)); // np + 2 = h3 = h2 ^ pb
+                    g.extend(post);
+                    return Some((g, plen));
+                }
+            }
+        }
+    }
+
+    // Shape 2 (pair + join): h3 ∈ h3_vals, h1 < h2 ∈ P^2 with h1 ^ h2 = h3.
+    for &h3 in &h3_vals {
+        for &h1 in &p2_vals {
+            let h2 = h1 ^ h3;
+            if h1 < h2 && in_p2.get(h2) && try_pure_peel_u16(&mut in_pool, targets, &[h1, h2, h3])
+            {
+                let (i1, j1) = find_pair_u16(pool, h1)?;
+                let (i2, j2) = find_pair_u16(pool, h2)?;
+                let (_, t_targets, post) = peel_after_u16(pool, targets, &[h1, h2, h3]);
+                debug_assert!(t_targets.is_empty());
+                let plen = post.len();
+                let mut g = Vec::with_capacity(3 + plen);
+                g.push((i1, j1));     // np     = h1
+                g.push((i2, j2));     // np + 1 = h2
+                g.push((np, np + 1)); // np + 2 = h3 = h1 ^ h2
+                g.extend(post);
+                return Some((g, plen));
+            }
+        }
+    }
+
+    // Shape 3 (independent + 2-chain): h_indep ∈ P^2, t1 ∈ T, h_mid = t1 ^ h_indep, h_base = h_mid ^ p_a ∈ P^2.
+    for &h_indep in &p2_vals {
+        for &t1 in targets {
+            let h_mid = t1 ^ h_indep;
+            if in_pool.get(h_mid) || in_p2.get(h_mid) {
+                continue;
+            }
+            for (idx_pa, &pa) in pool.iter().enumerate() {
+                let h_base = h_mid ^ pa;
+                if h_base == h_indep || !in_p2.get(h_base) {
+                    continue;
+                }
+                if try_pure_peel_u16(&mut in_pool, targets, &[h_base, h_mid, h_indep]) {
+                    let (i_base, j_base) = find_pair_u16(pool, h_base)?;
+                    let (i_ind, j_ind) = find_pair_u16(pool, h_indep)?;
+                    let (_, t_targets, post) =
+                        peel_after_u16(pool, targets, &[h_base, h_mid, h_indep]);
+                    debug_assert!(t_targets.is_empty());
+                    let plen = post.len();
+                    let mut g = Vec::with_capacity(3 + plen);
+                    g.push((i_base, j_base)); // np     = h_base
+                    g.push((np, idx_pa));     // np + 1 = h_mid = h_base ^ pa
+                    g.push((i_ind, j_ind));   // np + 2 = h_indep
+                    g.extend(post);
+                    return Some((g, plen));
+                }
+            }
+        }
+    }
+
+    None
+}
+
 /// Apply exact monotone `P^2` target peeling, the exact 1-helper fast pre-solver
 /// (`k == T + 1`), and the exact 2-helper fast pre-solver (`k == T + 2`, when `|pool| <= 160`)
 /// to a SAT-LNS window before invoking the SAT backend.
@@ -1123,6 +1701,30 @@ pub fn pre_reduce_window_f2(
     }
 
     // Exact 2-helper fast pre-solver when rem_k == |T| + 2 (100% iff, including slack k' = T + 1).
+    if rem_k == cur_targets.len() + 2
+        && n_in <= 16
+        && cur_pool.len() <= THREE_HELPER_MAX_POOL
+        && cur_targets.len() <= 64
+        && cur_pool.iter().all(|&v| v <= u16::MAX as u64)
+        && cur_targets.iter().all(|&v| v <= u16::MAX as u64)
+    {
+        let pool_u16: Vec<u16> = cur_pool.iter().map(|&v| v as u16).collect();
+        let targets_u16: Vec<u16> = cur_targets.iter().map(|&v| v as u16).collect();
+        let (mut in_pool, in_p2, p2_vals) = build_p2_bitsets_u16(&pool_u16);
+        if let Some((syn_gates, syn_peeled)) =
+            solve_two_helper_u16(&pool_u16, &mut in_pool, &in_p2, &p2_vals, &targets_u16)
+        {
+            let mut full_gates = kept_remapped(&old_to_pool);
+            full_gates.extend(peeled);
+            full_gates.extend(syn_gates);
+            return PreReduceResult::FastSat {
+                full_gates,
+                peeled_gates: base_peeled + syn_peeled,
+            };
+        }
+        return PreReduceResult::FastUnsat { peeled_gates: base_peeled };
+    }
+
     if rem_k == cur_targets.len() + 2 && cur_pool.len() <= TWO_HELPER_MAX_POOL {
         let np = cur_pool.len();
         let mut cur_pool_set: HashSet<u64> = cur_pool.iter().copied().collect();
@@ -1210,6 +1812,28 @@ pub fn pre_reduce_window_f2(
                     };
                 }
             }
+        }
+        return PreReduceResult::FastUnsat { peeled_gates: base_peeled };
+    }
+
+    // Exact 3-helper L1-bitset (`u16`) fast pre-solver when rem_k == |T| + 3 (100% iff, including slack <= 2).
+    if rem_k == cur_targets.len() + 3
+        && n_in <= 16
+        && cur_pool.len() <= THREE_HELPER_MAX_POOL
+        && cur_targets.len() <= 64
+        && cur_pool.iter().all(|&v| v <= u16::MAX as u64)
+        && cur_targets.iter().all(|&v| v <= u16::MAX as u64)
+    {
+        let pool_u16: Vec<u16> = cur_pool.iter().map(|&v| v as u16).collect();
+        let targets_u16: Vec<u16> = cur_targets.iter().map(|&v| v as u16).collect();
+        if let Some((syn_gates, syn_peeled)) = solve_three_helper_u16(&pool_u16, &targets_u16) {
+            let mut full_gates = kept_remapped(&old_to_pool);
+            full_gates.extend(peeled);
+            full_gates.extend(syn_gates);
+            return PreReduceResult::FastSat {
+                full_gates,
+                peeled_gates: base_peeled + syn_peeled,
+            };
         }
         return PreReduceResult::FastUnsat { peeled_gates: base_peeled };
     }
@@ -3488,5 +4112,212 @@ mod tests {
         feed_php(&mut t2, 11, 10);
         assert_eq!(t1.solve(80), SatResult::Timeout);
         assert_eq!(t2.solve(80), SatResult::Timeout);
+    }
+
+    #[test]
+    fn three_helper_pre_reduce_equivalence_fuzz_160_windows() {
+        // Constructive + randomized equivalence fuzz test over >= 160 `n_in <= 16`, `k == T + 3`
+        // windows explicitly exercising Case 1, Case 2A, Case 2B, Shape 1 (3-chain),
+        // Shape 2 (pair + join), Shape 3 (independent + 2-chain), slack k' <= T + 2,
+        // kept helpers, and tight UNSAT. Compares `pre_reduce_window_f2` directly against
+        // raw SAT (`encode_window_f2` with no pre-reduction) and verifies every SAT witness.
+        let mut seed = 0xD1B5_4A32_D192_ED03u64;
+        let mut next = || -> u64 {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            seed
+        };
+
+        let check_one = |label: &str, n_in: usize, kept_gates: &[(usize, usize)], targets: &[u64], q_rem: usize, expect_sat: Option<bool>| -> (bool, bool) {
+            let vals = eval_dag_f2(kept_gates, n_in);
+            let k_kept = kept_gates.len();
+            let kept_old_ids: Vec<usize> = (0..k_kept).collect();
+            let win = Window {
+                kept_mask: vec![0u64; k_kept.max(1).div_ceil(64)],
+                kept_old_ids,
+                q_rem,
+                t_rem: targets.len(),
+            };
+
+            let pr = pre_reduce_window_f2(&win, kept_gates, &vals, n_in, targets);
+            let (pr_sat, pr_fg_opt) = match pr {
+                PreReduceResult::FastSat { full_gates, .. } => (true, Some(full_gates)),
+                PreReduceResult::FastUnsat { .. } => (false, None),
+                PreReduceResult::NeedSat { .. } => {
+                    panic!("{label}: expected exact 3-helper resolution (FastSat/FastUnsat), got NeedSat")
+                }
+            };
+            if let Some(fg) = pr_fg_opt.clone() {
+                let circ = build_f2_circuit_from_gates(fg, targets, n_in)
+                    .unwrap_or_else(|e| panic!("{label}: build failed: {e}"));
+                verify_slp_text(&circ.to_slp_string(), &SmsMatrix::from_f2_rows(n_in, targets), RingKind::F2)
+                    .unwrap_or_else(|e| panic!("{label}: verify failed: {e}"));
+            }
+            if let Some(exp) = expect_sat {
+                assert_eq!(pr_sat, exp, "{label}: expected sat={exp}, got {pr_sat}");
+            }
+
+            let mut raw = NodusBackend::new(0x55AA ^ (n_in as u64) ^ ((q_rem as u64) << 8));
+            let raw_sat = match encode_window_f2(&mut raw, &win, &vals, n_in, targets) {
+                None => false,
+                Some(_) => match raw.solve(5000) {
+                    SatResult::Sat(_) => true,
+                    SatResult::Unsat => false,
+                    SatResult::Timeout => panic!("{label}: raw SAT timed out"),
+                },
+            };
+
+            if raw_sat && !pr_sat {
+                panic!("{label}: SOUNDNESS BUG! raw=SAT vs 3-helper=UNSAT");
+            }
+            if !raw_sat && pr_sat {
+                let fg_len = pr_fg_opt.as_ref().unwrap().len();
+                assert!(
+                    fg_len < k_kept + q_rem,
+                    "{label}: SOUNDNESS BUG! raw=UNSAT vs 3-helper=SAT with exact gate count {fg_len} == {}",
+                    k_kept + q_rem
+                );
+            }
+            (pr_sat, !raw_sat && pr_sat)
+        };
+
+        // 1. Explicit deterministic tests covering every single branch of Case 1, 2A, 2B, 3 (Shapes 1/2/3).
+        // Shape 1 (3-chain): t1 = i0^i1^i2^i3^i4 (popcount 5, 4 gates = 1 + 3).
+        check_one("shape1_pop5", 5, &[], &[0b1_1111], 4, Some(true));
+        // Tight UNSAT: popcount 6 requires 5 gates, q_rem=4 (= 1 + 3).
+        check_one("unsat_pop6_k4", 6, &[], &[0b11_1111], 4, Some(false));
+        // Shape 2 (pair + join): n_in=6, t1 = (i0^i1)^(i2^i3)^i4 (popcount 5, 4 gates) + t2 sharing h3=(i0^i1^i2^i3).
+        check_one("shape2_shared_join", 6, &[], &[0b01_1111, 0b10_1111], 5, Some(true));
+        // Shape 3 (independent + 2-chain): n_in=7, t1 = (i0^i1^i2) ^ (i3^i4), t2 = (i0^i1^i2) ^ i5, t3 = (i3^i4) ^ i6.
+        // Helpers: h_base=i0^i1, h_mid=i0^i1^i2, h_indep=i3^i4 -> 3 helpers + 3 targets = 6 gates.
+        check_one(
+            "shape3_indep_2chain",
+            7,
+            &[],
+            &[0b001_1111, 0b010_0111, 0b101_1000],
+            6,
+            Some(true),
+        );
+        // Case 1 (1 helper before t1, then 2 helpers later):
+        // t1 = i0^i1^i2, t2 = i3^i4^i5^i6 (uses h2, h3). Total: 2 + 3 = 5 gates (1+2 = 3 helpers).
+        check_one("case1_1_then_2", 7, &[], &[0b000_0111, 0b111_1000], 5, Some(true));
+        // Case 2A (2 independent helpers before t1, then 1 helper later):
+        // t1 = i0^i1^i2^i3, t2 = i4^i5^i6 (needs 1 helper) + t3 = i0^i1^i7, t4 = i2^i3^i7 -> 4 targets + 3 helpers = 7 gates.
+        check_one(
+            "case2a_2_then_1",
+            8,
+            &[],
+            &[0b0000_1111, 0b0111_0000, 0b1000_0011, 0b1000_1100],
+            7,
+            Some(true),
+        );
+        // Case 2B (2 chained helpers before t1, then 1 helper later):
+        // h1=i0^i1, h2=h1^i2, t1=h2^i3, t2=h2^i4, t3=i5^i6^i7 -> 3 targets + 3 helpers = 6 gates.
+        check_one(
+            "case2b_2chain_then_1",
+            8,
+            &[],
+            &[0b0000_1111, 0b0001_0111, 0b1110_0000],
+            6,
+            Some(true),
+        );
+        // Slack case: k' = T + 1 (t1 = i0^i1^i2 only needs 2 gates, q_rem=4).
+        check_one("slack_pop3_k4", 4, &[], &[0b0111], 4, Some(true));
+        // Kept helper gate test (n_in=5, kept=[i0^i1], target=i0^i1^i2^i3^i4 -> needs 3 gates, give 4).
+        check_one("kept_helper_sat", 5, &[(0, 1)], &[0b1_1111], 4, Some(true));
+        // n_in == 12 (tests Bitset16 above u8/10-bit range).
+        let t12 = (1u64 << 0) | (1u64 << 3) | (1u64 << 7) | (1u64 << 10) | (1u64 << 11);
+        check_one("nin12_pop5_k4", 12, &[], &[t12], 4, Some(true));
+        check_one("nin12_pop5_k3_unsat", 12, &[], &[t12 | (1u64 << 1)], 4, Some(false));
+
+        // 2. 160 randomized fuzz windows (mix of SAT, UNSAT, slack, kept gates, n_in in 5..=9).
+        let mut n_sat = 0usize;
+        let mut n_unsat = 0usize;
+        let mut n_slack = 0usize;
+        for trial in 0..160usize {
+            let n_in = 5 + ((next() as usize) % 4); // 5..=8 so raw SAT always finishes quickly
+            let n_kept = (next() as usize) % 2;
+            let mut kept_gates: Vec<(usize, usize)> = Vec::new();
+            let mut pool_vals: Vec<u64> = (0..n_in).map(|i| 1u64 << i).collect();
+            for _ in 0..n_kept {
+                let u = pool_vals.len();
+                let a = (next() as usize) % u;
+                let mut b = (next() as usize) % u;
+                if a == b {
+                    b = (a + 1) % u;
+                }
+                let (lo, hi) = if a < b { (a, b) } else { (b, a) };
+                kept_gates.push((lo, hi));
+                pool_vals.push(pool_vals[lo] ^ pool_vals[hi]);
+            }
+
+            let n_targets = 1 + ((next() as usize) % 3); // 1..=3 targets
+            let mode = trial % 4;
+            let mut t_set: HashSet<u64> = HashSet::new();
+            let mut targets: Vec<u64> = Vec::new();
+
+            if mode == 0 || mode == 1 {
+                // Planted valid DAG with 0..=3 extra random helper gates (tests exact SAT + slack).
+                let n_plant = 1 + ((next() as usize) % 3);
+                let mut pvals = pool_vals.clone();
+                let mut pgates: Vec<u64> = Vec::new();
+                for _ in 0..n_plant {
+                    let u = pvals.len();
+                    let a = (next() as usize) % u;
+                    let mut b = (next() as usize) % u;
+                    if a == b {
+                        b = (a + 1) % u;
+                    }
+                    let v = pvals[a] ^ pvals[b];
+                    if !pvals.contains(&v) && v != 0 {
+                        pvals.push(v);
+                        pgates.push(v);
+                    }
+                }
+                while targets.len() < n_targets && !pgates.is_empty() {
+                    let cand = pgates[(next() as usize) % pgates.len()];
+                    if t_set.insert(cand) {
+                        targets.push(cand);
+                    } else {
+                        let a = (next() as usize) % pvals.len();
+                        let b = (next() as usize) % pvals.len();
+                        let v = pvals[a] ^ pvals[b];
+                        if v != 0 && !pool_vals.contains(&v) && t_set.insert(v) {
+                            targets.push(v);
+                        }
+                    }
+                }
+            } else {
+                // Random high-popcount vectors (tests tight UNSAT and non-trivial SAT).
+                let max_mask = (1u64 << n_in) - 1;
+                let mut tries = 0;
+                while targets.len() < n_targets && tries < 40 {
+                    tries += 1;
+                    let mut v = (next() & max_mask) | 0b111;
+                    if mode == 3 && v.count_ones() < 5 && n_in >= 6 {
+                        v |= (1u64 << (n_in - 1)) | (1u64 << (n_in - 2));
+                    }
+                    if v.count_ones() >= 3 && !pool_vals.contains(&v) && t_set.insert(v) {
+                        targets.push(v);
+                    }
+                }
+            }
+
+            if targets.is_empty() {
+                targets.push((1u64 << n_in) - 1);
+            }
+            let q_rem = targets.len() + 3;
+            let (is_sat, is_slack) =
+                check_one(&format!("fuzz_{trial}_n{n_in}_t{}_k{q_rem}", targets.len()), n_in, &kept_gates, &targets, q_rem, None);
+            if is_sat {
+                n_sat += 1;
+            } else {
+                n_unsat += 1;
+            }
+            if is_slack {
+                n_slack += 1;
+            }
+        }
+        assert!(n_sat >= 20 && n_unsat >= 5, "weak 3-helper fuzz mix: sat={n_sat} unsat={n_unsat} slack={n_slack}");
+        eprintln!("three_helper_fuzz: sat={n_sat} unsat={n_unsat} slack={n_slack}");
     }
 }
