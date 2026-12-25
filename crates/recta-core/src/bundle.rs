@@ -16,7 +16,7 @@ use crate::format::{
     verify_slp_text_opts,
 };
 use anyhow::{Context, Result, bail};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -554,6 +554,68 @@ fn mul_exact_f2(a: &SmsMatrix, b: &SmsMatrix) -> Result<SmsMatrix> {
     Ok(out)
 }
 
+/// Count `(distinct_nonzero_up_to_sign, total_nonzero)` rows of `mat` over `ring`.
+/// Over `F_2`, two non-zero rows are equivalent iff equal modulo 2.
+/// Over `Q`/`Z`/`Z[1/2]`, two non-zero rows are equivalent iff `v1 == ±v2` (exact `BigRat`).
+fn count_nonzero_rows_up_to_sign(mat: &SmsMatrix, ring: RingKind) -> (usize, usize) {
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut total_nz = 0usize;
+    for r in 0..mat.rows {
+        let row = mat.row_slice(r);
+        if ring == RingKind::F2 {
+            let bits: Vec<u8> = row
+                .iter()
+                .map(|x| x.to_mod_p(2).unwrap_or(0) as u8)
+                .collect();
+            if bits.iter().all(|&b| b == 0) {
+                continue;
+            }
+            total_nz += 1;
+            let key: String = bits.iter().map(|&b| if b != 0 { '1' } else { '0' }).collect();
+            seen.insert(key);
+        } else {
+            let first_nz = row.iter().position(|x| !x.is_zero());
+            let Some(piv) = first_nz else {
+                continue;
+            };
+            total_nz += 1;
+            let negate = row[piv].neg;
+            let mut key = String::with_capacity(row.len() * 3);
+            for (c, v) in row.iter().enumerate() {
+                if c > 0 {
+                    key.push(',');
+                }
+                if v.is_zero() {
+                    key.push('0');
+                } else {
+                    let norm = if negate { v.neg() } else { v.clone() };
+                    key.push_str(&norm.to_string());
+                }
+            }
+            seen.insert(key);
+        }
+    }
+    (seen.len(), total_nz)
+}
+
+/// Exact CoB-invariant transposition lower bound for 0-shift, 0-scaling add/sub SLPs.
+pub fn compute_floor_core(
+    l_mat: &SmsMatrix,
+    r_mat: &SmsMatrix,
+    p_mat: &SmsMatrix,
+    d: [usize; 3],
+    ring: RingKind,
+) -> usize {
+    let (u_l, _) = count_nonzero_rows_up_to_sign(l_mat, ring);
+    let (u_r, _) = count_nonzero_rows_up_to_sign(r_mat, ring);
+    let pt = p_mat.transpose();
+    let (u_p, r_p) = count_nonzero_rows_up_to_sign(&pt, ring);
+    u_l.saturating_sub(d[0])
+        + u_r.saturating_sub(d[1])
+        + u_p.saturating_sub(d[2])
+        + r_p.saturating_sub(d[2])
+}
+
 /// Auto-discover and verify a 6-file CoB bundle or 3-file plain bundle in `dir`.
 pub fn verify_bundle(
     dir: &Path,
@@ -666,11 +728,8 @@ pub fn verify_bundle(
         [(core_split[0] + core_split[1] + core_split[2], rank.saturating_sub(m * n)), (0, 0), (0, 0)]
     };
     let (c_num, c_den, c_val) = exact_leading_constant(&c_items);
-    let floor_core = if is_cob {
-        rank.saturating_sub(d[0]) + rank.saturating_sub(d[1]) + 2 * rank.saturating_sub(d[2])
-    } else {
-        4 * rank.saturating_sub(m * n)
-    };
+    let floor_d = if is_cob { d } else { [m * k, k * n, m * n] };
+    let floor_core = compute_floor_core(&l_mat, &r_mat, &p_mat, floor_d, ring);
 
     Ok(BundleVerifyReport {
         dir: dir.to_path_buf(),
@@ -800,5 +859,45 @@ mod tests {
         assert!(verify_bundle(&dir, RingKind::Q, Some((2, 2, 2))).is_err());
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn floor_core_distinct_and_duplicate_signed_rows() {
+        // Distinct non-zero rows -> reduces identically to (r - d0) + (r - d1) + 2*(r - d2).
+        let l = SmsMatrix::from_i64_rows(&[
+            vec![1, 0],
+            vec![0, 1],
+            vec![1, 1],
+            vec![1, 2],
+        ]);
+        let r = l.clone();
+        let p = l.transpose();
+        assert_eq!(compute_floor_core(&l, &r, &p, [2, 2, 2], RingKind::Q), 8);
+        assert_eq!(compute_floor_core(&l, &r, &p, [2, 2, 2], RingKind::F2), 5); // [1,2]==[1,0] mod 2 -> (3-2)+(3-2)+(3-2)+(4-2)=5
+
+        // Over Q: row 2 = -row 0, row 3 = row 1 -> u_L = 2; P has 1 zero col & 1 negated dup -> u_P = 2, r_P = 3.
+        let l_dup = SmsMatrix::from_i64_rows(&[
+            vec![1, 2],
+            vec![0, 1],
+            vec![-1, -2],
+            vec![0, 1],
+        ]);
+        let r_dup = SmsMatrix::from_i64_rows(&[
+            vec![1, 0],
+            vec![0, 1],
+            vec![1, 1],
+            vec![-1, -1],
+        ]);
+        let p_dup = SmsMatrix::from_i64_rows(&[
+            vec![1, 0],
+            vec![0, 1],
+            vec![-1, 0],
+            vec![0, 0],
+        ])
+        .transpose();
+        // floor_L = 2-2=0, floor_R = 3-2=1, floor_P = (2-2) + (3-2) = 1 -> total 2 < 8
+        assert_eq!(compute_floor_core(&l_dup, &r_dup, &p_dup, [2, 2, 2], RingKind::Q), 2);
+        // Over F2: same matrices -> u_L=2, u_R=3, u_P=2, r_P=3 -> total 2 < 8
+        assert_eq!(compute_floor_core(&l_dup, &r_dup, &p_dup, [2, 2, 2], RingKind::F2), 2);
     }
 }
