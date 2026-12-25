@@ -650,7 +650,8 @@ pub struct EncodedWindow {
     pub sel_b: Vec<Vec<i32>>,
 }
 
-/// Encode a single `F_2` SAT-LNS window into `backend` with Kahn canonical DAG ordering enabled.
+/// Encode a single `F_2` SAT-LNS window into `backend` with Kahn canonical DAG ordering
+/// and unconditional algebraic tightenings (`P^2`/`P^3` reachability + explicit exclusivity) enabled.
 ///
 /// Returns `None` if the window is trivially unsatisfiable (`q_rem < rem_targets.len()`).
 pub fn encode_window_f2<B: SatBackend + ?Sized>(
@@ -660,11 +661,12 @@ pub fn encode_window_f2<B: SatBackend + ?Sized>(
     n_in: usize,
     all_targets: &[u64],
 ) -> Option<EncodedWindow> {
-    encode_window_f2_with_opts(backend, win, vals, n_in, all_targets, true)
+    encode_window_f2_with_opts(backend, win, vals, n_in, all_targets, true, true)
 }
 
 /// Encode a single `F_2` SAT-LNS window into `backend`, optionally enabling Kahn canonical
-/// DAG ordering `(b_g, a_g) <_lex (b_{g+1}, a_{g+1})`.
+/// DAG ordering `(b_g, a_g) <_lex (b_{g+1}, a_{g+1})` and algebraic tightenings
+/// (`P^2`/`P^3` reachability pruning on `pref_b` + explicit pairwise target exclusivity).
 ///
 /// Returns `None` if the window is trivially unsatisfiable (`q_rem < rem_targets.len()`).
 pub fn encode_window_f2_with_opts<B: SatBackend + ?Sized>(
@@ -674,6 +676,7 @@ pub fn encode_window_f2_with_opts<B: SatBackend + ?Sized>(
     n_in: usize,
     all_targets: &[u64],
     kahn_order: bool,
+    algebraic_tighten: bool,
 ) -> Option<EncodedWindow> {
     let k = win.kept_old_ids.len();
     let q_rem = win.q_rem;
@@ -691,10 +694,11 @@ pub fn encode_window_f2_with_opts<B: SatBackend + ?Sized>(
     let n_pool = pool_vecs.len();
 
     let covered: HashSet<u64> = pool_vecs.iter().copied().collect();
+    let mut seen_targets: HashSet<u64> = HashSet::new();
     let rem_targets: Vec<u64> = all_targets
         .iter()
         .copied()
-        .filter(|t| !covered.contains(t))
+        .filter(|t| !covered.contains(t) && seen_targets.insert(*t))
         .collect();
     let n_targets = rem_targets.len();
     if q_rem < n_targets {
@@ -828,9 +832,49 @@ pub fn encode_window_f2_with_opts<B: SatBackend + ?Sized>(
         }
     }
 
+    // Unconditionally sound (slack-safe) P^2 and P^3 reachability pruning on `pref_b`.
+    // - If t not in P^2: val[g] cannot equal t when b_g <= P - 1 (both operands in P).
+    // - If t not in P^2 U P^3: val[g] cannot equal t when b_g <= P (uses at most P and val[0]).
+    if algebraic_tighten && n_pool > 0 {
+        let mut pair_set: HashSet<u64> = HashSet::with_capacity(n_pool * n_pool / 2);
+        for i in 0..n_pool {
+            for j in (i + 1)..n_pool {
+                pair_set.insert(pool_vecs[i] ^ pool_vecs[j]);
+            }
+        }
+        for (ti, &tvec) in rem_targets.iter().enumerate() {
+            let in_p2 = pair_set.contains(&tvec);
+            if !in_p2 && q_rem >= 1 {
+                backend.add_clause(&[-gate_matches[0][ti]]);
+                for g in 1..q_rem {
+                    backend.add_clause(&[-gate_matches[g][ti], -pref_b[g][n_pool - 1]]);
+                }
+            }
+            let in_p3 = in_p2
+                || pool_vecs
+                    .iter()
+                    .any(|&pv| pair_set.contains(&(tvec ^ pv)));
+            if !in_p3 && q_rem >= 2 {
+                backend.add_clause(&[-gate_matches[1][ti]]);
+                for g in 2..q_rem {
+                    backend.add_clause(&[-gate_matches[g][ti], -pref_b[g][n_pool]]);
+                }
+            }
+        }
+    }
+
     let mut not_tgt_lits = Vec::with_capacity(q_rem);
     for g in 0..q_rem {
-        add_amo(backend, &gate_matches[g]);
+        if algebraic_tighten {
+            // Explicit binary pairwise target-exclusivity clauses for fast BCP.
+            for t1 in 0..n_targets {
+                for t2 in (t1 + 1)..n_targets {
+                    backend.add_clause(&[-gate_matches[g][t1], -gate_matches[g][t2]]);
+                }
+            }
+        } else {
+            add_amo(backend, &gate_matches[g]);
+        }
         let is_tgt = backend.new_var();
         for &m in &gate_matches[g] {
             backend.add_clause(&[-m, is_tgt]);
@@ -851,7 +895,14 @@ pub fn encode_window_f2_with_opts<B: SatBackend + ?Sized>(
         backend.add_clause(&alive);
     }
 
-    add_at_most_k(backend, &not_tgt_lits, q_rem - n_targets);
+    let max_helpers = q_rem.saturating_sub(n_targets);
+    if max_helpers == 0 {
+        for &neg_it in &not_tgt_lits {
+            backend.add_clause(&[-neg_it]);
+        }
+    } else if max_helpers < q_rem {
+        add_at_most_k(backend, &not_tgt_lits, max_helpers);
+    }
 
     Some(EncodedWindow { n_pool, q_rem, old_to_pool, sel_a, sel_b })
 }
@@ -1768,11 +1819,11 @@ mod tests {
             };
 
             let mut s_off = MiniDpll::new();
-            let enc_off = encode_window_f2_with_opts(&mut s_off, &win, &vals, n_in, &targets, false).unwrap();
+            let enc_off = encode_window_f2_with_opts(&mut s_off, &win, &vals, n_in, &targets, false, false).unwrap();
             let r_off = s_off.solve(5000);
 
             let mut s_on = MiniDpll::new();
-            let enc_on = encode_window_f2_with_opts(&mut s_on, &win, &vals, n_in, &targets, true).unwrap();
+            let enc_on = encode_window_f2_with_opts(&mut s_on, &win, &vals, n_in, &targets, true, false).unwrap();
             let r_on = s_on.solve(5000);
 
             match (&r_off, &r_on) {
@@ -1807,7 +1858,7 @@ mod tests {
                         t_rem: win.t_rem,
                     };
                     let mut s_small = MiniDpll::new();
-                    let enc_small = encode_window_f2_with_opts(&mut s_small, &win_smaller, &vals, n_in, &targets, true).unwrap();
+                    let enc_small = encode_window_f2_with_opts(&mut s_small, &win_smaller, &vals, n_in, &targets, true, false).unwrap();
                     let model_small = match s_small.solve(5000) {
                         SatResult::Sat(m) => m,
                         other => panic!(
@@ -1831,5 +1882,186 @@ mod tests {
         assert!(n_sat >= 20, "expected >=20 SAT fuzz instances, got {n_sat}");
         assert!(n_unsat >= 10, "expected >=10 UNSAT fuzz instances, got {n_unsat}");
         assert!(n_slack >= 10, "expected >=10 slack SAT fuzz instances, got {n_slack}");
+    }
+
+    #[test]
+    fn p2_p3_reachability_and_exact_exclusivity_unit_constraints() {
+        // 4 inputs: P = {1, 2, 4, 8}.
+        // Target 0b1111 (popcount 4) is NOT in P^2 and NOT in P^3!
+        // Target 0b0111 (popcount 3) is NOT in P^2, IS in P^3.
+        // Target 0b0011 (popcount 2) IS in P^2.
+        let n_in = 4;
+        let targets = [0b1111u64, 0b0111u64, 0b0011u64];
+        let vals = eval_dag_f2(&[], n_in);
+        let win = Window { kept_mask: vec![0], kept_old_ids: vec![], q_rem: 3, t_rem: 3 };
+
+        let mut cnf = CnfCollector::new();
+        let _ = encode_window_f2_with_opts(&mut cnf, &win, &vals, n_in, &targets, true, true).unwrap();
+
+        let unit_neg_count = cnf.clauses.iter().filter(|c| c.len() == 1 && c[0] < 0).count();
+        // Expect at least: 3 gates * (-sb[0], -sa[u-1]) = 6, plus !match[t0][0], !match[t0][1], !match[t1][0] = 3 -> >= 9 negative units.
+        assert!(unit_neg_count >= 9, "expected >=9 negative unit clauses, got {unit_neg_count}");
+
+        let unit_pos_count = cnf.clauses.iter().filter(|c| c.len() == 1 && c[0] > 0).count();
+        // When k == T == 3, expect unit clauses `is_target[g]` for all 3 gates.
+        assert!(unit_pos_count >= 3, "expected >=3 positive unit is_target[g] clauses for k==T, got {unit_pos_count}");
+
+        // Compare clause counts for explicit binary exclusivity vs Sinz AMO on a window with k=3, T=3.
+        let mut cnf_no_tight = CnfCollector::new();
+        let _ = encode_window_f2_with_opts(&mut cnf_no_tight, &win, &vals, n_in, &targets, true, false).unwrap();
+        assert!(
+            cnf.clauses.len() > cnf_no_tight.clauses.len(),
+            "expected P^2/P^3 reachability pruning clauses to be emitted"
+        );
+    }
+
+    #[test]
+    fn algebraic_tightening_equivalence_fuzz_108_windows() {
+        // Fast single-threaded equivalence check comparing (kahn=true, tighten=false)
+        // vs (kahn=true, tighten=true) across 108 windows spanning:
+        // in_p2, !in_p2 && in_p3, !in_p3, k == T, k > T, SAT, UNSAT, and slack k' < k.
+        use crate::rng::Rng;
+        let mut rng = Rng::from_seed(0xA16E_B41C_F201);
+        let mut n_sat = 0usize;
+        let mut n_unsat = 0usize;
+        let mut n_slack = 0usize;
+        let mut saw_in_p2 = 0usize;
+        let mut saw_only_p3 = 0usize;
+        let mut saw_not_p3 = 0usize;
+        let mut saw_k_eq_t = 0usize;
+        let mut saw_k_gt_t = 0usize;
+
+        for trial in 0..108usize {
+            let n_in = if trial % 3 == 0 { 5 } else { 4 };
+            let full_mask = (1u64 << n_in) - 1;
+            let n_targets = if n_in == 5 { 1 } else { 1 + (trial % 2) };
+            let mut target_set = HashSet::new();
+            let mut targets = Vec::with_capacity(n_targets);
+
+            // Deterministically cover P^2, P^3 \ P^2, and outside P^2 U P^3.
+            match trial % 3 {
+                0 => {
+                    // Ensure at least one popcount-2 (in P^2) target.
+                    let a = rng.gen_range_usize(n_in);
+                    let mut b = rng.gen_range_usize(n_in - 1);
+                    if b >= a { b += 1; }
+                    let v = (1u64 << a) | (1u64 << b);
+                    target_set.insert(v);
+                    targets.push(v);
+                }
+                1 => {
+                    // Ensure at least one popcount-3 (in P^3 \ P^2) target.
+                    let v = 0b0111u64;
+                    target_set.insert(v);
+                    targets.push(v);
+                }
+                _ => {
+                    // Ensure at least one popcount-4 (outside P^2 U P^3) target.
+                    let v = 0b1111u64;
+                    target_set.insert(v);
+                    targets.push(v);
+                }
+            }
+            let mut attempts = 0usize;
+            while targets.len() < n_targets && attempts < 64 {
+                attempts += 1;
+                let v = (rng.next_u64() & full_mask).max(1);
+                if v.count_ones() >= 2 && target_set.insert(v) {
+                    targets.push(v);
+                }
+            }
+            let n_targets = targets.len();
+
+            // Optionally keep 0 or 1 non-target helper gate in P.
+            let mut gates = Vec::new();
+            let mut kept_old_ids = Vec::new();
+            if trial % 4 == 1 {
+                let a = rng.gen_range_usize(n_in);
+                let mut b = rng.gen_range_usize(n_in - 1);
+                if b >= a { b += 1; }
+                let (lo, hi) = if a < b { (a, b) } else { (b, a) };
+                let gval = (1u64 << lo) ^ (1u64 << hi);
+                if !target_set.contains(&gval) {
+                    gates.push((lo, hi));
+                    kept_old_ids.push(0);
+                }
+            }
+            let vals = eval_dag_f2(&gates, n_in);
+
+            // Classify targets against P^2 and P^3 for coverage assertions.
+            let mut pool = Vec::with_capacity(n_in + kept_old_ids.len());
+            for u in 0..n_in { pool.push(vals[u]); }
+            for &og in &kept_old_ids { pool.push(vals[n_in + og]); }
+            let mut pairs = HashSet::new();
+            for i in 0..pool.len() {
+                for j in (i + 1)..pool.len() {
+                    pairs.insert(pool[i] ^ pool[j]);
+                }
+            }
+            for &t in &targets {
+                if pairs.contains(&t) {
+                    saw_in_p2 += 1;
+                } else if pool.iter().any(|&p| pairs.contains(&(t ^ p))) {
+                    saw_only_p3 += 1;
+                } else {
+                    saw_not_p3 += 1;
+                }
+            }
+
+            // Exercise tight UNSAT, exact SAT, and slack SAT across all three reachability classes.
+            let q_rem = match trial % 3 {
+                0 => {
+                    if trial % 6 == 0 { n_targets } else { (n_targets + 1).min(3) }
+                }
+                1 => {
+                    if trial % 6 == 1 { n_targets } else { (n_targets + 1).min(3) }
+                }
+                _ => {
+                    if trial % 9 == 2 {
+                        n_targets
+                    } else if trial % 9 == 5 {
+                        (n_targets + 1).min(3)
+                    } else {
+                        (n_targets + 2).min(3)
+                    }
+                }
+            };
+            if q_rem == n_targets { saw_k_eq_t += 1; } else { saw_k_gt_t += 1; }
+            let words = gates.len().max(1).div_ceil(64);
+            let win = Window {
+                kept_mask: vec![0u64; words],
+                kept_old_ids,
+                q_rem,
+                t_rem: n_targets,
+            };
+
+            let mut s_base = MiniDpll::new();
+            let _ = encode_window_f2_with_opts(&mut s_base, &win, &vals, n_in, &targets, true, false).unwrap();
+            let r_base = s_base.solve(5000);
+
+            let mut s_tight = MiniDpll::new();
+            let enc_tight = encode_window_f2_with_opts(&mut s_tight, &win, &vals, n_in, &targets, true, true).unwrap();
+            let r_tight = s_tight.solve(5000);
+
+            match (&r_base, &r_tight) {
+                (SatResult::Sat(_), SatResult::Sat(model_t)) => {
+                    n_sat += 1;
+                    if q_rem > n_targets { n_slack += 1; }
+                    let full = decode_window_model(&enc_tight, &win, &gates, model_t).unwrap();
+                    let circ = build_f2_circuit_from_gates(full, &targets, n_in).unwrap();
+                    verify_slp_text(&circ.to_slp_string(), &SmsMatrix::from_f2_rows(n_in, &targets), RingKind::F2).unwrap();
+                }
+                (SatResult::Unsat, SatResult::Unsat) => {
+                    n_unsat += 1;
+                }
+                (b, t) => panic!(
+                    "trial {trial} (n_in={n_in}, q_rem={q_rem}, targets={targets:?}, kept={:?}): algebraic tightening mismatch base={b:?} vs tight={t:?}",
+                    win.kept_old_ids
+                ),
+            }
+        }
+        assert!(n_sat >= 20 && n_unsat >= 20 && n_slack >= 15, "weak fuzz mix: sat={n_sat} unsat={n_unsat} slack={n_slack}");
+        assert!(saw_in_p2 > 0 && saw_only_p3 > 0 && saw_not_p3 > 0, "missing P^2/P^3 coverage: p2={saw_in_p2} p3={saw_only_p3} out={saw_not_p3}");
+        assert!(saw_k_eq_t > 0 && saw_k_gt_t > 0, "missing k==T / k>T coverage: eq={saw_k_eq_t} gt={saw_k_gt_t}");
     }
 }
