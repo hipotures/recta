@@ -9,3 +9,4 @@ description = "Pure-Rust exact linear SLP synthesis, alternative-basis (CoB) sea
 [dependencies]
 anyhow.workspace = true
 libc.workspace = true
+nodus.workspace = true

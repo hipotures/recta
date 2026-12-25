@@ -15,7 +15,9 @@ use recta_core::format::{
     SmsMatrix, verify_brent_f2, verify_brent_fp, verify_brent_q, verify_slp_text,
     verify_slp_text_opts, write_atomic_text,
 };
-use recta_core::sat_lns::{QRemBucketStat, SatLnsConfig, resolve_solver_bin, run_sat_lns_f2};
+use recta_core::sat_lns::{
+    QRemBucketStat, SatBackendKind, SatLnsConfig, resolve_solver_bin, run_sat_lns_f2,
+};
 use recta_core::synth_f2::{BpConfig, synthesize_f2_matrix, synthesize_f2_matrix_with_progress};
 use recta_core::synth_q::{OptQConfig, synthesize_matrix, synthesize_matrix_with_progress};
 use recta_core::topology::{CpuTopology, PinMode};
@@ -37,7 +39,7 @@ use std::time::Instant;
     about = "Pure-Rust linear straight-line program (SLP) synthesis, alternative-basis (CoB) optimization, Tellegen transposition, and exact verification"
 )]
 struct Cli {
-    /// Compute backend: auto, avx512, or portable.
+    /// Compute backend: auto, avx512, or portable (also accepts nodus or kissat for `sat-lns`).
     #[arg(long, global = true, default_value = "auto")]
     backend: String,
 
@@ -474,7 +476,13 @@ fn open_sink(
 
 fn main() -> Result<()> {
     let cli = Cli::parse();
-    let req_backend = BackendKind::parse(&cli.backend).map_err(anyhow::Error::msg)?;
+    let backend_lower = cli.backend.trim().to_ascii_lowercase();
+    let (req_backend, sat_backend_override) =
+        if matches!(cli.cmd, Command::SatLns { .. }) && matches!(backend_lower.as_str(), "nodus" | "kissat") {
+            (BackendKind::Auto, Some(SatBackendKind::parse(&backend_lower)?))
+        } else {
+            (BackendKind::parse(&cli.backend).map_err(anyhow::Error::msg)?, None)
+        };
     let (backend, note) = CpuBackend::select(req_backend);
     recta_core::simd::set_force_portable(backend.resolved_kind() == recta_core::backend::ResolvedBackend::Portable);
     if let Some(msg) = note {
@@ -1415,10 +1423,16 @@ fn main() -> Result<()> {
             if rk != RingKind::F2 {
                 bail!("sat-lns currently supports --ring f2, got {rk}");
             }
-            let solver_bin = if dump_cnfs.is_some() && bundle_dir.is_none() && candidates_prefix.is_none() {
-                solver.unwrap_or_else(|| PathBuf::from("kissat"))
-            } else {
+            let dump_only = dump_cnfs.is_some() && bundle_dir.is_none() && candidates_prefix.is_none();
+            let sat_backend = match sat_backend_override {
+                Some(kind) => kind,
+                None if solver.is_some() => SatBackendKind::Kissat,
+                None => SatBackendKind::Nodus,
+            };
+            let solver_bin = if sat_backend == SatBackendKind::Kissat && !dump_only {
                 resolve_solver_bin(solver.as_deref())?
+            } else {
+                solver.unwrap_or_else(|| PathBuf::from("kissat"))
             };
             let tmp_dir = tmp_dir.unwrap_or_else(std::env::temp_dir);
             let stop = AtomicBool::new(false);
@@ -1452,6 +1466,7 @@ fn main() -> Result<()> {
                     &cpfx,
                     leg_kind,
                     out_prefix.as_deref(),
+                    sat_backend,
                     transpose,
                     grind,
                     min_q_rem,
@@ -1491,6 +1506,7 @@ fn main() -> Result<()> {
                 let res = run_sat_lns_bundle(
                     &bdir,
                     out.as_deref(),
+                    sat_backend,
                     transpose,
                     grind,
                     min_q_rem,
@@ -1537,6 +1553,7 @@ fn main() -> Result<()> {
                     |eid| sat_lns_definition(eid, &format!("F2 SAT-LNS · {factor}"), init_q, &factor, transpose, &src),
                 )?;
                 let cfg = SatLnsConfig {
+                    sat_backend,
                     transpose,
                     grind,
                     target_q,
@@ -1825,6 +1842,7 @@ fn run_sat_lns_candidates(
     candidates_prefix: &Path,
     leg: CobF2Leg,
     out_prefix: Option<&Path>,
+    sat_backend: SatBackendKind,
     force_transpose: bool,
     grind: bool,
     min_q_rem: usize,
@@ -1872,6 +1890,7 @@ fn run_sat_lns_candidates(
         let use_t = is_p || (force_transpose && alt_mat.rows < alt_mat.cols);
 
         let cfg = SatLnsConfig {
+            sat_backend,
             transpose: use_t,
             grind,
             target_q: None,
@@ -1991,6 +2010,7 @@ fn run_sat_lns_candidates(
 fn run_sat_lns_bundle(
     bundle_dir: &Path,
     out_dir: Option<&Path>,
+    sat_backend: SatBackendKind,
     force_transpose: bool,
     grind: bool,
     min_q_rem: usize,
@@ -2027,6 +2047,7 @@ fn run_sat_lns_bundle(
         let use_t = (*suffix == "ALT_P" && mat.rows < mat.cols)
             || (force_transpose && mat.rows < mat.cols);
         let cfg = SatLnsConfig {
+            sat_backend,
             transpose: use_t,
             grind,
             target_q: None,

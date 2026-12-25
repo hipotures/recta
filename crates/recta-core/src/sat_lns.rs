@@ -116,6 +116,118 @@ impl SatBackend for CnfCollector {
     }
 }
 
+/// Selected SAT solver backend for `F_2` SAT-LNS.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SatBackendKind {
+    /// In-process pure-Rust `nodus` CDCL + native XOR solver (default).
+    #[default]
+    Nodus,
+    /// External `kissat` CLI solver over DIMACS files.
+    Kissat,
+}
+
+impl SatBackendKind {
+    pub fn parse(s: &str) -> Result<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "nodus" => Ok(Self::Nodus),
+            "kissat" => Ok(Self::Kissat),
+            other => bail!("invalid SAT backend {other:?}; expected nodus or kissat"),
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Nodus => "nodus",
+            Self::Kissat => "kissat",
+        }
+    }
+}
+
+/// In-process `nodus` CDCL + native XOR backend implementing [`SatBackend`].
+///
+/// Zero temp files, zero DIMACS serialization, zero `fork/exec`. Each worker thread
+/// constructs its own independent 1-thread `nodus::Solver` instance (zero contention).
+pub struct NodusBackend {
+    solver: nodus::Solver,
+    n_vars: usize,
+    lit_buf: Vec<nodus::Lit>,
+}
+
+impl NodusBackend {
+    pub fn new(seed: u64) -> Self {
+        let cfg = nodus::SolverConfig {
+            seed,
+            ..nodus::SolverConfig::default()
+        };
+        Self {
+            solver: nodus::Solver::new(0, cfg),
+            n_vars: 0,
+            lit_buf: Vec::with_capacity(64),
+        }
+    }
+
+    pub fn with_config(cfg: nodus::SolverConfig) -> Self {
+        Self {
+            solver: nodus::Solver::new(0, cfg),
+            n_vars: 0,
+            lit_buf: Vec::with_capacity(64),
+        }
+    }
+}
+
+impl Default for NodusBackend {
+    fn default() -> Self {
+        Self::new(0x9E37_79B9_7F4A_7C15)
+    }
+}
+
+impl SatBackend for NodusBackend {
+    #[inline]
+    fn new_var(&mut self) -> i32 {
+        self.n_vars += 1;
+        self.n_vars as i32
+    }
+
+    #[inline]
+    fn add_clause(&mut self, clause: &[i32]) {
+        self.lit_buf.clear();
+        for &l in clause {
+            self.lit_buf.push(nodus::Lit::from_dimacs(l));
+        }
+        self.solver.add_clause(&self.lit_buf);
+    }
+
+    #[inline]
+    fn add_xor(&mut self, a: i32, b: i32, out: i32) {
+        let rhs = (a < 0) ^ (b < 0) ^ (out < 0);
+        let vars = [
+            a.unsigned_abs() - 1,
+            b.unsigned_abs() - 1,
+            out.unsigned_abs() - 1,
+        ];
+        self.solver.add_xor(&vars, rhs);
+    }
+
+    fn solve(&mut self, timeout_ms: u64) -> SatResult {
+        self.solver.reserve_vars(self.n_vars);
+        let budget = nodus::SolveBudget {
+            timeout_ms: Some(timeout_ms.max(1)),
+            ..Default::default()
+        };
+        match self.solver.solve(budget) {
+            nodus::SolveStatus::Sat => {
+                let mut model = vec![false; self.n_vars + 1];
+                for (v, slot) in model.iter_mut().enumerate().skip(1) {
+                    *slot = self.solver.value(nodus::Lit::pos((v - 1) as u32)).unwrap_or(false);
+                }
+                SatResult::Sat(model)
+            }
+            nodus::SolveStatus::Unsat => SatResult::Unsat,
+            nodus::SolveStatus::Interrupted => SatResult::Timeout,
+        }
+    }
+}
+
 /// Default external CLI backend invoking Kissat (or any DIMACS-compatible CDCL solver
 /// accepting `-q <cnf_path>` and returning exit codes 10=SAT, 20=UNSAT).
 pub struct KissatCliBackend {
@@ -1202,6 +1314,7 @@ pub fn build_f2_circuit_from_gates(
 /// Configuration for running `F_2` SAT-LNS on a single matrix/SLP pair.
 #[derive(Clone, Debug)]
 pub struct SatLnsConfig {
+    pub sat_backend: SatBackendKind,
     pub transpose: bool,
     pub grind: bool,
     pub target_q: Option<usize>,
@@ -1700,7 +1813,8 @@ where
     })
 }
 
-/// Convenience wrapper running `F_2` SAT-LNS with [`KissatCliBackend`].
+/// Dispatch `F_2` SAT-LNS to the configured backend (`NodusBackend` in-process default,
+/// or `KissatCliBackend` when `cfg.sat_backend == SatBackendKind::Kissat`).
 pub fn run_sat_lns_f2<P: FnMut(&SatLnsProgress)>(
     mat: &SmsMatrix,
     slp_text: &str,
@@ -1708,21 +1822,39 @@ pub fn run_sat_lns_f2<P: FnMut(&SatLnsProgress)>(
     stop: &AtomicBool,
     on_progress: P,
 ) -> Result<SatLnsSummary> {
-    let pid = std::process::id();
-    let solver = cfg.solver_bin.clone();
-    let tmp_dir = cfg.tmp_dir.clone();
-    fs::create_dir_all(&tmp_dir)?;
-    run_sat_lns_f2_with_backend(
-        mat,
-        slp_text,
-        cfg,
-        stop,
-        |pass_idx, win_idx| {
-            let cnf_path = tmp_dir.join(format!("recta_sat_lns_{pid}_p{pass_idx}_w{win_idx}.cnf"));
-            KissatCliBackend::new(solver.clone(), cnf_path)
-        },
-        on_progress,
-    )
+    match cfg.sat_backend {
+        SatBackendKind::Nodus => run_sat_lns_f2_with_backend(
+            mat,
+            slp_text,
+            cfg,
+            stop,
+            |pass_idx, win_idx| {
+                let seed = 0x9E37_79B9_7F4A_7C15u64
+                    ^ ((pass_idx as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9))
+                    ^ ((win_idx as u64).wrapping_mul(0x94D0_49BB_1331_11EB));
+                NodusBackend::new(seed)
+            },
+            on_progress,
+        ),
+        SatBackendKind::Kissat => {
+            let pid = std::process::id();
+            let solver = cfg.solver_bin.clone();
+            let tmp_dir = cfg.tmp_dir.clone();
+            fs::create_dir_all(&tmp_dir)?;
+            run_sat_lns_f2_with_backend(
+                mat,
+                slp_text,
+                cfg,
+                stop,
+                |pass_idx, win_idx| {
+                    let cnf_path =
+                        tmp_dir.join(format!("recta_sat_lns_{pid}_p{pass_idx}_w{win_idx}.cnf"));
+                    KissatCliBackend::new(solver.clone(), cnf_path)
+                },
+                on_progress,
+            )
+        }
+    }
 }
 
 fn summarize_window_buckets(windows: &[Window]) -> Vec<QRemBucketStat> {
@@ -1914,6 +2046,7 @@ mod tests {
         let mat = SmsMatrix::parse("2 4 M\n1 1 1\n1 2 1\n1 3 1\n2 1 1\n2 2 1\n2 4 1\n0 0 0\n").unwrap();
         let slp = "t0:=i0+i1;\no0:=t0+i2;\no1:=t0+i3;\n";
         let cfg = SatLnsConfig {
+            sat_backend: SatBackendKind::Nodus,
             transpose: true,
             grind: true,
             target_q: None,
@@ -2558,5 +2691,112 @@ mod tests {
         assert!(n_need_sat_sat + n_need_sat_unsat > 0, "expected NeedSat cases");
         assert!(saw_k_eq_t > 0 && saw_k_eq_t1 > 0 && saw_k_ge_t2 > 0, "missing q_rem regimes");
         assert!(saw_peeled_nonzero > 0, "expected non-zero peeled gates");
+    }
+
+    #[test]
+    fn nodus_and_kissat_backends_equivalent_on_f2_windows() {
+        let Ok(kissat_bin) = resolve_solver_bin(None) else {
+            eprintln!("skipping kissat equivalence test (kissat not found in PATH)");
+            return;
+        };
+
+        // Cover: SAT exact, UNSAT tight, SAT slack, and 1-helper-beyond (k = T + 2).
+        let cases: Vec<(usize, Vec<(usize, usize)>, Vec<usize>, Vec<u64>, usize, bool)> = vec![
+            // 1. Exact SAT (opt=3)
+            (4, vec![(0, 1), (0, 2), (1, 4), (1, 3), (0, 7)], vec![], vec![0b0111, 0b1011], 3, true),
+            // 2. Tight UNSAT (opt=3, asking 2)
+            (4, vec![(0, 1), (0, 2), (1, 4), (1, 3), (0, 7)], vec![], vec![0b0111, 0b1011], 2, false),
+            // 3. Single popcount-4 target, exact SAT (q_rem=3)
+            (4, vec![], vec![], vec![0b1111], 3, true),
+            // 4. Single popcount-4 target, UNSAT (q_rem=2)
+            (4, vec![], vec![], vec![0b1111], 2, false),
+            // 5. Kept helper + 3 targets, SAT (q_rem=4)
+            (4, vec![(0, 1), (2, 4), (3, 4), (1, 2), (3, 7)], vec![0], vec![0b0111, 0b1011, 0b1110], 4, true),
+            // 6. Kept helper + 3 targets, UNSAT (q_rem=3)
+            (4, vec![(0, 1), (2, 4), (3, 4), (1, 2), (3, 7)], vec![0], vec![0b0111, 0b1011, 0b1110], 3, false),
+            // 7. Slack window (k=4, 1 target of popcount 4 -> both nodus & kissat agree on exact fixed-k verdict)
+            (4, vec![], vec![], vec![0b1111], 4, false),
+            // 8. 2-target window with kept helper (opt=3, exact SAT at q_rem=3)
+            (4, vec![(0, 1)], vec![0], vec![0b0111, 0b1011], 2, true),
+        ];
+
+        let pid = std::process::id();
+        for (idx, (n_in, gates, kept_old_ids, targets, q_rem, expect_sat)) in
+            cases.into_iter().enumerate()
+        {
+            let vals = eval_dag_f2(&gates, n_in);
+            let words = gates.len().max(1).div_ceil(64);
+            let win = Window { kept_mask: vec![0u64; words], kept_old_ids, q_rem, t_rem: targets.len() };
+
+            // Nodus in-process backend.
+            let mut nodus_b = NodusBackend::new(42 + idx as u64);
+            let enc_n = encode_window_f2(&mut nodus_b, &win, &vals, n_in, &targets).unwrap();
+            let res_n = nodus_b.solve(5000);
+
+            // Kissat CLI backend.
+            let cnf_path = std::env::temp_dir().join(format!("recta_eq_{pid}_{idx}.cnf"));
+            let mut kissat_b = KissatCliBackend::new(kissat_bin.clone(), cnf_path);
+            let enc_k = encode_window_f2(&mut kissat_b, &win, &vals, n_in, &targets).unwrap();
+            let res_k = kissat_b.solve(5000);
+
+            let mat = SmsMatrix::from_f2_rows(n_in, &targets);
+            if expect_sat {
+                let mn = match res_n {
+                    SatResult::Sat(m) => m,
+                    other => panic!("case {idx}: nodus expected SAT, got {other:?}"),
+                };
+                let mk = match res_k {
+                    SatResult::Sat(m) => m,
+                    other => panic!("case {idx}: kissat expected SAT, got {other:?}"),
+                };
+                let fn_gates = decode_window_model(&enc_n, &win, &gates, &mn).unwrap();
+                let fk_gates = decode_window_model(&enc_k, &win, &gates, &mk).unwrap();
+                let cn = build_f2_circuit_from_gates(fn_gates, &targets, n_in).unwrap();
+                let ck = build_f2_circuit_from_gates(fk_gates, &targets, n_in).unwrap();
+                verify_slp_text(&cn.to_slp_string(), &mat, RingKind::F2).unwrap();
+                verify_slp_text(&ck.to_slp_string(), &mat, RingKind::F2).unwrap();
+            } else {
+                assert_eq!(res_n, SatResult::Unsat, "case {idx}: nodus expected UNSAT");
+                assert_eq!(res_k, SatResult::Unsat, "case {idx}: kissat expected UNSAT");
+            }
+        }
+    }
+
+    #[test]
+    fn nodus_backend_enforces_timeout() {
+        // Hard unsatisfiable pigeonhole PHP(10, 9): 10 pigeons into 9 holes.
+        let mut b = NodusBackend::new(123);
+        let pigeons = 10usize;
+        let holes = 9usize;
+        let mut vars = vec![vec![0i32; holes]; pigeons];
+        for row in &mut vars {
+            for v in row.iter_mut() {
+                *v = b.new_var();
+            }
+        }
+        // Each pigeon in at least one hole.
+        for row in &vars {
+            b.add_clause(row);
+        }
+        // At most one pigeon per hole.
+        for h in 0..holes {
+            for p1 in 0..pigeons {
+                for p2 in (p1 + 1)..pigeons {
+                    b.add_clause(&[-vars[p1][h], -vars[p2][h]]);
+                }
+            }
+        }
+        let t0 = Instant::now();
+        let res = b.solve(100);
+        let elapsed = t0.elapsed();
+        assert_ne!(res, SatResult::Sat(vec![]), "PHP(10,9) cannot be SAT");
+        assert!(
+            matches!(res, SatResult::Timeout | SatResult::Unsat),
+            "unexpected status {res:?}"
+        );
+        assert!(
+            elapsed < Duration::from_secs(3),
+            "nodus solve should honor timeout budget cleanly, took {elapsed:?}"
+        );
     }
 }

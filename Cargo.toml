@@ -17,6 +17,7 @@ authors = ["recta contributors"]
 anyhow = "1"
 clap = { version = "4", default-features = false, features = ["std", "derive", "help", "usage", "error-context"] }
 libc = { version = "0.2", default-features = false, features = ["std"] }
+nodus = { path = "../nodus" }
 serde = { version = "1", default-features = false, features = ["std", "derive"] }
 serde_json = { version = "1", default-features = false, features = ["std"] }
 
