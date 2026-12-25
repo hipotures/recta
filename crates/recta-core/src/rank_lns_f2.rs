@@ -130,6 +130,67 @@ pub fn count_flip_pairs(terms: &[(u16, u16, u16)]) -> usize {
 // Compressed subtensor representation & subset mining
 // ---------------------------------------------------------------------------
 
+/// Which leg (if any) to pin with basis-aligned quadratic encoding.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Default)]
+pub enum PinLeg {
+    #[default]
+    None,
+    U,
+    V,
+    W,
+    All,
+}
+
+impl PinLeg {
+    pub fn parse(s: &str) -> Result<Self> {
+        match s.to_ascii_lowercase().as_str() {
+            "none" => Ok(Self::None),
+            "u" | "l" => Ok(Self::U),
+            "v" | "r" => Ok(Self::V),
+            "w" | "p" => Ok(Self::W),
+            "all" => Ok(Self::All),
+            _ => bail!("invalid --pin-leg '{s}' (expected: none, u, v, w, all)"),
+        }
+    }
+
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::U => "u",
+            Self::V => "v",
+            Self::W => "w",
+            Self::All => "all",
+        }
+    }
+}
+
+#[inline]
+fn get_leg(t: (u16, u16, u16), leg: usize) -> u16 {
+    match leg {
+        0 => t.0,
+        1 => t.1,
+        _ => t.2,
+    }
+}
+
+#[inline]
+fn unpinned_legs(pin_leg: usize) -> (usize, usize) {
+    match pin_leg {
+        0 => (1, 2), // pin U -> (V, W)
+        1 => (0, 2), // pin V -> (U, W)
+        _ => (0, 1), // pin W -> (U, V)
+    }
+}
+
+#[inline]
+fn leg_label(leg: usize) -> &'static str {
+    match leg {
+        0 => "u",
+        1 => "v",
+        _ => "w",
+    }
+}
+
 /// A compressed subset decomposition instance ready for SAT solving.
 #[derive(Clone, Debug)]
 pub struct SubsetInstance {
@@ -397,11 +458,657 @@ pub fn subset_spectrum(insts: &[SubsetInstance]) -> BTreeMap<(usize, usize, usiz
 }
 
 // ---------------------------------------------------------------------------
+// Basis-aligned quadratic pinned-leg instance & dependent-subset miner
+// ---------------------------------------------------------------------------
+
+/// A basis-aligned pinned-leg subset instance (purely quadratic SAT encoding).
+#[derive(Clone, Debug)]
+pub struct PinnedSubsetInstance {
+    pub seed_idx: usize,
+    /// Pinned leg index: `0 = U`, `1 = V`, `2 = W`.
+    pub leg: usize,
+    pub subset_mask: u64,
+    /// Reordered term indices `[0..d_pin]` (basis) ++ `[d_pin..m]` (dependent).
+    pub subset_indices: Vec<usize>,
+    pub m: usize,
+    /// Exact original vectors from the first `d_pin` linearly independent terms on `leg`.
+    pub b_pin: Vec<u16>,
+    /// Dependent expansion bitmasks `alpha[s]` over `0..d_pin` for `k = d_pin + s`.
+    pub alpha: Vec<u16>,
+    /// Pinned coordinate bitmask for every term `k in 0..m`:
+    /// `1 << k` for `k < d_pin`, and `alpha[k - d_pin]` for `k >= d_pin`.
+    pub coord_pin: Vec<u16>,
+    /// Canonical RREF bases for the two unpinned legs `(leg1, leg2)`.
+    pub b1: Vec<u16>,
+    pub p1: Vec<usize>,
+    pub b2: Vec<u16>,
+    pub p2: Vec<usize>,
+    /// Optional external term index used when `augment_ext` is enabled.
+    pub aug_term_idx: Option<usize>,
+    /// Target slices `t_slices[i][j * d2 + l]` for `i in 0..d_pin`.
+    pub t_slices: Vec<Vec<bool>>,
+    /// Original unpinned coordinates `(c1, c2)` ordered by `subset_indices`
+    /// (sorted lex within any equal-`coord_pin` group).
+    pub orig_coords: Vec<(u16, u16)>,
+    /// Equal-`coord_pin` groups of term indices with length >= 2 (empty on rigid seeds).
+    pub eq_groups: Vec<Vec<usize>>,
+    /// True if the unpruned/pruned subset satisfies `d_pin + d1 + d2 <= 2m + 1`.
+    pub is_kruskal: bool,
+}
+
+impl PinnedSubsetInstance {
+    #[inline]
+    pub fn d_pin(&self) -> usize { self.b_pin.len() }
+    #[inline]
+    pub fn d1(&self) -> usize { self.b1.len() }
+    #[inline]
+    pub fn d2(&self) -> usize { self.b2.len() }
+    #[inline]
+    pub fn r(&self) -> usize { self.m - self.d_pin() }
+    #[inline]
+    pub fn unpinned_prod(&self) -> usize { self.d1() * self.d2() }
+    #[inline]
+    pub fn kruskal_slack(&self) -> isize {
+        (self.d_pin() + self.d1() + self.d2()) as isize - (2 * self.m) as isize
+    }
+}
+
+/// Build an exact basis-aligned [`PinnedSubsetInstance`] for `subset` pinning `leg`.
+///
+/// Reorders `subset` so the first `d_pin` terms are linearly independent on `leg`,
+/// expresses the remaining `r = m - d_pin` terms as `alpha[s]` over those exact vectors,
+/// and prunes any basis term `i` with `alpha[*][i] == 0` (whose slice is uniquely forced).
+/// Returns `Ok(None)` if no linear dependency exists on `leg` after pruning.
+pub fn build_pinned_instance(
+    scheme: &F2Scheme4x4,
+    seed_idx: usize,
+    leg: usize,
+    subset: &[usize],
+    augment_ext: bool,
+    rng: &mut Rng,
+) -> Result<Option<PinnedSubsetInstance>> {
+    if subset.len() > 63 {
+        bail!("pinned subset size {} exceeds u64 mask limit", subset.len());
+    }
+    // 1. Greedy Gaussian elimination tracking exact original-basis combinations.
+    let mut indep_terms: Vec<usize> = Vec::new();
+    let mut b_pin_raw: Vec<u16> = Vec::new();
+    let mut elim_rows: Vec<u16> = Vec::new();
+    let mut elim_pivots: Vec<usize> = Vec::new();
+    let mut elim_comb: Vec<u16> = Vec::new();
+    let mut dep_terms: Vec<(usize, u16)> = Vec::new();
+
+    for &r in subset {
+        let mut v = get_leg(scheme.terms[r], leg);
+        let mut comb = 0u16;
+        for idx in 0..elim_rows.len() {
+            let p = elim_pivots[idx];
+            if (v >> p) & 1 != 0 {
+                v ^= elim_rows[idx];
+                comb ^= elim_comb[idx];
+            }
+        }
+        if v != 0 {
+            let pos = b_pin_raw.len();
+            if pos >= 16 {
+                bail!("pinned basis rank exceeded 16 bits");
+            }
+            let p = v.trailing_zeros() as usize;
+            indep_terms.push(r);
+            b_pin_raw.push(get_leg(scheme.terms[r], leg));
+            elim_rows.push(v);
+            elim_pivots.push(p);
+            elim_comb.push(comb ^ (1u16 << pos));
+        } else {
+            debug_assert_eq!(f2_reconstruct(comb, &b_pin_raw), get_leg(scheme.terms[r], leg));
+            dep_terms.push((r, comb));
+        }
+    }
+
+    if dep_terms.is_empty() {
+        return Ok(None);
+    }
+
+    // 2. Prune any independent basis term `i` not referenced by any `alpha[s]`.
+    let mut used_mask = 0u16;
+    for &(_, a) in &dep_terms {
+        used_mask |= a;
+    }
+    let mut old_to_new = [usize::MAX; 16];
+    let mut b_pin: Vec<u16> = Vec::new();
+    let mut subset_indices: Vec<usize> = Vec::new();
+    for i in 0..b_pin_raw.len() {
+        if (used_mask >> i) & 1 != 0 {
+            old_to_new[i] = b_pin.len();
+            b_pin.push(b_pin_raw[i]);
+            subset_indices.push(indep_terms[i]);
+        }
+    }
+    let d_pin = b_pin.len();
+    if d_pin == 0 {
+        return Ok(None);
+    }
+    let mut alpha: Vec<u16> = Vec::with_capacity(dep_terms.len());
+    let mut coord_pin: Vec<u16> = Vec::with_capacity(d_pin + dep_terms.len());
+    for i in 0..d_pin {
+        coord_pin.push(1u16 << i);
+    }
+    for (r, a_old) in dep_terms {
+        let mut a_new = 0u16;
+        let mut bits = a_old;
+        while bits != 0 {
+            let i = bits.trailing_zeros() as usize;
+            bits &= bits - 1;
+            debug_assert_ne!(old_to_new[i], usize::MAX);
+            a_new |= 1u16 << old_to_new[i];
+        }
+        debug_assert_eq!(f2_reconstruct(a_new, &b_pin), get_leg(scheme.terms[r], leg));
+        alpha.push(a_new);
+        coord_pin.push(a_new);
+        subset_indices.push(r);
+    }
+
+    let m = subset_indices.len();
+    let mut mask = 0u64;
+    for &r in &subset_indices {
+        mask |= 1u64 << r;
+    }
+
+    // 3. Build RREF bases for the two unpinned legs (+ optional external augmentation).
+    let (leg1, leg2) = unpinned_legs(leg);
+    let mut v1_vecs: Vec<u16> = subset_indices.iter().map(|&r| get_leg(scheme.terms[r], leg1)).collect();
+    let mut v2_vecs: Vec<u16> = subset_indices.iter().map(|&r| get_leg(scheme.terms[r], leg2)).collect();
+
+    let mut aug_term_idx = None;
+    if augment_ext {
+        let d1_0 = f2_rank_u16(&v1_vecs);
+        let d2_0 = f2_rank_u16(&v2_vecs);
+        let target_is_1 = d1_0 <= d2_0;
+        let target_leg = if target_is_1 { leg1 } else { leg2 };
+        let (base_b, base_p) = if target_is_1 {
+            f2_rref_basis(&v1_vecs)
+        } else {
+            f2_rref_basis(&v2_vecs)
+        };
+        let ext_cands: Vec<usize> = (0..scheme.terms.len())
+            .filter(|&r| (mask >> r) & 1 == 0)
+            .filter(|&r| f2_project(get_leg(scheme.terms[r], target_leg), &base_b, &base_p).is_none())
+            .collect();
+        if !ext_cands.is_empty() {
+            let pick = ext_cands[(rng.next_u64() as usize) % ext_cands.len()];
+            aug_term_idx = Some(pick);
+            let x = get_leg(scheme.terms[pick], target_leg);
+            if target_is_1 {
+                v1_vecs.push(x);
+            } else {
+                v2_vecs.push(x);
+            }
+        }
+    }
+
+    let (b1, p1) = f2_rref_basis(&v1_vecs);
+    let (b2, p2) = f2_rref_basis(&v2_vecs);
+    let (d1, d2) = (b1.len(), b2.len());
+
+    // 4. Compute exact target slices T_i[j, l] for i in 0..d_pin.
+    let mut t_slices = vec![vec![false; d1 * d2]; d_pin];
+    let mut orig_coords = Vec::with_capacity(m);
+    for (k, &r) in subset_indices.iter().enumerate() {
+        let t = scheme.terms[r];
+        let c1 = f2_project(get_leg(t, leg1), &b1, &p1).context("unpinned leg1 projection failed")?;
+        let c2 = f2_project(get_leg(t, leg2), &b2, &p2).context("unpinned leg2 projection failed")?;
+        orig_coords.push((c1, c2));
+        let cp = coord_pin[k];
+        for i in 0..d_pin {
+            if (cp >> i) & 1 == 0 { continue; }
+            for j in 0..d1 {
+                if (c1 >> j) & 1 == 0 { continue; }
+                for l in 0..d2 {
+                    if (c2 >> l) & 1 != 0 {
+                        t_slices[i][j * d2 + l] ^= true;
+                    }
+                }
+            }
+        }
+    }
+
+    // 5. Identify equal-coord_pin groups and canonicalize orig_coords inside each group.
+    let mut groups_map: BTreeMap<u16, Vec<usize>> = BTreeMap::new();
+    for (k, &cp) in coord_pin.iter().enumerate() {
+        groups_map.entry(cp).or_default().push(k);
+    }
+    let mut eq_groups = Vec::new();
+    for (_cp, idxs) in groups_map {
+        if idxs.len() >= 2 {
+            let mut vals: Vec<(u16, u16)> = idxs.iter().map(|&k| orig_coords[k]).collect();
+            vals.sort_unstable();
+            for (&k, v) in idxs.iter().zip(vals.into_iter()) {
+                orig_coords[k] = v;
+            }
+            eq_groups.push(idxs);
+        }
+    }
+
+    let is_kruskal = d_pin + d1 + d2 <= 2 * m + 1;
+
+    Ok(Some(PinnedSubsetInstance {
+        seed_idx,
+        leg,
+        subset_mask: mask,
+        subset_indices,
+        m,
+        b_pin,
+        alpha,
+        coord_pin,
+        b1,
+        p1,
+        b2,
+        p2,
+        aug_term_idx,
+        t_slices,
+        orig_coords,
+        eq_groups,
+        is_kruskal,
+    }))
+}
+
+/// Mine dependent subsets for basis-aligned quadratic `--pin-leg` solving.
+///
+/// Seeds from all 3-term linear dependencies `deps3`, unions of `deps3`, randomized
+/// greedy growths minimizing `Δ d_pin`, and explicitly includes all `m = 8..=10`
+/// Kruskal-violation subsets where `d_pin < m`.
+#[allow(clippy::too_many_arguments)]
+pub fn mine_pinned_subsets(
+    scheme: &F2Scheme4x4,
+    seed_idx: usize,
+    pin_leg: PinLeg,
+    min_m: usize,
+    max_m: usize,
+    max_subsets: usize,
+    max_unpinned_prod: usize,
+    augment_ext: bool,
+    seed: u64,
+) -> Vec<PinnedSubsetInstance> {
+    let legs: &[usize] = match pin_leg {
+        PinLeg::U => &[0],
+        PinLeg::V => &[1],
+        PinLeg::W => &[2],
+        PinLeg::All => &[0, 1, 2],
+        PinLeg::None => return Vec::new(),
+    };
+    let n = scheme.terms.len();
+    let mut rng = Rng::from_seed(seed);
+    let mut seen: HashSet<(usize, u64)> = HashSet::new();
+    let mut out: Vec<PinnedSubsetInstance> = Vec::new();
+
+    // Helper: attempt to build and record a pinned instance after pruning.
+    let mut try_push = |leg: usize, sub: &[usize], force_kruskal: bool, rng: &mut Rng| {
+        if sub.len() < 2 || sub.len() > 63 {
+            return;
+        }
+        if let Ok(Some(mut inst)) = build_pinned_instance(scheme, seed_idx, leg, sub, augment_ext, rng) {
+            if force_kruskal {
+                inst.is_kruskal = true;
+            }
+            if inst.m >= min_m
+                && inst.m <= max_m
+                && inst.r() >= 1
+                && inst.unpinned_prod() <= max_unpinned_prod
+                && seen.insert((leg, inst.subset_mask))
+            {
+                out.push(inst);
+            }
+        }
+    };
+
+    // 1. Explicitly include all `m = 8..=10` Kruskal-violation subsets (vol <= 256)
+    //    so none of the known 36 Kruskal violations across the 3 seeds can ever be missed.
+    let k_lo = min_m.max(8);
+    let k_hi = max_m.min(10);
+    if k_lo <= k_hi {
+        let krusk = mine_kruskal_subsets(
+            scheme,
+            seed_idx,
+            k_lo,
+            k_hi,
+            0, // unlimited internal cap; we filter & sort globally below
+            256,
+            false, // build_pinned_instance applies augment_ext on the unpinned leg if requested
+            seed ^ 0xA5A5_5A5A_1234_5678,
+        );
+        for ki in krusk {
+            for &leg in legs {
+                try_push(leg, &ki.subset_indices, true, &mut rng);
+            }
+        }
+    }
+
+    // 2. Per-leg mining from `deps3`, unions of `deps3`, and `Δ d_pin`-minimizing growths.
+    for &leg in legs {
+        let vecs: Vec<u16> = scheme.terms.iter().map(|&t| get_leg(t, leg)).collect();
+        let (leg1, leg2) = unpinned_legs(leg);
+        let mut deps3: Vec<[usize; 3]> = Vec::new();
+        for a in 0..n {
+            for b in (a + 1)..n {
+                let need = vecs[a] ^ vecs[b];
+                if need == 0 {
+                    continue;
+                }
+                for (c, &vc) in vecs.iter().enumerate().skip(b + 1) {
+                    if vc == need {
+                        deps3.push([a, b, c]);
+                    }
+                }
+            }
+        }
+
+        // 2a. Raw `deps3` (m = 3, r = 1).
+        for d in &deps3 {
+            try_push(leg, d, false, &mut rng);
+        }
+
+        // 2b. Overlapping and sampled disjoint pairs of `deps3` (m = 4..6, r >= 2).
+        for i in 0..deps3.len() {
+            let di = deps3[i];
+            for j in (i + 1)..deps3.len() {
+                let dj = deps3[j];
+                let mut u = Vec::with_capacity(6);
+                let mut msk = 0u64;
+                for &x in di.iter().chain(dj.iter()) {
+                    if (msk >> x) & 1 == 0 {
+                        msk |= 1u64 << x;
+                        u.push(x);
+                    }
+                }
+                if u.len() < 6 || (rng.next_u64() & 3) == 0 {
+                    try_push(leg, &u, false, &mut rng);
+                }
+            }
+        }
+
+        // 2c. Greedy unions of 3 `deps3` (higher r = 3..4 at m = 6..9).
+        if !deps3.is_empty() {
+            for i in 0..deps3.len() {
+                for _trial in 0..4 {
+                    let mut msk = 0u64;
+                    let mut u: Vec<usize> = Vec::new();
+                    for &x in &deps3[i] {
+                        msk |= 1u64 << x;
+                        u.push(x);
+                    }
+                    for _step in 0..3 {
+                        let cur_r = u.len() - f2_rank_u16(&u.iter().map(|&x| vecs[x]).collect::<Vec<_>>());
+                        let mut best_gain = 0isize;
+                        let mut best_d: Option<usize> = None;
+                        for (j, dj) in deps3.iter().enumerate() {
+                            let mut cand = u.clone();
+                            let mut cmsk = msk;
+                            for &x in dj {
+                                if (cmsk >> x) & 1 == 0 {
+                                    cmsk |= 1u64 << x;
+                                    cand.push(x);
+                                }
+                            }
+                            if cand.len() == u.len() || cand.len() > max_m {
+                                continue;
+                            }
+                            let nr = cand.len() - f2_rank_u16(&cand.iter().map(|&x| vecs[x]).collect::<Vec<_>>());
+                            let gain = (nr as isize) - (cur_r as isize);
+                            if gain > best_gain || (gain == best_gain && (rng.next_u64() & 7) == 0) {
+                                best_gain = gain;
+                                best_d = Some(j);
+                            }
+                        }
+                        if let Some(j) = best_d {
+                            for &x in &deps3[j] {
+                                if (msk >> x) & 1 == 0 {
+                                    msk |= 1u64 << x;
+                                    u.push(x);
+                                }
+                            }
+                            try_push(leg, &u, false, &mut rng);
+                        } else {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+
+        // 2d. Randomized greedy growths from each `dep` minimizing Δ d_pin (tie-break Δ(d1+d2)).
+        let growth_trials = if deps3.len() <= 25 { 3 } else { 2 };
+        for dep in &deps3 {
+            for _ in 0..growth_trials {
+                let mut chosen: Vec<usize> = dep.to_vec();
+                let mut msk = 0u64;
+                for &x in &chosen {
+                    msk |= 1u64 << x;
+                }
+                let mut vp: Vec<u16> = chosen.iter().map(|&x| vecs[x]).collect();
+                let mut v1: Vec<u16> = chosen.iter().map(|&x| get_leg(scheme.terms[x], leg1)).collect();
+                let mut v2: Vec<u16> = chosen.iter().map(|&x| get_leg(scheme.terms[x], leg2)).collect();
+                while chosen.len() < max_m {
+                    let cur_dp = f2_rank_u16(&vp);
+                    let cur_d12 = f2_rank_u16(&v1) + f2_rank_u16(&v2);
+                    let mut best_key = (usize::MAX, usize::MAX);
+                    let mut best_cands = Vec::new();
+                    for r in 0..n {
+                        if (msk >> r) & 1 != 0 {
+                            continue;
+                        }
+                        vp.push(vecs[r]);
+                        let dp_new = f2_rank_u16(&vp);
+                        vp.pop();
+                        let d_dp = dp_new - cur_dp;
+                        if d_dp > best_key.0 {
+                            continue;
+                        }
+                        v1.push(get_leg(scheme.terms[r], leg1));
+                        v2.push(get_leg(scheme.terms[r], leg2));
+                        let d_d12 = (f2_rank_u16(&v1) + f2_rank_u16(&v2)) - cur_d12;
+                        v1.pop();
+                        v2.pop();
+                        let key = (d_dp, d_d12);
+                        if key < best_key {
+                            best_key = key;
+                            best_cands.clear();
+                            best_cands.push(r);
+                        } else if key == best_key {
+                            best_cands.push(r);
+                        }
+                    }
+                    if best_cands.is_empty() {
+                        break;
+                    }
+                    let pick = best_cands[(rng.next_u64() as usize) % best_cands.len()];
+                    chosen.push(pick);
+                    msk |= 1u64 << pick;
+                    vp.push(vecs[pick]);
+                    v1.push(get_leg(scheme.terms[pick], leg1));
+                    v2.push(get_leg(scheme.terms[pick], leg2));
+                    if chosen.len() >= min_m {
+                        try_push(leg, &chosen, false, &mut rng);
+                    }
+                }
+            }
+        }
+    }
+
+    // Prioritize Kruskal-violation subsets first, then highest r = m - d_pin, then smallest d1 * d2.
+    out.sort_by_key(|inst| {
+        (
+            !inst.is_kruskal,
+            std::cmp::Reverse(inst.r()),
+            inst.unpinned_prod(),
+            inst.m,
+            inst.seed_idx,
+            inst.leg,
+            inst.subset_mask,
+        )
+    });
+    if max_subsets > 0 && out.len() > max_subsets {
+        out.truncate(max_subsets);
+    }
+    out
+}
+
+/// Spectrum summary bucket `(leg, m, d_pin, d1, d2) -> count` for pinned instances.
+pub fn pinned_subset_spectrum(insts: &[PinnedSubsetInstance]) -> BTreeMap<(usize, usize, usize, usize, usize), usize> {
+    let mut map = BTreeMap::new();
+    for inst in insts {
+        let (d1, d2) = if inst.d1() <= inst.d2() {
+            (inst.d1(), inst.d2())
+        } else {
+            (inst.d2(), inst.d1())
+        };
+        *map.entry((inst.leg, inst.m, inst.d_pin(), d1, d2)).or_insert(0) += 1;
+    }
+    map
+}
+
+// ---------------------------------------------------------------------------
+// In-process nodus engine (1T Solver or multi-thread PortfolioSolver)
+// ---------------------------------------------------------------------------
+
+enum NodusEngine {
+    Single(nodus::Solver),
+    Portfolio {
+        solver: nodus::PortfolioSolver,
+        model: Option<Vec<bool>>,
+    },
+}
+
+impl NodusEngine {
+    fn new(seed: u64, enable_xor: bool, sat_threads: usize) -> Self {
+        if sat_threads > 1 {
+            let pcfg = nodus::PortfolioConfig {
+                threads: sat_threads,
+                pin: nodus::PinMode::Off,
+                base_config: nodus::SolverConfig {
+                    seed,
+                    enable_xor: false,
+                    ..nodus::SolverConfig::default()
+                },
+            };
+            Self::Portfolio {
+                solver: nodus::PortfolioSolver::new(0, pcfg),
+                model: None,
+            }
+        } else {
+            let cfg = nodus::SolverConfig {
+                seed,
+                enable_xor,
+                ..nodus::SolverConfig::default()
+            };
+            Self::Single(nodus::Solver::new(0, cfg))
+        }
+    }
+
+    #[inline]
+    fn uses_xor(&self, req_xor: bool) -> bool {
+        req_xor && matches!(self, Self::Single(_))
+    }
+
+    #[inline]
+    fn add_clause(&mut self, cl: &[nodus::Lit]) {
+        match self {
+            Self::Single(s) => s.add_clause(cl),
+            Self::Portfolio { solver, .. } => solver.add_clause(cl),
+        }
+    }
+
+    #[inline]
+    fn add_xor(&mut self, vars: &[u32], rhs: bool) {
+        match self {
+            Self::Single(s) => s.add_xor(vars, rhs),
+            Self::Portfolio { solver, .. } => solver.add_xor(vars, rhs),
+        }
+    }
+
+    #[inline]
+    fn reserve_vars(&mut self, n: usize) {
+        if let Self::Single(s) = self {
+            s.reserve_vars(n);
+        }
+    }
+
+    fn solve(&mut self, budget: nodus::SolveBudget) -> nodus::SolveStatus {
+        match self {
+            Self::Single(s) => s.solve(budget),
+            Self::Portfolio { solver, model } => {
+                let st = solver.solve(budget);
+                if matches!(st, nodus::SolveStatus::Sat) {
+                    *model = solver.model();
+                } else {
+                    *model = None;
+                }
+                st
+            }
+        }
+    }
+
+    #[inline]
+    fn value(&self, lit: nodus::Lit) -> Option<bool> {
+        match self {
+            Self::Single(s) => s.value(lit),
+            Self::Portfolio { solver, model } => {
+                if let Some(m) = model {
+                    let v = lit.var_idx();
+                    if v < m.len() {
+                        Some(if lit.is_neg() { !m[v] } else { m[v] })
+                    } else {
+                        solver.value(lit)
+                    }
+                } else {
+                    solver.value(lit)
+                }
+            }
+        }
+    }
+}
+
+fn encode_strict_lt_on(
+    new_var: &mut impl FnMut() -> nodus::Lit,
+    add_cl: &mut impl FnMut(&[nodus::Lit]),
+    x: &[nodus::Lit],
+    y: &[nodus::Lit],
+) {
+    let l = x.len();
+    debug_assert_eq!(l, y.len());
+    if l == 0 {
+        add_cl(&[]);
+        return;
+    }
+    if l == 1 {
+        add_cl(&[!x[0]]);
+        add_cl(&[y[0]]);
+        return;
+    }
+    add_cl(&[!x[0], y[0]]);
+    let mut eq_prev = new_var();
+    add_cl(&[!eq_prev, x[0], !y[0]]);
+    add_cl(&[eq_prev, !x[0]]);
+    add_cl(&[eq_prev, y[0]]);
+
+    for t in 1..(l - 1) {
+        add_cl(&[!eq_prev, !x[t], y[t]]);
+        let eq_cur = new_var();
+        add_cl(&[!eq_cur, eq_prev]);
+        add_cl(&[!eq_cur, x[t], !y[t]]);
+        add_cl(&[eq_cur, !eq_prev, !x[t]]);
+        add_cl(&[eq_cur, !eq_prev, y[t]]);
+        eq_prev = eq_cur;
+    }
+    add_cl(&[!eq_prev, !x[l - 1]]);
+    add_cl(&[!eq_prev, y[l - 1]]);
+}
+
+// ---------------------------------------------------------------------------
 // Subspace-compressed F_2 rank-m SAT encoder over in-process nodus
 // ---------------------------------------------------------------------------
 
 struct SubsetSatEncoder {
-    solver: nodus::Solver,
+    solver: NodusEngine,
     n_vars: u32,
     enable_xor: bool,
     a: Vec<Vec<nodus::Lit>>,
@@ -410,16 +1117,13 @@ struct SubsetSatEncoder {
 }
 
 impl SubsetSatEncoder {
-    fn new(seed: u64, enable_xor: bool) -> Self {
-        let cfg = nodus::SolverConfig {
-            seed,
-            enable_xor,
-            ..nodus::SolverConfig::default()
-        };
+    fn new(seed: u64, enable_xor: bool, sat_threads: usize) -> Self {
+        let solver = NodusEngine::new(seed, enable_xor, sat_threads);
+        let eff_xor = solver.uses_xor(enable_xor);
         Self {
-            solver: nodus::Solver::new(0, cfg),
+            solver,
             n_vars: 0,
-            enable_xor,
+            enable_xor: eff_xor,
             a: Vec::new(),
             b: Vec::new(),
             c: Vec::new(),
@@ -460,38 +1164,16 @@ impl SubsetSatEncoder {
     }
 
     fn encode_strict_lt(&mut self, x: &[nodus::Lit], y: &[nodus::Lit]) {
-        let l = x.len();
-        debug_assert_eq!(l, y.len());
-        if l == 0 {
-            self.add_clause(&[]);
-            return;
-        }
-        if l == 1 {
-            self.add_clause(&[!x[0]]);
-            self.add_clause(&[y[0]]);
-            return;
-        }
-        // MSB-first ripple comparator enforcing x < y strictly.
-        self.add_clause(&[!x[0], y[0]]);
-        let mut eq_prev = self.new_var();
-        self.add_clause(&[!eq_prev, x[0], !y[0]]);
-        self.add_clause(&[eq_prev, !x[0]]);
-        self.add_clause(&[eq_prev, y[0]]);
-
-        for t in 1..(l - 1) {
-            self.add_clause(&[!eq_prev, !x[t], y[t]]);
-            let eq_cur = self.new_var();
-            self.add_clause(&[!eq_cur, eq_prev]);
-            self.add_clause(&[!eq_cur, x[t], !y[t]]);
-            self.add_clause(&[eq_cur, !eq_prev, !x[t]]);
-            self.add_clause(&[eq_cur, !eq_prev, y[t]]);
-            eq_prev = eq_cur;
-        }
-        self.add_clause(&[!eq_prev, !x[l - 1]]);
-        self.add_clause(&[!eq_prev, y[l - 1]]);
+        let mut nv = || {
+            let v = self.n_vars;
+            self.n_vars += 1;
+            nodus::Lit::pos(v)
+        };
+        let mut ac = |cl: &[nodus::Lit]| self.solver.add_clause(cl);
+        encode_strict_lt_on(&mut nv, &mut ac, x, y);
     }
 
-    fn build(&mut self, inst: &SubsetInstance, blocked: &[Vec<(u16, u16, u16)>]) {
+    fn build(&mut self, inst: &SubsetInstance, blocked: &[Vec<(u16, u16, u16)>], force_pair: bool) {
         let m = inst.m;
         let (du, dv, dw) = (inst.du(), inst.dv(), inst.dw());
 
@@ -507,6 +1189,16 @@ impl SubsetSatEncoder {
             self.add_clause(&ca);
             self.add_clause(&cb);
             self.add_clause(&cc);
+        }
+
+        // Optional `--force-pair`: collide a[0] == a[1] to shrink search and force pairs >= 1.
+        if force_pair && m >= 2 {
+            for i in 0..du {
+                let x = self.a[0][i];
+                let y = self.a[1][i];
+                self.add_clause(&[!x, y]);
+                self.add_clause(&[x, !y]);
+            }
         }
 
         // Strict lexicographic symmetry breaking matching `(cu, cv, cw)` tuple order (MSB-first per leg).
@@ -647,6 +1339,19 @@ pub fn solve_subset_alternatives(
     enable_xor: bool,
     seed: u64,
 ) -> SubsetSolveOutcome {
+    solve_subset_alternatives_ex(inst, max_alts, timeout_ms, enable_xor, false, 1, seed)
+}
+
+/// Extended unconstrained solver supporting `--force-pair` and multi-thread `nodus::PortfolioSolver`.
+pub fn solve_subset_alternatives_ex(
+    inst: &SubsetInstance,
+    max_alts: usize,
+    timeout_ms: u64,
+    enable_xor: bool,
+    force_pair: bool,
+    sat_threads: usize,
+    seed: u64,
+) -> SubsetSolveOutcome {
     let deadline = Instant::now() + Duration::from_millis(timeout_ms.max(1));
     let mut blocked = vec![inst.orig_coords.clone()];
     let mut hits: Vec<Vec<(u16, u16, u16)>> = Vec::new();
@@ -658,8 +1363,12 @@ pub fn solve_subset_alternatives(
             saw_timeout = true;
             break;
         }
-        let mut enc = SubsetSatEncoder::new(seed.wrapping_add((alt as u64) * 0x9E37_79B9), enable_xor);
-        enc.build(inst, &blocked);
+        let mut enc = SubsetSatEncoder::new(
+            seed.wrapping_add((alt as u64) * 0x9E37_79B9),
+            enable_xor,
+            sat_threads,
+        );
+        enc.build(inst, &blocked, force_pair);
         let budget = nodus::SolveBudget {
             timeout_ms: Some(rem_ms.max(1)),
             ..Default::default()
@@ -690,6 +1399,314 @@ pub fn solve_subset_alternatives(
     } else {
         SubsetSolveOutcome::Unsat
     }
+}
+
+// ---------------------------------------------------------------------------
+// Basis-aligned quadratic pinned-leg SAT encoder over in-process nodus
+// ---------------------------------------------------------------------------
+
+struct PinnedSatEncoder {
+    solver: NodusEngine,
+    n_vars: u32,
+    enable_xor: bool,
+    b: Vec<Vec<nodus::Lit>>,
+    c: Vec<Vec<nodus::Lit>>,
+}
+
+impl PinnedSatEncoder {
+    fn new(seed: u64, enable_xor: bool, sat_threads: usize) -> Self {
+        let solver = NodusEngine::new(seed, enable_xor, sat_threads);
+        let eff_xor = solver.uses_xor(enable_xor);
+        Self {
+            solver,
+            n_vars: 0,
+            enable_xor: eff_xor,
+            b: Vec::new(),
+            c: Vec::new(),
+        }
+    }
+
+    #[inline]
+    fn new_var(&mut self) -> nodus::Lit {
+        let v = self.n_vars;
+        self.n_vars += 1;
+        nodus::Lit::pos(v)
+    }
+
+    #[inline]
+    fn add_clause(&mut self, cl: &[nodus::Lit]) {
+        self.solver.add_clause(cl);
+    }
+
+    #[inline]
+    fn add_and(&mut self, x: nodus::Lit, y: nodus::Lit, out: nodus::Lit) {
+        self.add_clause(&[!out, x]);
+        self.add_clause(&[!out, y]);
+        self.add_clause(&[!x, !y, out]);
+    }
+
+    #[inline]
+    fn add_xor2(&mut self, x: nodus::Lit, y: nodus::Lit, out: nodus::Lit) {
+        if self.enable_xor {
+            let rhs = x.is_neg() ^ y.is_neg() ^ out.is_neg();
+            self.solver
+                .add_xor(&[x.var_idx() as u32, y.var_idx() as u32, out.var_idx() as u32], rhs);
+        } else {
+            self.add_clause(&[!x, !y, !out]);
+            self.add_clause(&[x, y, !out]);
+            self.add_clause(&[x, !y, out]);
+            self.add_clause(&[!x, y, out]);
+        }
+    }
+
+    fn build(&mut self, inst: &PinnedSubsetInstance, blocked: &[Vec<(u16, u16)>]) {
+        let m = inst.m;
+        let d_pin = inst.d_pin();
+        let (d1, d2) = (inst.d1(), inst.d2());
+
+        self.b = (0..m).map(|_| (0..d1).map(|_| self.new_var()).collect()).collect();
+        self.c = (0..m).map(|_| (0..d2).map(|_| self.new_var()).collect()).collect();
+
+        // Non-zero guards on every unpinned factor vector.
+        for k in 0..m {
+            let cb = self.b[k].clone();
+            let cc = self.c[k].clone();
+            self.add_clause(&cb);
+            self.add_clause(&cc);
+        }
+
+        // Strict lex symmetry breaking ONLY between equal pinned-vector pairs.
+        for grp in &inst.eq_groups {
+            for w in grp.windows(2) {
+                let (k0, k1) = (w[0], w[1]);
+                let mut x = Vec::with_capacity(d1 + d2);
+                let mut y = Vec::with_capacity(d1 + d2);
+                for j in (0..d1).rev() { x.push(self.b[k0][j]); y.push(self.b[k1][j]); }
+                for l in (0..d2).rev() { x.push(self.c[k0][l]); y.push(self.c[k1][l]); }
+                let mut nv = || {
+                    let v = self.n_vars;
+                    self.n_vars += 1;
+                    nodus::Lit::pos(v)
+                };
+                let mut ac = |cl: &[nodus::Lit]| self.solver.add_clause(cl);
+                encode_strict_lt_on(&mut nv, &mut ac, &x, &y);
+            }
+        }
+
+        // Purely quadratic product vars: p[k][j][l] <-> b[k][j] & c[k][l].
+        let mut p_vars = vec![vec![vec![nodus::Lit::pos(0); d2]; d1]; m];
+        for k in 0..m {
+            for j in 0..d1 {
+                let bv = self.b[k][j];
+                for l in 0..d2 {
+                    let pv = self.new_var();
+                    let cv = self.c[k][l];
+                    self.add_and(bv, cv, pv);
+                    p_vars[k][j][l] = pv;
+                }
+            }
+        }
+
+        // Sparse slice parity equations:
+        // p[i][j][l] ⊕ (⊕_{s: alpha[s][i]==1} p[d_pin + s][j][l]) = T_i[j, l].
+        let mut terms_i: Vec<usize> = Vec::with_capacity(1 + inst.alpha.len());
+        let mut cur_layer: Vec<nodus::Lit> = Vec::with_capacity(1 + inst.alpha.len());
+        let mut next_layer: Vec<nodus::Lit> = Vec::with_capacity(1 + inst.alpha.len());
+        for i in 0..d_pin {
+            terms_i.clear();
+            terms_i.push(i);
+            for (s, &a) in inst.alpha.iter().enumerate() {
+                if (a >> i) & 1 != 0 {
+                    terms_i.push(d_pin + s);
+                }
+            }
+            let slice = &inst.t_slices[i];
+            for j in 0..d1 {
+                for l in 0..d2 {
+                    let target = slice[j * d2 + l];
+                    match terms_i.len() {
+                        1 => {
+                            let lit = p_vars[terms_i[0]][j][l];
+                            self.add_clause(&[if target { lit } else { !lit }]);
+                        }
+                        2 => {
+                            let p0 = p_vars[terms_i[0]][j][l];
+                            let p1 = p_vars[terms_i[1]][j][l];
+                            if target {
+                                self.add_clause(&[p0, p1]);
+                                self.add_clause(&[!p0, !p1]);
+                            } else {
+                                self.add_clause(&[!p0, p1]);
+                                self.add_clause(&[p0, !p1]);
+                            }
+                        }
+                        _ => {
+                            cur_layer.clear();
+                            for &k in &terms_i {
+                                cur_layer.push(p_vars[k][j][l]);
+                            }
+                            while cur_layer.len() > 1 {
+                                next_layer.clear();
+                                let mut idx = 0;
+                                while idx + 1 < cur_layer.len() {
+                                    let out = self.new_var();
+                                    self.add_xor2(cur_layer[idx], cur_layer[idx + 1], out);
+                                    next_layer.push(out);
+                                    idx += 2;
+                                }
+                                if idx < cur_layer.len() {
+                                    next_layer.push(cur_layer[idx]);
+                                }
+                                std::mem::swap(&mut cur_layer, &mut next_layer);
+                            }
+                            let final_lit = cur_layer[0];
+                            self.add_clause(&[if target { final_lit } else { !final_lit }]);
+                        }
+                    }
+                }
+            }
+        }
+
+        // Exact blocking clauses for original (b_orig, c_orig) and any harvested alternatives.
+        for sol in blocked {
+            self.add_blocking_clause(sol, d1, d2);
+        }
+        self.solver.reserve_vars(self.n_vars as usize);
+    }
+
+    fn add_blocking_clause(&mut self, sol: &[(u16, u16)], d1: usize, d2: usize) {
+        let mut cl = Vec::with_capacity(sol.len() * (d1 + d2));
+        for (k, &(c1, c2)) in sol.iter().enumerate() {
+            for j in 0..d1 {
+                let lit = self.b[k][j];
+                cl.push(if (c1 >> j) & 1 != 0 { !lit } else { lit });
+            }
+            for l in 0..d2 {
+                let lit = self.c[k][l];
+                cl.push(if (c2 >> l) & 1 != 0 { !lit } else { lit });
+            }
+        }
+        self.add_clause(&cl);
+    }
+
+    fn decode(&self, m: usize, d1: usize, d2: usize) -> Vec<(u16, u16)> {
+        let mut out = Vec::with_capacity(m);
+        for k in 0..m {
+            let mut c1 = 0u16;
+            for j in 0..d1 {
+                if self.solver.value(self.b[k][j]).unwrap_or(false) {
+                    c1 |= 1u16 << j;
+                }
+            }
+            let mut c2 = 0u16;
+            for l in 0..d2 {
+                if self.solver.value(self.c[k][l]).unwrap_or(false) {
+                    c2 |= 1u16 << l;
+                }
+            }
+            out.push((c1, c2));
+        }
+        out
+    }
+}
+
+/// Outcome of solving a [`PinnedSubsetInstance`] for up to `max_alts` distinct replacements.
+#[derive(Clone, Debug)]
+pub enum PinnedSolveOutcome {
+    Sat(Vec<Vec<(u16, u16)>>),
+    Unsat,
+    Timeout,
+}
+
+/// Solve a [`PinnedSubsetInstance`] for alternative factorizations keeping pinned leg fixed.
+pub fn solve_pinned_alternatives(
+    inst: &PinnedSubsetInstance,
+    max_alts: usize,
+    timeout_ms: u64,
+    enable_xor: bool,
+    sat_threads: usize,
+    seed: u64,
+) -> PinnedSolveOutcome {
+    let deadline = Instant::now() + Duration::from_millis(timeout_ms.max(1));
+    let mut blocked = vec![inst.orig_coords.clone()];
+    let mut hits: Vec<Vec<(u16, u16)>> = Vec::new();
+    let mut saw_timeout = false;
+
+    for alt in 0..max_alts.max(1) {
+        let rem_ms = deadline.saturating_duration_since(Instant::now()).as_millis() as u64;
+        if rem_ms == 0 {
+            saw_timeout = true;
+            break;
+        }
+        let mut enc = PinnedSatEncoder::new(
+            seed.wrapping_add((alt as u64) * 0x9E37_79B9),
+            enable_xor,
+            sat_threads,
+        );
+        enc.build(inst, &blocked);
+        let budget = nodus::SolveBudget {
+            timeout_ms: Some(rem_ms.max(1)),
+            ..Default::default()
+        };
+        match enc.solver.solve(budget) {
+            nodus::SolveStatus::Sat => {
+                let mut sol = enc.decode(inst.m, inst.d1(), inst.d2());
+                for grp in &inst.eq_groups {
+                    let mut vals: Vec<(u16, u16)> = grp.iter().map(|&k| sol[k]).collect();
+                    vals.sort_unstable();
+                    for (&k, v) in grp.iter().zip(vals.into_iter()) {
+                        sol[k] = v;
+                    }
+                }
+                if !blocked.contains(&sol) {
+                    blocked.push(sol.clone());
+                    hits.push(sol);
+                } else {
+                    break;
+                }
+            }
+            nodus::SolveStatus::Unsat => break,
+            nodus::SolveStatus::Interrupted => {
+                saw_timeout = true;
+                break;
+            }
+        }
+    }
+
+    if !hits.is_empty() {
+        PinnedSolveOutcome::Sat(hits)
+    } else if saw_timeout {
+        PinnedSolveOutcome::Timeout
+    } else {
+        PinnedSolveOutcome::Unsat
+    }
+}
+
+/// Apply a pinned-leg replacement `sol` to `base`, returning the new full `4x4x4` `F_2` scheme.
+pub fn apply_pinned_replacement(
+    base: &F2Scheme4x4,
+    inst: &PinnedSubsetInstance,
+    sol: &[(u16, u16)],
+) -> F2Scheme4x4 {
+    let mut terms: Vec<(u16, u16, u16)> = Vec::with_capacity(base.terms.len());
+    for (r, &t) in base.terms.iter().enumerate() {
+        if (inst.subset_mask >> r) & 1 == 0 {
+            terms.push(t);
+        }
+    }
+    let (leg1, leg2) = unpinned_legs(inst.leg);
+    for (k, &(c1, c2)) in sol.iter().enumerate() {
+        let vp = f2_reconstruct(inst.coord_pin[k], &inst.b_pin);
+        let v1 = f2_reconstruct(c1, &inst.b1);
+        let v2 = f2_reconstruct(c2, &inst.b2);
+        let mut triple = [0u16; 3];
+        triple[inst.leg] = vp;
+        triple[leg1] = v1;
+        triple[leg2] = v2;
+        terms.push((triple[0], triple[1], triple[2]));
+    }
+    reduce_terms_pub(&mut terms);
+    F2Scheme4x4 { terms }
 }
 
 /// Apply a projected replacement `sol` to `base`, returning the new full `4x4x4` `F_2` scheme.
@@ -836,16 +1853,33 @@ fn scheme_gl_sig(terms: &[(u16, u16, u16)]) -> ([usize; 3], usize, u64) {
 // ---------------------------------------------------------------------------
 
 #[derive(Clone, Debug)]
+pub struct RankLnsBucketStat {
+    pub seed_name: String,
+    pub leg: String,
+    pub m: usize,
+    pub r: usize,
+    pub sat: usize,
+    pub unsat: usize,
+    pub timeout: usize,
+    pub total_ms: f64,
+    pub max_ms: f64,
+}
+
+#[derive(Clone, Debug)]
 pub struct RankLnsConfig {
     pub seeds: Vec<(String, F2Scheme4x4)>,
+    pub pin_leg: PinLeg,
     pub min_m: usize,
     pub max_m: usize,
     pub max_subsets: usize,
     pub max_vol: usize,
+    pub max_unpinned_prod: usize,
     pub augment_ext: bool,
+    pub force_pair: bool,
     pub max_alts_per_subset: usize,
     pub timeout_ms: u64,
     pub threads: usize,
+    pub sat_threads: usize,
     pub enable_xor: bool,
     pub bp_runs: usize,
     pub seed: u64,
@@ -895,7 +1929,40 @@ pub struct RankLnsSummary {
     pub min_rank_seen: usize,
     pub candidates: Vec<RankLnsCandidate>,
     pub spectrum: BTreeMap<(usize, usize, usize, usize), usize>,
+    pub buckets: Vec<RankLnsBucketStat>,
     pub elapsed_s: f64,
+}
+
+enum WorkItem {
+    Unconstrained(SubsetInstance),
+    Pinned(PinnedSubsetInstance),
+}
+
+impl WorkItem {
+    fn seed_idx(&self) -> usize {
+        match self {
+            Self::Unconstrained(i) => i.seed_idx,
+            Self::Pinned(i) => i.seed_idx,
+        }
+    }
+    fn m(&self) -> usize {
+        match self {
+            Self::Unconstrained(i) => i.m,
+            Self::Pinned(i) => i.m,
+        }
+    }
+    fn r(&self) -> usize {
+        match self {
+            Self::Unconstrained(_) => 0,
+            Self::Pinned(i) => i.r(),
+        }
+    }
+    fn leg_str(&self) -> &'static str {
+        match self {
+            Self::Unconstrained(_) => "none",
+            Self::Pinned(i) => leg_label(i.leg),
+        }
+    }
 }
 
 /// Run multi-threaded subspace-compressed `F_2` Subset-SAT (`Rank-LNS`).
@@ -909,32 +1976,76 @@ pub fn run_rank_lns_f2<P: FnMut(&RankLnsProgress) + Send>(
     }
     let t0 = Instant::now();
 
-    let mut all_insts: Vec<SubsetInstance> = Vec::new();
+    let mut work: Vec<WorkItem> = Vec::new();
     let mut seed_sigs: HashSet<([usize; 3], usize, u64)> = HashSet::new();
     let mut min_rank_seen = usize::MAX;
-    for (si, (_name, sch)) in cfg.seeds.iter().enumerate() {
-        sch.verify_brent()?;
-        min_rank_seen = min_rank_seen.min(sch.rank());
-        seed_sigs.insert(scheme_gl_sig(&sch.terms));
-        let mined = mine_kruskal_subsets(
-            sch,
-            si,
-            cfg.min_m,
-            cfg.max_m,
-            cfg.max_subsets,
-            cfg.max_vol,
-            cfg.augment_ext,
-            cfg.seed ^ ((si as u64 + 1) * 0xBF58_476D_1CE4_E5B9),
-        );
-        all_insts.extend(mined);
+    let mut spectrum = BTreeMap::new();
+
+    if cfg.pin_leg == PinLeg::None {
+        let mut all_insts: Vec<SubsetInstance> = Vec::new();
+        for (si, (_name, sch)) in cfg.seeds.iter().enumerate() {
+            sch.verify_brent()?;
+            min_rank_seen = min_rank_seen.min(sch.rank());
+            seed_sigs.insert(scheme_gl_sig(&sch.terms));
+            let mined = mine_kruskal_subsets(
+                sch,
+                si,
+                cfg.min_m,
+                cfg.max_m,
+                cfg.max_subsets,
+                cfg.max_vol,
+                cfg.augment_ext,
+                cfg.seed ^ ((si as u64 + 1) * 0xBF58_476D_1CE4_E5B9),
+            );
+            all_insts.extend(mined);
+        }
+        all_insts.sort_by_key(|i| (i.kruskal_slack(), i.volume(), i.m, i.seed_idx, i.subset_mask));
+        if cfg.max_subsets > 0 && all_insts.len() > cfg.max_subsets {
+            all_insts.truncate(cfg.max_subsets);
+        }
+        spectrum = subset_spectrum(&all_insts);
+        work.extend(all_insts.into_iter().map(WorkItem::Unconstrained));
+    } else {
+        let mut all_pinned: Vec<PinnedSubsetInstance> = Vec::new();
+        for (si, (_name, sch)) in cfg.seeds.iter().enumerate() {
+            sch.verify_brent()?;
+            min_rank_seen = min_rank_seen.min(sch.rank());
+            seed_sigs.insert(scheme_gl_sig(&sch.terms));
+            let mined = mine_pinned_subsets(
+                sch,
+                si,
+                cfg.pin_leg,
+                cfg.min_m,
+                cfg.max_m,
+                0, // sort & cap globally across all seeds below
+                cfg.max_unpinned_prod,
+                cfg.augment_ext,
+                cfg.seed ^ ((si as u64 + 1) * 0xBF58_476D_1CE4_E5B9),
+            );
+            all_pinned.extend(mined);
+        }
+        all_pinned.sort_by_key(|i| {
+            (
+                !i.is_kruskal,
+                std::cmp::Reverse(i.r()),
+                i.unpinned_prod(),
+                i.m,
+                i.seed_idx,
+                i.leg,
+                i.subset_mask,
+            )
+        });
+        if cfg.max_subsets > 0 && all_pinned.len() > cfg.max_subsets {
+            all_pinned.truncate(cfg.max_subsets);
+        }
+        for inst in &all_pinned {
+            let mut dims = [inst.d_pin(), inst.d1(), inst.d2()];
+            dims.sort_unstable();
+            *spectrum.entry((inst.m, dims[0], dims[1], dims[2])).or_insert(0) += 1;
+        }
+        work.extend(all_pinned.into_iter().map(WorkItem::Pinned));
     }
-    // Global sort across all seeds: tightest Kruskal slack & smallest volume first.
-    all_insts.sort_by_key(|i| (i.kruskal_slack(), i.volume(), i.m, i.seed_idx, i.subset_mask));
-    if cfg.max_subsets > 0 && all_insts.len() > cfg.max_subsets {
-        all_insts.truncate(cfg.max_subsets);
-    }
-    let spectrum = subset_spectrum(&all_insts);
-    let total = all_insts.len();
+    let total = work.len();
 
     let next_idx = AtomicUsize::new(0);
     let tried_cnt = AtomicUsize::new(0);
@@ -945,10 +2056,13 @@ pub fn run_rank_lns_f2<P: FnMut(&RankLnsProgress) + Send>(
     let min_rank_atom = AtomicUsize::new(min_rank_seen);
     let found_sigs: Mutex<HashSet<([usize; 3], usize, u64)>> = Mutex::new(seed_sigs);
     let found_cands: Mutex<Vec<RankLnsCandidate>> = Mutex::new(Vec::new());
+    let bucket_map: Mutex<BTreeMap<(String, String, usize, usize), (usize, usize, usize, f64, f64)>> =
+        Mutex::new(BTreeMap::new());
     let done_flag = AtomicBool::new(false);
     let on_prog_m: Mutex<&mut P> = Mutex::new(&mut on_progress);
     let interval = Duration::from_secs_f64(cfg.telemetry_interval_s.max(0.25));
-    let n_threads = cfg.threads.max(1);
+    let sat_t = cfg.sat_threads.max(1);
+    let n_threads = (cfg.threads.max(1) / sat_t).max(1);
 
     thread::scope(|scope| {
         let mut handles = Vec::with_capacity(n_threads + 1);
@@ -988,7 +2102,7 @@ pub fn run_rank_lns_f2<P: FnMut(&RankLnsProgress) + Send>(
             })
         });
 
-        let insts_ref = &all_insts;
+        let work_ref = &work;
         let seeds_ref = &cfg.seeds;
         for tid in 0..n_threads {
             let ni = &next_idx;
@@ -1000,6 +2114,7 @@ pub fn run_rank_lns_f2<P: FnMut(&RankLnsProgress) + Send>(
             let mr = &min_rank_atom;
             let fs_m = &found_sigs;
             let fc_m = &found_cands;
+            let bm_m = &bucket_map;
             handles.push(scope.spawn(move || {
                 let mut sc = BpScratch::new(16);
                 let mut rng = Rng::from_seed(cfg.seed ^ ((tid as u64 + 1) * 0x94D0_49BB_1331_11EB));
@@ -1008,30 +2123,83 @@ pub fn run_rank_lns_f2<P: FnMut(&RankLnsProgress) + Send>(
                         break;
                     }
                     let idx = ni.fetch_add(1, Ordering::Relaxed);
-                    if idx >= insts_ref.len() {
+                    if idx >= work_ref.len() {
                         break;
                     }
-                    let inst = &insts_ref[idx];
-                    let res = solve_subset_alternatives(
-                        inst,
-                        cfg.max_alts_per_subset,
-                        cfg.timeout_ms,
-                        cfg.enable_xor,
-                        cfg.seed ^ (idx as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15),
-                    );
+                    let item = &work_ref[idx];
+                    let seed_i = item.seed_idx();
+                    let (sname, base_sch) = &seeds_ref[seed_i];
+                    let s_seed = cfg.seed ^ (idx as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+                    let w_t0 = Instant::now();
+                    let (outcome_tag, new_schemes): (u8, Vec<F2Scheme4x4>) = match item {
+                        WorkItem::Unconstrained(inst) => {
+                            match solve_subset_alternatives_ex(
+                                inst,
+                                cfg.max_alts_per_subset,
+                                cfg.timeout_ms,
+                                cfg.enable_xor,
+                                cfg.force_pair,
+                                sat_t,
+                                s_seed,
+                            ) {
+                                SubsetSolveOutcome::Unsat => (1, Vec::new()),
+                                SubsetSolveOutcome::Timeout => (2, Vec::new()),
+                                SubsetSolveOutcome::Sat(alts) => (
+                                    0,
+                                    alts.into_iter()
+                                        .map(|sol| apply_subset_replacement(base_sch, inst, &sol))
+                                        .collect(),
+                                ),
+                            }
+                        }
+                        WorkItem::Pinned(inst) => {
+                            match solve_pinned_alternatives(
+                                inst,
+                                cfg.max_alts_per_subset,
+                                cfg.timeout_ms,
+                                cfg.enable_xor,
+                                sat_t,
+                                s_seed,
+                            ) {
+                                PinnedSolveOutcome::Unsat => (1, Vec::new()),
+                                PinnedSolveOutcome::Timeout => (2, Vec::new()),
+                                PinnedSolveOutcome::Sat(alts) => (
+                                    0,
+                                    alts.into_iter()
+                                        .map(|sol| apply_pinned_replacement(base_sch, inst, &sol))
+                                        .collect(),
+                                ),
+                            }
+                        }
+                    };
+                    let dt_ms = w_t0.elapsed().as_secs_f64() * 1000.0;
                     tr.fetch_add(1, Ordering::Relaxed);
-                    match res {
-                        SubsetSolveOutcome::Unsat => {
+                    {
+                        let mut bm = bm_m.lock().unwrap();
+                        let entry = bm
+                            .entry((sname.clone(), item.leg_str().to_string(), item.m(), item.r()))
+                            .or_insert((0, 0, 0, 0.0, 0.0));
+                        match outcome_tag {
+                            0 => entry.0 += 1,
+                            1 => entry.1 += 1,
+                            _ => entry.2 += 1,
+                        }
+                        entry.3 += dt_ms;
+                        if dt_ms > entry.4 {
+                            entry.4 = dt_ms;
+                        }
+                    }
+                    match outcome_tag {
+                        1 => {
                             un.fetch_add(1, Ordering::Relaxed);
                         }
-                        SubsetSolveOutcome::Timeout => {
+                        2 => {
                             to.fetch_add(1, Ordering::Relaxed);
                         }
-                        SubsetSolveOutcome::Sat(alts) => {
-                            sa.fetch_add(alts.len(), Ordering::Relaxed);
-                            let (sname, base_sch) = &seeds_ref[inst.seed_idx];
-                            for sol in alts {
-                                let mut cand = apply_subset_replacement(base_sch, inst, &sol);
+                        _ => {
+                            sa.fetch_add(new_schemes.len(), Ordering::Relaxed);
+                            let from_m = item.m();
+                            for mut cand in new_schemes {
                                 if cand.verify_brent().is_err() {
                                     continue;
                                 }
@@ -1053,24 +2221,25 @@ pub fn run_rank_lns_f2<P: FnMut(&RankLnsProgress) + Send>(
                                         continue;
                                     }
                                 }
-                                mr.fetch_min(cand.rank(), Ordering::Relaxed);
+                                let crank = cand.rank();
+                                mr.fetch_min(crank, Ordering::Relaxed);
                                 let (bp_split, est_core) = eval_bp_3leg(&cand.terms, cfg.bp_runs, &mut rng, &mut sc);
                                 let uniq = cand.unique_counts();
                                 let usum = uniq[0] + uniq[1] + uniq[2];
                                 let nnz = cand.nnz();
-                                let lbl = format!("{sname}_m{}_s{idx}", inst.m);
+                                let lbl = format!("{sname}_{}_m{from_m}_s{idx}", item.leg_str());
                                 let mut fg = fc_m.lock().unwrap();
                                 fg.push(RankLnsCandidate {
                                     label: lbl,
                                     scheme: cand,
-                                    rank: base_sch.rank().min(mr.load(Ordering::Relaxed)),
+                                    rank: crank,
                                     est_core,
                                     bp_split,
                                     unique_counts: uniq,
                                     uniq_sum: usum,
                                     nnz,
                                     pairs: pcnt,
-                                    from_m: inst.m,
+                                    from_m,
                                     sig,
                                 });
                             }
@@ -1089,11 +2258,24 @@ pub fn run_rank_lns_f2<P: FnMut(&RankLnsProgress) + Send>(
     });
 
     let mut cands = found_cands.into_inner().unwrap();
-    // Fix exact rank field per candidate (not global min).
-    for c in &mut cands {
-        c.rank = c.scheme.rank();
-    }
     cands.sort_by_key(|c| (c.rank, c.est_core, c.uniq_sum, c.nnz));
+
+    let buckets: Vec<RankLnsBucketStat> = bucket_map
+        .into_inner()
+        .unwrap()
+        .into_iter()
+        .map(|((seed_name, leg, m, r), (sat, unsat, timeout, total_ms, max_ms))| RankLnsBucketStat {
+            seed_name,
+            leg,
+            m,
+            r,
+            sat,
+            unsat,
+            timeout,
+            total_ms,
+            max_ms,
+        })
+        .collect();
 
     if let Some(ref od) = cfg.out_dir {
         fs::create_dir_all(od)?;
@@ -1140,6 +2322,7 @@ pub fn run_rank_lns_f2<P: FnMut(&RankLnsProgress) + Send>(
         min_rank_seen: min_rank_atom.load(Ordering::Relaxed),
         candidates: cands,
         spectrum,
+        buckets,
         elapsed_s,
     })
 }
@@ -1256,6 +2439,111 @@ mod tests {
         for alt in &alts {
             let repl = apply_subset_replacement(&sch, &inst, alt);
             assert_eq!(eval_4x4(&repl.terms), want);
+        }
+    }
+
+    fn eval_4x4(ts: &[(u16, u16, u16)]) -> Vec<u16> {
+        let mut out = vec![0u16; 256];
+        for a in 0..16 {
+            for b in 0..16 {
+                let mut wsum = 0u16;
+                for &(u, v, w) in ts {
+                    if ((u >> a) & 1) != 0 && ((v >> b) & 1) != 0 {
+                        wsum ^= w;
+                    }
+                }
+                out[a * 16 + b] = wsum;
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn pin_leg_u_finds_exact_alt_on_2x2x2_m3() {
+        // u = [e1, e2, e1^e2], v = [e1, e2, e1^e2], w = [f1, f2, f1^f2]
+        // Exact distinct alt keeping u pinned: [(e2, f1^f2), (e1^e2, f1), (e1, f2)]
+        let terms = vec![
+            (0b01u16, 0b01u16, 0b01u16),
+            (0b10u16, 0b10u16, 0b10u16),
+            (0b11u16, 0b11u16, 0b11u16),
+        ];
+        let sch = F2Scheme4x4 { terms };
+        let mut rng = Rng::from_seed(17);
+        let inst = build_pinned_instance(&sch, 0, 0, &[0, 1, 2], false, &mut rng)
+            .unwrap()
+            .expect("must have r=1 dependency on U");
+        assert_eq!(inst.d_pin(), 2);
+        assert_eq!(inst.r(), 1);
+        assert!(inst.eq_groups.is_empty());
+        let alts = match solve_pinned_alternatives(&inst, 4, 2000, false, 1, 99) {
+            PinnedSolveOutcome::Sat(v) => v,
+            other => panic!("expected SAT alternative on pinned (2,2,2) m=3, got {other:?}"),
+        };
+        let want = eval_4x4(&sch.terms);
+        let mut found_expected_alt = false;
+        for alt in &alts {
+            let repl = apply_pinned_replacement(&sch, &inst, alt);
+            assert_eq!(eval_4x4(&repl.terms), want);
+            assert_ne!(alt, &inst.orig_coords);
+            // Verify u vectors stay pinned in order.
+            assert_eq!(repl.terms[0].0, 0b01);
+            assert_eq!(repl.terms[1].0, 0b10);
+            assert_eq!(repl.terms[2].0, 0b11);
+            if repl.terms[0] == (0b01, 0b10, 0b11)
+                && repl.terms[1] == (0b10, 0b11, 0b01)
+                && repl.terms[2] == (0b11, 0b01, 0b10)
+            {
+                found_expected_alt = true;
+            }
+        }
+        assert!(found_expected_alt, "expected canonical alt not found in {alts:?}");
+    }
+
+    #[test]
+    fn pin_leg_augment_ext_preserves_tensor() {
+        let mut terms = vec![
+            (0b01u16, 0b01u16, 0b01u16),
+            (0b10u16, 0b10u16, 0b10u16),
+            (0b11u16, 0b11u16, 0b11u16),
+            // External term outside span of {0,1,2} on all legs.
+            (0b1000u16, 0b1000u16, 0b1000u16),
+        ];
+        // Also test basis pruning: an independent term on U outside alpha should be dropped.
+        terms.push((0b0100u16, 0b0100u16, 0b0100u16));
+        let sch = F2Scheme4x4 { terms };
+        let mut rng = Rng::from_seed(33);
+        let inst = build_pinned_instance(&sch, 0, 0, &[0, 1, 2, 4], true, &mut rng)
+            .unwrap()
+            .expect("must keep dependent core");
+        assert_eq!(inst.m, 3, "independent term 4 with alpha[*][i]==0 must be pruned");
+        assert!(matches!(inst.aug_term_idx, Some(3) | Some(4)));
+        assert_eq!(inst.d1(), 3); // augmented from 2 to 3 with external zero-slice vector
+        let alts = match solve_pinned_alternatives(&inst, 2, 2000, false, 1, 77) {
+            PinnedSolveOutcome::Sat(v) => v,
+            other => panic!("expected SAT under pinned augment_ext=true, got {other:?}"),
+        };
+        let want = eval_4x4(&sch.terms);
+        for alt in &alts {
+            let repl = apply_pinned_replacement(&sch, &inst, alt);
+            assert_eq!(eval_4x4(&repl.terms), want);
+        }
+    }
+
+    #[test]
+    fn force_pair_unconstrained_collides_u_vectors() {
+        let (sch, subset) = mk_synthetic_nonunique_scheme();
+        let mut rng = Rng::from_seed(42);
+        let inst = build_subset_instance(&sch, 0, &subset, false, &mut rng).unwrap();
+        let alts = match solve_subset_alternatives_ex(&inst, 2, 2000, false, true, 1, 123) {
+            SubsetSolveOutcome::Sat(v) => v,
+            other => panic!("expected SAT with force_pair=true, got {other:?}"),
+        };
+        let want = eval_4x4(&sch.terms);
+        for alt in &alts {
+            assert_eq!(alt[0].0, alt[1].0, "force_pair must collide u_0 == u_1");
+            let repl = apply_subset_replacement(&sch, &inst, alt);
+            assert_eq!(eval_4x4(&repl.terms), want);
+            assert!(count_flip_pairs(&repl.terms) >= 1);
         }
     }
 }

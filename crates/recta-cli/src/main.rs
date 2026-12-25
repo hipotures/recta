@@ -7,7 +7,10 @@ use recta_core::backend::{BackendKind, CpuBackend, KernelBounds, SearchBackend};
 use recta_core::bundle::{parse_dims_triple, verify_bundle};
 use recta_core::circuit::Circuit;
 use recta_core::flip_f2::{F2Scheme4x4, FlipHuntConfig, run_flip_hunt_with_progress};
-use recta_core::rank_lns_f2::{RankLnsConfig, mine_kruskal_subsets, run_rank_lns_f2, subset_spectrum};
+use recta_core::rank_lns_f2::{
+    PinLeg, RankLnsConfig, mine_kruskal_subsets, mine_pinned_subsets, pinned_subset_spectrum,
+    run_rank_lns_f2, subset_spectrum,
+};
 use recta_core::cob_f2::{
     CobF2Config, CobF2Leg, dims_from_cols, load_triple, run_cob_exact_f2, run_cob_f2,
     run_cob_iso_f2, verify_cob_factorization_f2,
@@ -517,6 +520,22 @@ enum Command {
         /// Maximum mined subsets to solve (sorted by tightest Kruskal slack, then volume).
         #[arg(long, default_value_t = 200)]
         max_subsets: usize,
+
+        /// Pin a leg with basis-aligned quadratic encoding (`none`, `u`, `v`, `w`, `all`).
+        #[arg(long, default_value = "none")]
+        pin_leg: String,
+
+        /// Force `a[0] == a[1]` in unconstrained (`--pin-leg none`) mode to collide two U vectors.
+        #[arg(long)]
+        force_pair: bool,
+
+        /// Number of portfolio SAT threads per subset (`nodus::PortfolioSolver` when > 1).
+        #[arg(long, default_value_t = 1)]
+        sat_threads: usize,
+
+        /// Maximum unpinned factor dimension product `d_1 * d_2` for `--pin-leg` mode.
+        #[arg(long, default_value_t = 128)]
+        max_unpinned_prod: usize,
 
         /// Maximum projected tensor volume `d_U * d_V * d_W`.
         #[arg(long, default_value_t = 256)]
@@ -2033,6 +2052,10 @@ fn main() -> Result<()> {
             min_m,
             max_m,
             max_subsets,
+            pin_leg,
+            force_pair,
+            sat_threads,
+            max_unpinned_prod,
             max_vol,
             augment_ext,
             max_alts_per_subset,
@@ -2043,6 +2066,7 @@ fn main() -> Result<()> {
             spectrum_only,
             out_dir,
         } => {
+            let pin_leg_enum = PinLeg::parse(&pin_leg)?;
             let mut seeds = Vec::with_capacity(inputs.len());
             for raw in &inputs {
                 let p = Path::new(raw);
@@ -2057,31 +2081,61 @@ fn main() -> Result<()> {
             let aug = augment_ext > 0;
             if spectrum_only {
                 for (si, (name, sch)) in seeds.iter().enumerate() {
-                    let insts = mine_kruskal_subsets(
-                        sch,
-                        si,
-                        min_m,
-                        max_m,
-                        max_subsets,
-                        max_vol,
-                        aug,
-                        seed ^ ((si as u64 + 1) * 0xBF58_476D_1CE4_E5B9),
-                    );
-                    let spec = subset_spectrum(&insts);
-                    let tight = insts.iter().filter(|i| i.kruskal_slack() <= 0).count();
-                    let s1 = insts.iter().filter(|i| i.kruskal_slack() == 1).count();
-                    println!(
-                        "SPECTRUM {name}: total={} (slack<=0: {tight}, slack==1: {s1}) aug={aug} max_vol={max_vol}",
-                        insts.len()
-                    );
-                    for ((m, d0, d1, d2), cnt) in spec {
-                        let slack = (d0 + d1 + d2) as isize - (2 * m) as isize;
-                        println!("  m={m} dims=({d0},{d1},{d2}) vol={} slack={slack:+} count={cnt}", d0 * d1 * d2);
+                    if pin_leg_enum == PinLeg::None {
+                        let insts = mine_kruskal_subsets(
+                            sch,
+                            si,
+                            min_m,
+                            max_m,
+                            max_subsets,
+                            max_vol,
+                            aug,
+                            seed ^ ((si as u64 + 1) * 0xBF58_476D_1CE4_E5B9),
+                        );
+                        let spec = subset_spectrum(&insts);
+                        let tight = insts.iter().filter(|i| i.kruskal_slack() <= 0).count();
+                        let s1 = insts.iter().filter(|i| i.kruskal_slack() == 1).count();
+                        println!(
+                            "SPECTRUM {name}: total={} (slack<=0: {tight}, slack==1: {s1}) aug={aug} max_vol={max_vol}",
+                            insts.len()
+                        );
+                        for ((m, d0, d1, d2), cnt) in spec {
+                            let slack = (d0 + d1 + d2) as isize - (2 * m) as isize;
+                            println!("  m={m} dims=({d0},{d1},{d2}) vol={} slack={slack:+} count={cnt}", d0 * d1 * d2);
+                        }
+                    } else {
+                        let insts = mine_pinned_subsets(
+                            sch,
+                            si,
+                            pin_leg_enum,
+                            min_m,
+                            max_m,
+                            max_subsets,
+                            max_unpinned_prod,
+                            aug,
+                            seed ^ ((si as u64 + 1) * 0xBF58_476D_1CE4_E5B9),
+                        );
+                        let spec = pinned_subset_spectrum(&insts);
+                        let kr = insts.iter().filter(|i| i.is_kruskal).count();
+                        println!(
+                            "PIN-SPECTRUM {name} (pin={}): total={} (kruskal: {kr}) aug={aug} max_prod={max_unpinned_prod}",
+                            pin_leg_enum.as_str(),
+                            insts.len()
+                        );
+                        for ((leg, m, dp, d1, d2), cnt) in spec {
+                            let lc = ['u', 'v', 'w'][leg];
+                            let r = m - dp;
+                            println!("  leg={lc} m={m} d_pin={dp} r={r} unpinned=({d1},{d2}) prod={} count={cnt}", d1 * d2);
+                        }
                     }
                 }
                 return Ok(());
             }
-            let src = format!("m={min_m}..{max_m} aug={} xor={enable_xor}", usize::from(aug));
+            let src = format!(
+                "pin={} m={min_m}..{max_m} aug={} fp={force_pair} st={sat_threads} xor={enable_xor}",
+                pin_leg_enum.as_str(),
+                usize::from(aug)
+            );
             let mut sink = open_sink(
                 cli.no_telemetry,
                 cli.visualis_spool.as_deref(),
@@ -2091,14 +2145,18 @@ fn main() -> Result<()> {
             let stop = AtomicBool::new(false);
             let cfg = RankLnsConfig {
                 seeds,
+                pin_leg: pin_leg_enum,
                 min_m,
                 max_m,
                 max_subsets,
                 max_vol,
+                max_unpinned_prod,
                 augment_ext: aug,
+                force_pair,
                 max_alts_per_subset,
                 timeout_ms: timeout_s.saturating_mul(1000).max(1),
                 threads: cli.threads,
+                sat_threads: sat_threads.max(1),
                 enable_xor,
                 bp_runs,
                 seed,
@@ -2146,7 +2204,8 @@ fn main() -> Result<()> {
                 }
             };
             println!(
-                "RANK-LNS tried={}/{} sat_hits={} unsat={} timeout={} unique_new={} pairs_unlocked={} min_rank={} t={:.2}s VERIFIED",
+                "RANK-LNS pin={} tried={}/{} sat_hits={} unsat={} timeout={} unique_new={} pairs_unlocked={} min_rank={} t={:.2}s VERIFIED",
+                pin_leg_enum.as_str(),
                 sum.subsets_tried,
                 sum.subsets_total,
                 sum.sat_hits,
@@ -2157,6 +2216,24 @@ fn main() -> Result<()> {
                 sum.min_rank_seen,
                 sum.elapsed_s,
             );
+            if !sum.buckets.is_empty() {
+                println!("  BREAKDOWN (seed, leg, m, r) -> sat/unsat/to avg_ms max_ms:");
+                for b in &sum.buckets {
+                    let n = (b.sat + b.unsat + b.timeout).max(1) as f64;
+                    println!(
+                        "    {:24} leg={} m={:2} r={} -> {}/{}/{} avg={:.2}ms max={:.2}ms",
+                        b.seed_name,
+                        b.leg,
+                        b.m,
+                        b.r,
+                        b.sat,
+                        b.unsat,
+                        b.timeout,
+                        b.total_ms / n,
+                        b.max_ms,
+                    );
+                }
+            }
             for (i, c) in sum.candidates.iter().take(15).enumerate() {
                 println!(
                     "  new{i:03} rank={} est_core={} bp={:?} uniq={:?} (sum={}) nnz={} pairs={} from_m={} src={}",
