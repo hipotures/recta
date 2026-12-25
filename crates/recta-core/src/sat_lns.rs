@@ -3738,7 +3738,11 @@ mod tests {
             let res_n = nodus_b.solve(5000);
 
             // Kissat CLI backend.
-            let cnf_path = std::env::temp_dir().join(format!("recta_eq_{pid}_{idx}.cnf"));
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos();
+            let cnf_path = std::env::temp_dir().join(format!("recta_eq_{pid}_{nanos}_{idx}.cnf"));
             let mut kissat_b = KissatCliBackend::new(kissat_bin.clone(), cnf_path);
             let enc_k = encode_window_f2(&mut kissat_b, &win, &vals, n_in, &targets).unwrap();
             let res_k = kissat_b.solve(5000);

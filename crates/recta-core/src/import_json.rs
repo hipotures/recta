@@ -817,7 +817,11 @@ mod tests {
 
     #[test]
     fn verify_f2_scheme_txt_dir_dedup_and_rank() {
-        let dir = std::env::temp_dir().join(format!("recta_scan_f2_test_{}", std::process::id()));
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("recta_scan_f2_test_{}_{nanos}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         let txt = "# name=strassen\nshape=2x2x2\nfield=F2\n0: 9 9 9\n1: c 1 c\n2: 1 a a\n3: 8 5 5\n4: 3 8 3\n5: 5 3 8\n6: a c 1\n";

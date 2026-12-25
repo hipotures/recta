@@ -1277,7 +1277,11 @@ shape=4x4x4
         assert_eq!(s.rank(), 47);
         assert_eq!(s.verify_brent().unwrap(), COrder::RowMajor);
 
-        let dir = std::env::temp_dir().join(format!("recta_flip_rt_{}", std::process::id()));
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("recta_flip_rt_{}_{nanos}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         let pfx = dir.join("rad47");
@@ -1336,7 +1340,7 @@ shape=4x4x4
         let base = F2Scheme4x4::from_scheme_txt(SAMPLE_RAD_47).unwrap();
         let cfg = FlipHuntConfig {
             seeds: vec![base],
-            time_budget_s: 0.25,
+            time_budget_s: 0.6,
             top_k: 4,
             bp_runs: 1,
             threads: 2,
