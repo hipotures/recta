@@ -7,6 +7,7 @@ use recta_core::backend::{BackendKind, CpuBackend, KernelBounds, SearchBackend};
 use recta_core::bundle::{parse_dims_triple, verify_bundle};
 use recta_core::catalog_f2::{CatalogScanConfig, scan_catalog_files};
 use recta_core::export_npy::{extract_raw_triples_from_npy, orient_and_verify_triple, write_verified_export};
+use recta_core::sign_absorb_q::{SignAbsorbConfig, run_sign_absorb_q};
 use recta_core::circuit::Circuit;
 use recta_core::flip_f2::{F2Scheme4x4, FlipHuntConfig, run_flip_hunt_with_progress};
 use recta_core::rank_lns_f2::{
@@ -661,6 +662,33 @@ enum Command {
         /// Output directory for verified `.sms` triples.
         #[arg(long)]
         out_dir: PathBuf,
+    },
+
+    /// Exact SSA sign-transfer / unary-negation absorption pass on a 6-file `Q`/`Z` CoB bundle.
+    SignAbsorb {
+        /// Input 6-file CoB bundle directory.
+        #[arg(long)]
+        bundle_dir: PathBuf,
+
+        /// Output directory for the verified rewritten bundle.
+        #[arg(long)]
+        out_dir: PathBuf,
+
+        /// Tensor dimensions `MxKxN` (e.g. `4x4x4`, `3x4x4`, `2x4x4`, `3x3x3`).
+        #[arg(long)]
+        dims: String,
+
+        /// Allow optional strict-sign `recta opt` re-synthesis fallback for stubborn `ALT` negations.
+        #[arg(long)]
+        opt_fallback: bool,
+
+        /// Trials per matrix when `--opt-fallback` is set.
+        #[arg(long, default_value_t = 256)]
+        opt_trials: usize,
+
+        /// Deterministic PRNG seed for `--opt-fallback`.
+        #[arg(long, default_value_t = 42)]
+        seed: u64,
     },
 }
 
@@ -2518,6 +2546,45 @@ fn main() -> Result<()> {
                     );
                 }
             }
+        }
+
+        Command::SignAbsorb {
+            bundle_dir,
+            out_dir,
+            dims,
+            opt_fallback,
+            opt_trials,
+            seed,
+        } => {
+            let dims_t = parse_dims_triple(&dims)?;
+            let sum = run_sign_absorb_q(&SignAbsorbConfig {
+                bundle_dir,
+                out_dir: out_dir.clone(),
+                dims: dims_t,
+                opt_fallback,
+                threads: cli.threads,
+                opt_trials,
+                seed,
+            })?;
+            println!(
+                "SIGN-ABSORB CORE {} -> {} (add={}->{}, uneg={}->{}) CoB {} -> {} (uneg={}->{}) ONE_SHOT {} -> {} moves={} opt_hits={} BRENT Q {}/{} OK",
+                sum.before_core,
+                sum.after_core,
+                sum.before_core_adds,
+                sum.after_core_adds,
+                sum.before_core_uneg,
+                sum.after_core_uneg,
+                sum.before_cob,
+                sum.after_cob,
+                sum.before_cob_uneg,
+                sum.after_cob_uneg,
+                sum.before_one_shot(),
+                sum.after_one_shot(),
+                sum.moves_accepted,
+                sum.opt_fallback_hits,
+                sum.brent_ok,
+                sum.brent_total,
+            );
         }
     }
     Ok(())

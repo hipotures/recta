@@ -24,6 +24,7 @@ pub mod format;
 pub mod rank_lns_f2;
 pub mod rng;
 pub mod sat_lns;
+pub mod sign_absorb_q;
 pub mod simd;
 pub mod synth_ambient;
 pub mod synth_f2;
