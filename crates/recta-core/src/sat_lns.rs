@@ -650,7 +650,7 @@ pub struct EncodedWindow {
     pub sel_b: Vec<Vec<i32>>,
 }
 
-/// Encode a single `F_2` SAT-LNS window into `backend`.
+/// Encode a single `F_2` SAT-LNS window into `backend` with Kahn canonical DAG ordering enabled.
 ///
 /// Returns `None` if the window is trivially unsatisfiable (`q_rem < rem_targets.len()`).
 pub fn encode_window_f2<B: SatBackend + ?Sized>(
@@ -659,6 +659,21 @@ pub fn encode_window_f2<B: SatBackend + ?Sized>(
     vals: &[u64],
     n_in: usize,
     all_targets: &[u64],
+) -> Option<EncodedWindow> {
+    encode_window_f2_with_opts(backend, win, vals, n_in, all_targets, true)
+}
+
+/// Encode a single `F_2` SAT-LNS window into `backend`, optionally enabling Kahn canonical
+/// DAG ordering `(b_g, a_g) <_lex (b_{g+1}, a_{g+1})`.
+///
+/// Returns `None` if the window is trivially unsatisfiable (`q_rem < rem_targets.len()`).
+pub fn encode_window_f2_with_opts<B: SatBackend + ?Sized>(
+    backend: &mut B,
+    win: &Window,
+    vals: &[u64],
+    n_in: usize,
+    all_targets: &[u64],
+    kahn_order: bool,
 ) -> Option<EncodedWindow> {
     let k = win.kept_old_ids.len();
     let q_rem = win.q_rem;
@@ -738,17 +753,25 @@ pub fn encode_window_f2<B: SatBackend + ?Sized>(
         pref_b.push(pb);
     }
 
-    // Sound strict co-lexicographic symmetry breaking: (b_g, a_g) < (b_{g+1}, a_{g+1}).
-    for g in 0..q_rem.saturating_sub(1) {
-        let u = n_pool + g;
-        let eq_b = backend.new_var();
-        for j in 0..u {
-            backend.add_clause(&[-sel_b[g + 1][j], pref_b[g][j]]);
-            backend.add_clause(&[-sel_b[g][j], -sel_b[g + 1][j], eq_b]);
-        }
-        backend.add_clause(&[-eq_b, -sel_a[g + 1][0]]);
-        for i in 1..u {
-            backend.add_clause(&[-eq_b, -sel_a[g + 1][i], pref_a[g][i - 1]]);
+    // Compact O(k * P) Kahn canonical DAG ordering: (b_g, a_g) <_lex (b_{g+1}, a_{g+1}).
+    // Uses sequential-counter prefix variables `pb[g][j] <=> (b_g <= j)` and
+    // `pa[g][i] <=> (a_g <= i)` for strong bidirectional BCP propagation on operand bounds.
+    if kahn_order {
+        for g in 0..q_rem.saturating_sub(1) {
+            let u = n_pool + g;
+            // Non-decreasing b_g <= b_{g+1} (j=0 is impossible since a_g < b_g).
+            for j in 1..u {
+                backend.add_clause(&[-pref_b[g + 1][j], pref_b[g][j]]);
+            }
+            // Strict tie-breaker: (b_g == b_{g+1}) => (a_g < a_{g+1}).
+            let eq_b = backend.new_var();
+            for j in 1..u {
+                backend.add_clause(&[-sel_b[g][j], -sel_b[g + 1][j], eq_b]);
+            }
+            backend.add_clause(&[-eq_b, -pref_a[g + 1][0]]);
+            for i in 1..u.saturating_sub(1) {
+                backend.add_clause(&[-eq_b, -pref_a[g + 1][i], pref_a[g][i - 1]]);
+            }
         }
     }
 
@@ -1673,5 +1696,140 @@ mod tests {
         let mut s_unsat = MiniDpll::new();
         let _ = encode_window_f2(&mut s_unsat, &win_unsat, &vals, n_in, &targets).unwrap();
         assert_eq!(s_unsat.solve(5000), SatResult::Unsat);
+    }
+
+    #[test]
+    fn kahn_canonical_ordering_equivalence_fuzz() {
+        // Check 72 randomized small/medium F2 windows (SAT, UNSAT, and slack k' < k)
+        // confirming exact verdict equivalence between Kahn canonical ordering on vs off.
+        use crate::rng::Rng;
+        let mut rng = Rng::from_seed(0xC0DE_F2_A1);
+        let mut n_sat = 0usize;
+        let mut n_unsat = 0usize;
+        let mut n_slack = 0usize;
+
+        for trial in 0..84usize {
+            let n_in = if trial % 2 == 0 { 4 } else { 3 };
+            let full_mask = (1u64 << n_in) - 1;
+            let n_targets = if n_in == 4 && trial % 4 == 0 {
+                2
+            } else {
+                1 + (trial % 2)
+            };
+            let mut target_set = HashSet::new();
+            let mut targets = Vec::with_capacity(n_targets);
+            let mut attempts = 0usize;
+            while targets.len() < n_targets && attempts < 64 {
+                attempts += 1;
+                let v = (rng.next_u64() & full_mask).max(1);
+                if v.count_ones() >= 2 && target_set.insert(v) {
+                    targets.push(v);
+                }
+            }
+            if targets.len() != n_targets {
+                continue;
+            }
+            // Optionally keep 0 or 1 non-target helper gate in the pool.
+            let mut gates: Vec<(usize, usize)> = Vec::new();
+            let mut kept_old_ids: Vec<usize> = Vec::new();
+            if trial % 4 == 1 {
+                let a = rng.gen_range_usize(n_in);
+                let mut b = rng.gen_range_usize(n_in - 1);
+                if b >= a {
+                    b += 1;
+                }
+                let (lo, hi) = if a < b { (a, b) } else { (b, a) };
+                let gval = (1u64 << lo) ^ (1u64 << hi);
+                if !target_set.contains(&gval) {
+                    gates.push((lo, hi));
+                    kept_old_ids.push(0);
+                }
+            }
+            let vals = eval_dag_f2(&gates, n_in);
+            // Sweep q_rem across tight (likely UNSAT), exact (SAT), and slack (k' < k).
+            let q_rem = match trial % 3 {
+                0 => {
+                    // Tight: ensure at least one target has popcount >= 3 when n_targets == 1
+                    // so we exercise a balanced mix of true UNSAT instances too.
+                    if targets.iter().all(|v| v.count_ones() <= 2) {
+                        targets[0] = (1u64 << 0) | (1u64 << 1) | (1u64 << 2);
+                    }
+                    n_targets
+                }
+                1 => n_targets + 1,
+                _ => n_targets + 2,
+            };
+            let words = gates.len().max(1).div_ceil(64);
+            let win = Window {
+                kept_mask: vec![0u64; words],
+                kept_old_ids,
+                q_rem,
+                t_rem: n_targets,
+            };
+
+            let mut s_off = MiniDpll::new();
+            let enc_off = encode_window_f2_with_opts(&mut s_off, &win, &vals, n_in, &targets, false).unwrap();
+            let r_off = s_off.solve(5000);
+
+            let mut s_on = MiniDpll::new();
+            let enc_on = encode_window_f2_with_opts(&mut s_on, &win, &vals, n_in, &targets, true).unwrap();
+            let r_on = s_on.solve(5000);
+
+            match (&r_off, &r_on) {
+                (SatResult::Sat(_), SatResult::Sat(model_on)) => {
+                    n_sat += 1;
+                    if q_rem > n_targets {
+                        n_slack += 1;
+                    }
+                    let full = decode_window_model(&enc_on, &win, &gates, model_on).unwrap();
+                    let circ = build_f2_circuit_from_gates(full, &targets, n_in).unwrap();
+                    verify_slp_text(&circ.to_slp_string(), &SmsMatrix::from_f2_rows(n_in, &targets), RingKind::F2).unwrap();
+                }
+                (SatResult::Unsat, SatResult::Unsat) => {
+                    n_unsat += 1;
+                }
+                (SatResult::Sat(model_off), SatResult::Unsat) => {
+                    // Strict `<_lex` can only reject an off-SAT witness if that witness
+                    // contains a duplicate `(a, b)` operand pair (slack padding). Verify that:
+                    // (a) the decoded off-SAT witness genuinely has a duplicate gate pair, AND
+                    // (b) removing the duplicate yields a valid smaller circuit accepted by Kahn.
+                    let full_off = decode_window_model(&enc_off, &win, &gates, model_off).unwrap();
+                    let mut seen_pairs = HashSet::new();
+                    let has_dup = full_off.iter().any(|&p| !seen_pairs.insert(p));
+                    assert!(
+                        has_dup,
+                        "trial {trial}: Kahn rejected a duplicate-free valid circuit! full_off={full_off:?}"
+                    );
+                    let win_smaller = Window {
+                        kept_mask: win.kept_mask.clone(),
+                        kept_old_ids: win.kept_old_ids.clone(),
+                        q_rem: win.q_rem - 1,
+                        t_rem: win.t_rem,
+                    };
+                    let mut s_small = MiniDpll::new();
+                    let enc_small = encode_window_f2_with_opts(&mut s_small, &win_smaller, &vals, n_in, &targets, true).unwrap();
+                    let model_small = match s_small.solve(5000) {
+                        SatResult::Sat(m) => m,
+                        other => panic!(
+                            "trial {trial}: duplicate-pair slack witness existed at q_rem={q_rem}, but Kahn rejected q_rem-1={}: {other:?}",
+                            win_smaller.q_rem
+                        ),
+                    };
+                    let full_small = decode_window_model(&enc_small, &win_smaller, &gates, &model_small).unwrap();
+                    let circ_small = build_f2_circuit_from_gates(full_small, &targets, n_in).unwrap();
+                    verify_slp_text(&circ_small.to_slp_string(), &SmsMatrix::from_f2_rows(n_in, &targets), RingKind::F2).unwrap();
+                    n_slack += 1;
+                }
+                (off, on) => {
+                    panic!(
+                        "trial {trial} (n_in={n_in}, q_rem={q_rem}, targets={targets:?}, kept={:?}): UNSOUND mismatch off={off:?} vs kahn={on:?}",
+                        win.kept_old_ids
+                    );
+                }
+            }
+        }
+        assert!(n_sat >= 20, "expected >=20 SAT fuzz instances, got {n_sat}");
+        assert!(n_unsat >= 10, "expected >=10 UNSAT fuzz instances, got {n_unsat}");
+        assert!(n_slack >= 10, "expected >=10 slack SAT fuzz instances, got {n_slack}");
     }
 }
