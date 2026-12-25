@@ -711,28 +711,210 @@ fn scheme_dedup_key(e: &RawStats, terms: &[(u16, u16, u16)]) -> (usize, [usize; 
     (e.rank, u, d, e.nnz, hh)
 }
 
+/// Parse a JSON list of `[u, v, w]` integer bitmask triples following `key`
+/// (supports `FastMatrixF2`'s `"scheme_bitmasks"` and `gpu-algebra-search`'s `"best_scheme"`).
+/// Zero external crate dependencies.
+pub fn extract_bitmask_schemes_from_json(json_text: &str) -> Vec<(String, Vec<[u16; 3]>)> {
+    let mut out = Vec::new();
+    let bytes = json_text.as_bytes();
+    for key in ["\"scheme_bitmasks\"", "\"best_scheme\""] {
+        let mut search_from = 0usize;
+        let kbytes = key.as_bytes();
+        while let Some(rel) = json_text[search_from..].find(key) {
+            let mut pos = search_from + rel + kbytes.len();
+            search_from = pos;
+            while pos < bytes.len() && bytes[pos].is_ascii_whitespace() {
+                pos += 1;
+            }
+            if pos >= bytes.len() || bytes[pos] != b':' {
+                continue;
+            }
+            pos += 1;
+            while pos < bytes.len() && bytes[pos].is_ascii_whitespace() {
+                pos += 1;
+            }
+            if pos >= bytes.len() || bytes[pos] != b'[' {
+                continue;
+            }
+            pos += 1;
+            let mut triples: Vec<[u16; 3]> = Vec::new();
+            let mut valid = true;
+            loop {
+                while pos < bytes.len() && (bytes[pos].is_ascii_whitespace() || bytes[pos] == b',') {
+                    pos += 1;
+                }
+                if pos >= bytes.len() {
+                    valid = false;
+                    break;
+                }
+                if bytes[pos] == b']' {
+                    pos += 1;
+                    break;
+                }
+                if bytes[pos] != b'[' {
+                    valid = false;
+                    break;
+                }
+                pos += 1;
+                let mut tri = [0u16; 3];
+                for slot in &mut tri {
+                    while pos < bytes.len() && (bytes[pos].is_ascii_whitespace() || bytes[pos] == b',') {
+                        pos += 1;
+                    }
+                    let start = pos;
+                    while pos < bytes.len() && bytes[pos].is_ascii_digit() {
+                        pos += 1;
+                    }
+                    if pos == start {
+                        valid = false;
+                        break;
+                    }
+                    let val: u32 = match json_text[start..pos].parse() {
+                        Ok(v) if v <= u16::MAX as u32 => v,
+                        _ => {
+                            valid = false;
+                            break;
+                        }
+                    };
+                    *slot = val as u16;
+                }
+                if !valid {
+                    break;
+                }
+                while pos < bytes.len() && bytes[pos].is_ascii_whitespace() {
+                    pos += 1;
+                }
+                if pos >= bytes.len() || bytes[pos] != b']' {
+                    valid = false;
+                    break;
+                }
+                pos += 1;
+                triples.push(tri);
+            }
+            if valid && !triples.is_empty() {
+                out.push((key.trim_matches('"').to_string(), triples));
+                search_from = pos;
+            }
+        }
+    }
+    out
+}
+
+/// Scan one or more `.npy` or `.json` `4x4x4` `F_2` catalogs in parallel,
+/// optionally filtering strictly to `only_rank` (e.g., `Some(47)`) and excluding
+/// schemes matching `exclude_prefixes` (`<prefix>_{L,R,P}.sms`).
+pub fn scan_catalog_files(
+    paths: &[std::path::PathBuf],
+    only_rank: Option<usize>,
+    exclude_schemes: &[F2Scheme4x4],
+    cfg: &CatalogScanConfig,
+) -> Result<CatalogScanSummary> {
+    let t0 = Instant::now();
+    let mut raw_schemes: Vec<Vec<[u16; 3]>> = Vec::new();
+    let mut input_shape = Vec::new();
+    let mut raw_rank = 0usize;
+
+    for path in paths {
+        let ext = path
+            .extension()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if ext == "json" {
+            let text = fs::read_to_string(path)
+                .with_context(|| format!("failed to read JSON catalog {}", path.display()))?;
+            let found = extract_bitmask_schemes_from_json(&text);
+            for (_k, triples) in found {
+                if let Some(rk) = only_rank
+                    && triples.len() != rk
+                {
+                    continue;
+                }
+                raw_rank = raw_rank.max(triples.len());
+                raw_schemes.push(triples);
+            }
+            if input_shape.is_empty() {
+                input_shape = vec![raw_schemes.len(), raw_rank, 3, 16];
+            }
+        } else {
+            let npy = load_npy_mod2(path)?;
+            if input_shape.is_empty() {
+                input_shape = npy.shape.clone();
+            }
+            let (mut rs, rr) = extract_raw_schemes(&npy)?;
+            raw_rank = raw_rank.max(rr);
+            if let Some(rk) = only_rank {
+                rs.retain(|t| t.len() == rk);
+            }
+            raw_schemes.extend(rs);
+        }
+    }
+    scan_raw_schemes_inner(raw_schemes, input_shape, raw_rank, only_rank, exclude_schemes, cfg, t0)
+}
+
 /// Scan an entire `.npy` catalog of `4x4x4` `F_2` factorizations in parallel.
 pub fn scan_catalog_npy(path: &Path, cfg: &CatalogScanConfig) -> Result<CatalogScanSummary> {
     let t0 = Instant::now();
     let npy = load_npy_mod2(path)?;
     let input_shape = npy.shape.clone();
     let (raw_schemes, raw_rank) = extract_raw_schemes(&npy)?;
+    scan_raw_schemes_inner(raw_schemes, input_shape, raw_rank, None, &[], cfg, t0)
+}
+
+fn scan_raw_schemes_inner(
+    raw_schemes: Vec<Vec<[u16; 3]>>,
+    input_shape: Vec<usize>,
+    raw_rank: usize,
+    only_rank: Option<usize>,
+    exclude_schemes: &[F2Scheme4x4],
+    cfg: &CatalogScanConfig,
+    t0: Instant,
+) -> Result<CatalogScanSummary> {
     let total_schemes = raw_schemes.len();
     if total_schemes == 0 {
-        bail!("catalog contains 0 schemes");
+        bail!("catalog contains 0 matching schemes");
     }
 
     let cands = candidate_orientations();
-    // Auto-detect orientation on scheme 0.
+    // Auto-detect orientation on the first scheme that verifies.
     let mut default_ori = None;
-    for &o in &cands {
-        let sch = apply_orientation(&raw_schemes[0], o);
-        if sch.verify_brent().is_ok() {
-            default_ori = Some(o);
+    for rs in raw_schemes.iter().take(16) {
+        for &o in &cands {
+            let sch = apply_orientation(rs, o);
+            if sch.verify_brent().is_ok() {
+                default_ori = Some(o);
+                break;
+            }
+        }
+        if default_ori.is_some() {
             break;
         }
     }
-    let default_ori = default_ori.context("failed to detect valid 4096/4096 F_2 Brent orientation on scheme 0")?;
+    let default_ori = default_ori.context("failed to detect valid 4096/4096 F_2 Brent orientation on catalog")?;
+
+    let mut excluded_sigs: HashSet<(usize, [usize; 3], [usize; 3], usize, u64)> = HashSet::new();
+    for sch in exclude_schemes {
+        let mut bu = Vec::with_capacity(sch.terms.len());
+        let mut bv = Vec::with_capacity(sch.terms.len());
+        let mut bw = Vec::with_capacity(sch.terms.len());
+        for &(u, v, w) in &sch.terms {
+            bu.push(u); bv.push(v); bw.push(w);
+        }
+        let (uu, pu) = unique_nonzero_and_pairs(&bu);
+        let (uv, pv) = unique_nonzero_and_pairs(&bv);
+        let (uw, pw) = unique_nonzero_and_pairs(&bw);
+        let st = RawStats {
+            orig_idx: 0,
+            rank: sch.rank(),
+            deps3: [count_deps3_u16(&bu), count_deps3_u16(&bv), count_deps3_u16(&bw)],
+            uniq: [uu, uv, uw],
+            pairs: [pu, pv, pw],
+            nnz: sch.nnz(),
+            rref_bp: [0; 3],
+            ori: default_ori,
+        };
+        excluded_sigs.insert(scheme_dedup_key(&st, &sch.terms));
+    }
 
     let next_idx = AtomicUsize::new(0);
     let failed_cnt = AtomicUsize::new(0);
@@ -788,6 +970,11 @@ pub fn scan_catalog_npy(path: &Path, cfg: &CatalogScanConfig) -> Result<CatalogS
                             fc.fetch_add(1, Ordering::Relaxed);
                             continue;
                         }
+                    }
+                    if let Some(rk) = only_rank
+                        && sch.rank() != rk
+                    {
+                        continue;
                     }
                     bu.clear(); bv.clear(); bw.clear();
                     for &(u, v, w) in &sch.terms {
@@ -897,7 +1084,7 @@ pub fn scan_catalog_npy(path: &Path, cfg: &CatalogScanConfig) -> Result<CatalogS
     });
 
     let mut picked_idx = HashSet::new();
-    let mut picked_sigs = HashSet::new();
+    let mut picked_sigs = excluded_sigs;
     let mut selected: Vec<CatalogEntry> = Vec::with_capacity(cfg.top_k);
 
     let mut try_pick = |pos: usize, reason: &str| -> bool {
@@ -1134,5 +1321,21 @@ mod tests {
         let mut with_dup_t = transformed.clone();
         with_dup_t.push(transformed[0]);
         assert_eq!(count_deps3_u16(&with_dup), count_deps3_u16(&with_dup_t));
+    }
+
+    #[test]
+    fn json_bitmask_extractor_parses_both_schemas() {
+        let sample = r#"{
+            "scheme_bitmasks": [[1, 2, 3], [4, 5, 6]],
+            "cases": [
+                {"best_rank": 47, "best_scheme": [[10, 20, 30], [40, 50, 60]]}
+            ]
+        }"#;
+        let found = extract_bitmask_schemes_from_json(sample);
+        assert_eq!(found.len(), 2);
+        assert_eq!(found[0].0, "scheme_bitmasks");
+        assert_eq!(found[0].1, vec![[1, 2, 3], [4, 5, 6]]);
+        assert_eq!(found[1].0, "best_scheme");
+        assert_eq!(found[1].1, vec![[10, 20, 30], [40, 50, 60]]);
     }
 }

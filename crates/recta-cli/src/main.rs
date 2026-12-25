@@ -5,7 +5,7 @@ use clap::{Parser, Subcommand};
 use recta_core::algebra::{RingKind, exact_leading_constant};
 use recta_core::backend::{BackendKind, CpuBackend, KernelBounds, SearchBackend};
 use recta_core::bundle::{parse_dims_triple, verify_bundle};
-use recta_core::catalog_f2::{CatalogScanConfig, scan_catalog_npy};
+use recta_core::catalog_f2::{CatalogScanConfig, scan_catalog_files};
 use recta_core::circuit::Circuit;
 use recta_core::flip_f2::{F2Scheme4x4, FlipHuntConfig, run_flip_hunt_with_progress};
 use recta_core::rank_lns_f2::{
@@ -584,11 +584,19 @@ enum Command {
         out_dir: Option<PathBuf>,
     },
 
-    /// Scan a NumPy `.npy` catalog of `4x4x4` `F_2` factorizations by `GL(16, F_2)` invariants.
+    /// Scan NumPy `.npy` or JSON bitmask catalogs of `4x4x4` `F_2` factorizations by `GL(16, F_2)` invariants.
     CatalogScan {
-        /// Path to the `.npy` file (e.g. extracted `factorizations.npy` or `4,4,4.npy`).
+        /// Path(s) to `.npy` or `.json` catalog files. Repeatable.
+        #[arg(long = "input", required = true)]
+        inputs: Vec<PathBuf>,
+
+        /// Optional exact-rank filter (e.g. `--only-rank 47`).
         #[arg(long)]
-        input: PathBuf,
+        only_rank: Option<usize>,
+
+        /// Optional `.scheme.txt` or `.sms` prefix to exclude from selected output. Repeatable.
+        #[arg(long = "exclude")]
+        excludes: Vec<String>,
 
         /// Total number of diverse top-K schemes to export.
         #[arg(long, default_value_t = 60)]
@@ -2309,7 +2317,9 @@ fn main() -> Result<()> {
         }
 
         Command::CatalogScan {
-            input,
+            inputs,
+            only_rank,
+            excludes,
             top_k,
             bucket_deps3,
             bucket_balanced,
@@ -2318,6 +2328,13 @@ fn main() -> Result<()> {
             rref_bp_all,
             out_dir,
         } => {
+            let mut exclude_schemes = Vec::with_capacity(excludes.len());
+            for raw in &excludes {
+                let sch = F2Scheme4x4::load_auto(Path::new(raw))
+                    .with_context(|| format!("failed to load exclude scheme {raw}"))?;
+                exclude_schemes.push(sch);
+            }
+            let src = format!("{} file(s)", inputs.len());
             let mut sink = open_sink(
                 cli.no_telemetry,
                 cli.visualis_spool.as_deref(),
@@ -2325,11 +2342,11 @@ fn main() -> Result<()> {
                 |eid| {
                     subcommand_definition(
                         eid,
-                        &format!("catalog-scan F2 · {}", input.display()),
+                        &format!("catalog-scan F2 · {src}"),
                         "catalog-scan",
                         "Max sum(deps3)",
                         "Verified",
-                        &input.display().to_string(),
+                        &src,
                     )
                 },
             )?;
@@ -2343,7 +2360,7 @@ fn main() -> Result<()> {
                 out_dir: out_dir.clone(),
                 compute_rref_bp_all: rref_bp_all,
             };
-            let sum = match scan_catalog_npy(&input, &cfg) {
+            let sum = match scan_catalog_files(&inputs, only_rank, &exclude_schemes, &cfg) {
                 Ok(v) => v,
                 Err(e) => {
                     sink.finish("failed");
