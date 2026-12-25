@@ -311,8 +311,9 @@ impl SatBackend for NodusPortfolioBackend {
         match self.solver.solve(budget) {
             nodus::SolveStatus::Sat => {
                 let mut model = vec![false; self.n_vars + 1];
-                for (v, slot) in model.iter_mut().enumerate().skip(1) {
-                    *slot = self.solver.value(nodus::Lit::pos((v - 1) as u32)).unwrap_or(false);
+                if let Some(m) = self.solver.model() {
+                    let take = m.len().min(self.n_vars);
+                    model[1..=take].copy_from_slice(&m[..take]);
                 }
                 SatResult::Sat(model)
             }
@@ -3464,5 +3465,28 @@ mod tests {
         let fg = decode_window_model(&enc, &win_sat, &[], &model).unwrap();
         let circ = build_f2_circuit_from_gates(fg, &targets, n_in).unwrap();
         verify_slp_text(&circ.to_slp_string(), &SmsMatrix::from_f2_rows(n_in, &targets), RingKind::F2).unwrap();
+
+        // Timeout equivalence on PHP(11, 10) with an 80 ms budget.
+        let feed_php = |b: &mut dyn SatBackend, pigeons: usize, holes: usize| {
+            let vars: Vec<Vec<i32>> = (0..pigeons)
+                .map(|_| (0..holes).map(|_| b.new_var()).collect())
+                .collect();
+            for row in &vars {
+                b.add_clause(row);
+            }
+            for j in 0..holes {
+                for i1 in 0..pigeons {
+                    for i2 in (i1 + 1)..pigeons {
+                        b.add_clause(&[-vars[i1][j], -vars[i2][j]]);
+                    }
+                }
+            }
+        };
+        let mut t1 = NodusBackend::new(79);
+        feed_php(&mut t1, 11, 10);
+        let mut t2 = NodusPortfolioBackend::new(79, 2);
+        feed_php(&mut t2, 11, 10);
+        assert_eq!(t1.solve(80), SatResult::Timeout);
+        assert_eq!(t2.solve(80), SatResult::Timeout);
     }
 }
