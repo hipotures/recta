@@ -406,7 +406,22 @@ pub fn kick_scheme_multi_plus(
             continue;
         }
         let y = partner_buf[(rng.next_u64() as usize) % partner_buf.len()];
+        let prev_x = terms[x];
+        let prev_y = terms[y];
         apply_flip(&mut terms, x, y, d, (rng.next_u64() & 1) != 0);
+        // Reject flips that zero out a factor so exported `.scheme.txt` starts stay strictly valid
+        // for external GPU/CPU walkers (e.g. `fmm gpu`).
+        if terms[x].0 == 0
+            || terms[x].1 == 0
+            || terms[x].2 == 0
+            || terms[y].0 == 0
+            || terms[y].1 == 0
+            || terms[y].2 == 0
+        {
+            terms[x] = prev_x;
+            terms[y] = prev_y;
+            continue;
+        }
         applied += 1;
     }
     F2Scheme4x4 { terms }
