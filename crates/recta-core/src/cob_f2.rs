@@ -1142,8 +1142,20 @@ pub fn run_cob_f2(
     let mut bases_evaluated = 0usize;
     let mut chunk_idx = 0u64;
     let mut interrupted = false;
+    let uniq_nz_u16 = |rows: &[u16]| -> usize {
+        let mut s = std::collections::HashSet::with_capacity(rows.len());
+        for &r in rows {
+            if r != 0 {
+                s.insert(r);
+            }
+        }
+        s.len()
+    };
     let floor_leg = rank - d;
-    let floor_core = 4 * floor_leg;
+    let stop_floor_l = uniq_nz_u16(&lf16).saturating_sub(d);
+    let stop_floor_r = uniq_nz_u16(&rf16).saturating_sub(d);
+    let stop_floor_p = uniq_nz_u16(&ptf16).saturating_sub(d);
+    let stop_floor_core = stop_floor_l + stop_floor_r + stop_floor_p + floor_leg;
 
     let mut last_s: Option<(usize, usize, usize, usize, usize, usize, u64, u64, f64)> = None;
 
@@ -1153,17 +1165,17 @@ pub fn run_cob_f2(
         let mut best_p: Option<SqLegBest> = None;
         loop {
             let cs = cfg.seed.wrapping_add(chunk_idx.wrapping_mul(0x517C_C1B7_2722_0A95));
-            let (cl, el) = if best_l.as_ref().is_some_and(|b| b.gates == floor_leg) {
+            let (cl, el) = if best_l.as_ref().is_some_and(|b| b.gates <= stop_floor_l) {
                 (None, 0)
             } else {
                 search_sq_chunk(&lf16, sq_dim, batch_size, cfg.swaps, cfg.threads, cs, best_l.as_ref().map_or(usize::MAX, |b| b.gates), cfg.pin)
             };
-            let (cr, er) = if best_r.as_ref().is_some_and(|b| b.gates == floor_leg) {
+            let (cr, er) = if best_r.as_ref().is_some_and(|b| b.gates <= stop_floor_r) {
                 (None, 0)
             } else {
                 search_sq_chunk(&rf16, sq_dim, batch_size, cfg.swaps, cfg.threads, cs ^ 0x1111, best_r.as_ref().map_or(usize::MAX, |b| b.gates), cfg.pin)
             };
-            let (cp, ep) = if best_p.as_ref().is_some_and(|b| b.gates == floor_leg) {
+            let (cp, ep) = if best_p.as_ref().is_some_and(|b| b.gates <= stop_floor_p) {
                 (None, 0)
             } else {
                 search_sq_chunk(&ptf16, sq_dim, batch_size, cfg.swaps, cfg.threads, cs ^ 0x2222, best_p.as_ref().map_or(usize::MAX, |b| b.gates), cfg.pin)
@@ -1239,17 +1251,17 @@ pub fn run_cob_f2(
         let mut best_p: Option<RectLegBest> = None;
         loop {
             let cs = cfg.seed.wrapping_add(chunk_idx.wrapping_mul(0x517C_C1B7_2722_0A95));
-            let (cl, el) = if best_l.as_ref().is_some_and(|b| b.gates == floor_leg) {
+            let (cl, el) = if best_l.as_ref().is_some_and(|b| b.gates <= stop_floor_l) {
                 (None, 0)
             } else {
                 search_rect_chunk(&lf16, d, batch_size, cfg.swaps, cfg.threads, cs, best_l.as_ref().map_or(usize::MAX, |b| b.gates), cfg.pin)
             };
-            let (cr, er) = if best_r.as_ref().is_some_and(|b| b.gates == floor_leg) {
+            let (cr, er) = if best_r.as_ref().is_some_and(|b| b.gates <= stop_floor_r) {
                 (None, 0)
             } else {
                 search_rect_chunk(&rf16, d, batch_size, cfg.swaps, cfg.threads, cs ^ 0x1111, best_r.as_ref().map_or(usize::MAX, |b| b.gates), cfg.pin)
             };
-            let (cp, ep) = if best_p.as_ref().is_some_and(|b| b.gates == floor_leg) {
+            let (cp, ep) = if best_p.as_ref().is_some_and(|b| b.gates <= stop_floor_p) {
                 (None, 0)
             } else {
                 search_rect_chunk(&ptf16, d, batch_size, cfg.swaps, cfg.threads, cs ^ 0x2222, best_p.as_ref().map_or(usize::MAX, |b| b.gates), cfg.pin)
@@ -1311,7 +1323,7 @@ pub fn run_cob_f2(
                 interrupted = true;
                 break;
             }
-            if last_s.is_some_and(|s| s.0 + s.1 + s.2 == floor_core) {
+            if last_s.is_some_and(|s| s.0 + s.1 + s.2 <= stop_floor_core) {
                 break;
             }
             if let Some(dl) = deadline {
@@ -1443,6 +1455,16 @@ fn run_cob_f2_single_leg(
     let d = cfg.d;
     let top_k = cfg.top_k.max(1);
     let floor_leg = rank - d;
+    let uniq_nz = {
+        let mut s = std::collections::HashSet::with_capacity(target_u16.len());
+        for &r in target_u16 {
+            if r != 0 {
+                s.insert(r);
+            }
+        }
+        s.len()
+    };
+    let stop_floor_leg = uniq_nz.saturating_sub(d) + if is_p { floor_leg } else { 0 };
     let start = Instant::now();
     let use_budget = cfg.time_budget_s > 0.0;
     let deadline = use_budget.then(|| start + Duration::from_secs_f64(cfg.time_budget_s));
@@ -1580,7 +1602,7 @@ fn run_cob_f2_single_leg(
             interrupted = true;
             break;
         }
-        if pool.len() >= top_k && pool.last().is_some_and(|e| e.alt_ops == floor_leg) {
+        if pool.len() >= top_k && pool.last().is_some_and(|e| e.alt_ops <= stop_floor_leg) {
             break;
         }
         if let Some(dl) = deadline {

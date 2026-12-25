@@ -566,6 +566,21 @@ pub fn scan_f2_scheme_txt_dirs(
     top_k: usize,
     out_dir: Option<&Path>,
 ) -> Result<ScanF2DirSummary> {
+    scan_f2_scheme_txt_dirs_opts(dirs, m, k, n, max_rank, top_k, out_dir, false)
+}
+
+/// Same as [`scan_f2_scheme_txt_dirs`], optionally swapping `L <-> P^T` (when `k == n`)
+/// so the leg with more duplicate rows sits on `P` (minimizing `floor_core`).
+pub fn scan_f2_scheme_txt_dirs_opts(
+    dirs: &[PathBuf],
+    m: usize,
+    k: usize,
+    n: usize,
+    max_rank: Option<usize>,
+    top_k: usize,
+    out_dir: Option<&Path>,
+    orient_max_p: bool,
+) -> Result<ScanF2DirSummary> {
     let mut files = Vec::new();
     for d in dirs {
         collect_scheme_txt_files(d, &mut files)?;
@@ -609,9 +624,40 @@ pub fn scan_f2_scheme_txt_dirs(
         }
         unique_schemes += 1;
 
-        let (pl, dl) = f2_vec_invariants(&lf);
-        let (pr, dr) = f2_vec_invariants(&rf);
-        let (pp, dp) = f2_vec_invariants(&pf);
+        let (mut lf, mut rf, mut pf) = (lf, rf, pf);
+        let (mut pl, mut dl) = f2_vec_invariants(&lf);
+        let (mut pr, mut dr) = f2_vec_invariants(&rf);
+        let (mut pp, mut dp) = f2_vec_invariants(&pf);
+        if orient_max_p && k == n && pl > pp {
+            // Valid `<m,k,n>` symmetry when `k == n`: `(L, R, P^T) -> (P^T, R_mat^T, L)`.
+            let mut rf_t = vec![0u64; rf.len()];
+            for (t, &rv) in rf.iter().enumerate() {
+                let mut tr = 0u64;
+                for j in 0..k {
+                    for l in 0..n {
+                        if (rv >> (j * n + l)) & 1 != 0 {
+                            tr |= 1u64 << (l * k + j);
+                        }
+                    }
+                }
+                rf_t[t] = tr;
+            }
+            let mn = m * n;
+            let mut p_rows_new = vec![0u64; mn];
+            for (t, &lv) in lf.iter().enumerate() {
+                let mut mask = lv;
+                while mask != 0 {
+                    let c = mask.trailing_zeros() as usize;
+                    mask &= mask - 1;
+                    p_rows_new[c] |= 1u64 << t;
+                }
+            }
+            verify_brent_f2(&pf, &rf_t, &p_rows_new, m, k, n)?;
+            std::mem::swap(&mut lf, &mut pf);
+            rf = rf_t;
+            std::mem::swap(&mut pl, &mut pp);
+            std::mem::swap(&mut dl, &mut dp);
+        }
         let pairs = [pl, pr, pp];
         let deps3 = [dl, dr, dp];
         let nnz = lf.iter().map(|x| x.count_ones() as usize).sum::<usize>()

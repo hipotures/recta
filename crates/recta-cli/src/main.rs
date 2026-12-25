@@ -19,7 +19,7 @@ use recta_core::cob_f2::{
     run_cob_iso_f2, verify_cob_factorization_f2,
 };
 use recta_core::cob_q::{CobQConfig, run_cob_exact_zt, run_cob_q};
-use recta_core::import_json::{import_json_path, scan_f2_scheme_txt_dirs};
+use recta_core::import_json::{import_json_path, scan_f2_scheme_txt_dirs_opts};
 use recta_core::format::{
     SmsMatrix, verify_brent_f2, verify_brent_fp, verify_brent_q, verify_slp_text,
     verify_slp_text_opts, write_atomic_text,
@@ -709,6 +709,10 @@ enum Command {
         /// Optional output directory for exported `orbXXX_{L,R,P}.sms` triples.
         #[arg(long)]
         out_dir: Option<PathBuf>,
+
+        /// When `k == n`, swap `L <-> P^T` so the leg with more duplicate rows sits on `P` (minimizes `floor_core`).
+        #[arg(long)]
+        orient_max_p: bool,
     },
 
     /// Exact SSA sign-transfer / unary-negation absorption pass on a 6-file `Q`/`Z` CoB bundle.
@@ -2632,9 +2636,10 @@ fn main() -> Result<()> {
             max_rank,
             top_k,
             out_dir,
+            orient_max_p,
         } => {
             let (m, k, n) = parse_dims_triple(&dims)?;
-            let sum = scan_f2_scheme_txt_dirs(&dir, m, k, n, max_rank, top_k, out_dir.as_deref())?;
+            let sum = scan_f2_scheme_txt_dirs_opts(&dir, m, k, n, max_rank, top_k, out_dir.as_deref(), orient_max_p)?;
             println!(
                 "SCAN-F2-DIR <{m},{k},{n}> files={} verified={} invalid={} unique_schemes={} unique_orbits={} min_rank={}",
                 sum.files_seen,
