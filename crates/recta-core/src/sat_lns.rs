@@ -1619,6 +1619,7 @@ fn solve_three_helper_u16(
 }
 
 mod frontier;
+mod projection;
 use frontier::Frontier;
 pub use frontier::FrontierStats;
 
@@ -1626,13 +1627,17 @@ pub use frontier::FrontierStats;
 /// Its value completely determines the suffix problem, regardless of which
 /// pair produced it. Peel all newly available targets before solving h3.
 fn solve_four_helper_u16(frontier: &mut Frontier, pool: &[u16], targets: &[u16]) -> Option<Vec<(usize, usize)>> {
+    branch_helper(frontier, pool, targets, false)
+}
+
+fn branch_helper(frontier: &mut Frontier, pool: &[u16], targets: &[u16], five: bool) -> Option<Vec<(usize, usize)>> {
     let (present, _, mut first) = build_p2_bitsets_u16(pool);
     first.sort_by_key(|&h| !targets.iter().any(|&t| present.get(t ^ h)));
     for h in first {
         let (next, rest, peeled) = peel_after_u16(pool, targets, &[h]);
         let suffix = if rest.is_empty() {
             Vec::new()
-        } else if let Some(gates) = frontier.suffix(&next, &rest) {
+        } else if let Some(gates) = frontier.cached(&next, &rest, five) {
             gates
         } else {
             continue;
@@ -1896,13 +1901,13 @@ fn pre_reduce_with_cap(
         if frontier.rejects(&cur_pool, &cur_targets, n_in, rem_k) {
             return PreReduceResult::FastUnsat { peeled_gates: base_peeled };
         }
-        if helpers == 4 && n_in <= 16 && cur_pool.len() <= 56 && cur_targets.len() <= 16
+        if (4..=5).contains(&helpers) && n_in <= 16 && cur_pool.len() <= 56 && cur_targets.len() <= 47
             && cur_pool.iter().chain(&cur_targets).all(|&x| x != 0 && x <= u16::MAX as u64)
         {
             let pool: Vec<_> = cur_pool.iter().map(|&x| x as u16).collect();
             let targets: Vec<_> = cur_targets.iter().map(|&x| x as u16).collect();
-            if let Some(suffix) = solve_four_helper_u16(frontier, &pool, &targets) {
-                frontier.stats.h4_sat += 1;
+            if let Some(suffix) = branch_helper(frontier, &pool, &targets, helpers == 5) {
+                if helpers == 5 { frontier.stats.h5_sat += 1; } else { frontier.stats.h4_sat += 1; }
                 let mut full_gates = kept_remapped(&old_to_pool);
                 full_gates.extend(peeled);
                 full_gates.extend(suffix);
@@ -1911,7 +1916,7 @@ fn pre_reduce_with_cap(
                     peeled_gates: base_peeled + targets.len(),
                 };
             }
-            frontier.stats.h4_unsat += 1;
+            if helpers == 5 { frontier.stats.h5_unsat += 1; } else { frontier.stats.h4_unsat += 1; }
             return PreReduceResult::FastUnsat { peeled_gates: base_peeled };
         }
     }
@@ -4475,7 +4480,7 @@ mod tests {
                     targets.push(v);
                 }
             }
-            for h in 0..=4 {
+            for h in 0..=5 {
                 let q = targets.len() + h;
                 let win = Window { kept_mask: vec![], kept_old_ids: vec![], q_rem: q, t_rem: targets.len() };
                 let expected = cost[mask] <= q;

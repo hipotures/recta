@@ -6,6 +6,11 @@ pub struct FrontierStats {
     pub dual_nodes: usize,
     pub dual_rejects: usize,
     pub extended_rejects: usize,
+    pub rank_rejects: usize,
+    pub h4_hits: usize,
+    pub h4_solves: usize,
+    pub h5_sat: usize,
+    pub h5_unsat: usize,
     pub suffix_hits: usize,
     pub suffix_solves: usize,
     pub h4_sat: usize,
@@ -19,6 +24,11 @@ impl FrontierStats {
         self.dual_nodes += other.dual_nodes;
         self.dual_rejects += other.dual_rejects;
         self.extended_rejects += other.extended_rejects;
+        self.rank_rejects += other.rank_rejects;
+        self.h4_hits += other.h4_hits;
+        self.h4_solves += other.h4_solves;
+        self.h5_sat += other.h5_sat;
+        self.h5_unsat += other.h5_unsat;
         self.suffix_hits += other.suffix_hits;
         self.suffix_solves += other.suffix_solves;
         self.h4_sat += other.h4_sat;
@@ -33,6 +43,8 @@ type Gates = Vec<(usize, usize)>;
 #[derive(Default)]
 pub(super) struct Frontier {
     pub stats: FrontierStats,
+    projection: super::projection::Projection,
+    four: HashMap<(Vec<u16>, Vec<u16>), Option<Gates>>,
     cache: HashMap<(Vec<u16>, Vec<u16>), Option<Gates>>,
 }
 
@@ -41,7 +53,7 @@ impl Frontier {
     // The full transformed vectors, never the signatures, determine equality.
     // A coordinate permutation commutes with XOR. Only the original input
     // references need remapping, since gate order is unchanged.
-    pub fn suffix(&mut self, pool: &[u16], targets: &[u16]) -> Option<Gates> {
+    pub fn cached(&mut self, pool: &[u16], targets: &[u16], four: bool) -> Option<Gates> {
         let mut rows: Vec<_> = pool
             .iter()
             .copied()
@@ -73,21 +85,43 @@ impl Frontier {
         let sorted: Vec<_> = pairs.iter().map(|x| x.0).collect();
         goals.iter_mut().for_each(|v| *v = permute(*v));
         goals.sort_unstable();
-        if self.cache.len() >= 16384 {
-            self.cache.clear();
-        }
         let key = (sorted, goals);
-        let answer = match self.cache.entry(key) {
-            std::collections::hash_map::Entry::Occupied(e) => {
+        let cache = if four {
+            &mut self.four
+        } else {
+            &mut self.cache
+        };
+        if cache.len() >= if four { 4096 } else { 131072 } {
+            cache.clear();
+        }
+        let answer = if let Some(value) = cache.get(&key) {
+            if four {
+                self.stats.h4_hits += 1;
+            } else {
                 self.stats.suffix_hits += 1;
-                e.into_mut()
             }
-            std::collections::hash_map::Entry::Vacant(e) => {
+            value.clone()
+        } else {
+            let (p, t) = &key;
+            let result = if four {
+                self.stats.h4_solves += 1;
+                super::solve_four_helper_u16(self, p, t)
+            } else {
                 self.stats.suffix_solves += 1;
-                let (p, t) = e.key();
-                let result = solve_three_helper_u16(p, t).map(|x| x.0);
-                e.insert(result)
-            }
+                if self.projection.rejects(p, t) {
+                    self.stats.rank_rejects += 1;
+                    None
+                } else {
+                    solve_three_helper_u16(p, t).map(|x| x.0)
+                }
+            };
+            (if four {
+                &mut self.four
+            } else {
+                &mut self.cache
+            })
+            .insert(key, result.clone());
+            result
         };
         let idx = |i: usize| pairs.get(i).map_or(i, |x| x.1);
         Some(
@@ -219,13 +253,52 @@ mod tests {
     }
 
     #[test]
+    fn tight_h5_dependent_pool_and_cached_witness() {
+        let mut f = Frontier::default();
+        for n in 9..=16 {
+            let mut p: Vec<u16> = (0..n).map(|i| 1 << i).collect();
+            p.push(3);
+            // Eight bits need seven pool leaves. Nine need eight.
+            let w = Window {
+                kept_mask: vec![1],
+                kept_old_ids: vec![0],
+                q_rem: 6,
+                t_rem: 1,
+            };
+            let vals = eval_dag_f2(&[(0, 1)], n);
+            assert!(matches!(
+                pre_reduce_window_f2(&w, &[(0, 1)], &vals, n, &[511]),
+                PreReduceResult::FastUnsat { .. }
+            ));
+            let PreReduceResult::FastSat { full_gates, .. } =
+                pre_reduce_window_f2(&w, &[(0, 1)], &vals, n, &[255])
+            else {
+                panic!("missed h5")
+            };
+            assert_eq!(full_gates.len(), 7);
+            assert!(eval_dag_f2(&full_gates, n).contains(&255));
+            p.push(12);
+            for _ in 0..p.len() {
+                p.rotate_left(1);
+                let mut v = p.clone();
+                for (i, j) in f.cached(&p, &[255], true).unwrap() {
+                    v.push(v[i] ^ v[j]);
+                }
+                assert!(v.contains(&255));
+            }
+        }
+        assert_eq!(f.stats.h4_solves, 8);
+        assert_eq!(f.stats.h4_hits, 108);
+    }
+
+    #[test]
     fn cached_suffix_rebinds_wires() {
         let mut f = Frontier::default();
         let mut p = vec![1, 2, 4, 8, 16, 32, 64, 3];
         for _ in 0..p.len() {
             p.rotate_left(1);
             let mut have = p.clone();
-            for (i, j) in f.suffix(&p, &[63]).unwrap() {
+            for (i, j) in f.cached(&p, &[63], false).unwrap() {
                 have.push(have[i] ^ have[j]);
             }
             assert!(have.contains(&63));
