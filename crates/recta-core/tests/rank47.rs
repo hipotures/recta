@@ -831,3 +831,45 @@ fn catalog_square_costs() {
 
 #[path = "../examples/support/walk.rs"]
 mod walk;
+
+#[test]
+fn shell_five_by_layer_convolution() {
+    let mut layers = [0usize; 6];
+    for (_, _, d) in gl::frames() {
+        if d <= 5 {
+            layers[d] += 1;
+        }
+    }
+    let mut pairs = 0;
+    let mut triples = 0;
+    for i in 0..=5 {
+        for j in 0..=5 - i {
+            let k = 5 - i - j;
+            triples += layers[i] * layers[j] * layers[k];
+            if layers[k] > 0 {
+                pairs += layers[i] * layers[j];
+            }
+        }
+    }
+    assert_eq!((triples, 3 * pairs), (590424, 249399));
+}
+
+#[test]
+fn transported_frame_reconstructs_all_targets() {
+    use recta_core::basis_exchange::exchange_binary_frame;
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../results/round6/AT47");
+    let b = verify_bundle(&root, F2, Some((4, 4, 4))).unwrap();
+    let fs = gl::frames();
+    for i in 0..3 {
+        let (t, mut signals, boundary) = gl::stages(&b, i);
+        signals.extend(boundary);
+        let u = gl::units(fs[1].0, fs[0].1);
+        let gates =
+            exchange_binary_frame(&u, signals[..16].try_into().unwrap(), &t, &signals).unwrap();
+        let mut wires = u.to_vec();
+        for (x, y) in gates {
+            wires.push(wires[x] ^ wires[y]);
+        }
+        assert!(t.iter().all(|v| wires.contains(v)));
+    }
+}

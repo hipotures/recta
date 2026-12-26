@@ -1,0 +1,6 @@
+results/4x4x4_47_f2_157_166 core=[40, 47, 70] basis=[4, 1, 4] total=166 Brent=4096/4096 negations=0 frames=[0, 0, 0, 0, 0, 8192] cached=8959 hits=15617 open=5
+seed=0 initial={165: 5}
+seed=0 h<=1 exact=false direct=0 cached=0 queries=0 excluded=0 capped=0 open=5
+seed=0 h<=2 exact=false direct=4 cached=1 queries=4 excluded=4 capped=0 open=0
+seed=0 remaining=[0, 0, 0, 0, 0, 0] lower={} best_attempt=None
+{"cached":8959,"cap":2500000,"distance":5,"first":0,"frames":8192,"hits":15617,"initial_open":5,"input":"results/4x4x4_47_f2_157_166","next":8192,"remaining":0,"shell":590424,"shell_hits":1521873,"shell_pairs":249399}

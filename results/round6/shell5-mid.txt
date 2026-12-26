@@ -1,0 +1,9 @@
+results/4x4x4_47_f2_157_166 core=[40, 47, 70] basis=[4, 1, 4] total=166 Brent=4096/4096 negations=0 frames=[0, 0, 0, 0, 0, 16384] cached=13907 hits=35245 open=684
+seed=0 initial={160: 4, 161: 10, 162: 26, 163: 90, 164: 213, 165: 341}
+seed=0 h<=1 exact=false direct=1 cached=21 queries=5 excluded=5 capped=0 open=662
+seed=0 h<=2 exact=false direct=31 cached=249 queries=97 excluded=94 capped=0 open=382
+seed=0 h<=3 exact=false direct=66 cached=255 queries=119 excluded=118 capped=0 open=61
+seed=0 h<=4 exact=false direct=23 cached=32 queries=37 excluded=35 capped=0 open=6
+seed=0 h<=5 exact=false direct=6 cached=0 queries=7 excluded=6 capped=0 open=0
+seed=0 remaining=[0, 0, 0, 0, 0, 0] lower={} best_attempt=None
+{"cached":13907,"cap":2500000,"distance":5,"first":245760,"frames":16384,"hits":35245,"initial_open":684,"input":"results/4x4x4_47_f2_157_166","next":262144,"remaining":0,"shell":590424,"shell_hits":1521873,"shell_pairs":249399}

@@ -1,5 +1,7 @@
 //! Cache whole-leg lower bounds across coupled transvection paths.
 //! Run gl_bounds --catalog DEPTH NODES INPUT... for bounded catalog synthesis.
+//! Use --shell5 FIRST COUNT NODES INPUT for a zero-based slice of distance
+//! five only. The last line is a JSON summary with the next offset.
 //! Run gl_bounds INPUT DEPTH on either verified rank-47 total-166 seed.
 //! Use gl_bounds --round5 DEPTH INPUT... for the sorted frontier replay.
 //! Open triples are inconclusive. The output transposition adds 31 XORs.
@@ -250,7 +252,7 @@ fn ids([i, j, k]: [usize; 3], n: usize) -> [usize; 3] {
     [i * n + j, (n + j) * n + k, (2 * n + k) * n + i]
 }
 
-fn sweep(seeds: &mut [Seed], depth: usize, cap: Option<usize>) {
+fn sweep(seeds: &mut [Seed], depth: usize, cap: Option<usize>) -> usize {
     use project::{Outcome, project};
     let fs: Vec<_> = frames().into_iter().take_while(|x| x.2 <= depth).collect();
     let n = fs.len();
@@ -401,6 +403,7 @@ fn sweep(seeds: &mut [Seed], depth: usize, cap: Option<usize>) {
         }
     }
     if cap.is_some() {
+        let mut remaining = 0;
         for (index, s) in seeds.iter().enumerate() {
             let mut by = vec![0; depth + 1];
             let mut best = None;
@@ -417,6 +420,7 @@ fn sweep(seeds: &mut [Seed], depth: usize, cap: Option<usize>) {
                     continue;
                 }
                 *bounds.entry(lb).or_insert(0) += 1;
+                remaining += 1;
                 by[f.iter().map(|&j| fs[j].2).sum::<usize>()] += 1;
                 if best.is_none_or(|x| (ub, f) < x) {
                     best = Some((ub, f));
@@ -424,21 +428,39 @@ fn sweep(seeds: &mut [Seed], depth: usize, cap: Option<usize>) {
             }
             println!("seed={index} remaining={by:?} lower={bounds:?} best_attempt={best:?}");
         }
-        return;
+        return remaining;
     }
+    let remaining = todo.len();
     for (q, _, index, f) in todo {
         let s = &seeds[index];
         let by = ids(f, n).map(|id| (s.data[id].base, s.data[id].cost, s.upper[id].min(99)));
         println!("seed={index} remaining {f:?} initial={q} legs={by:?}");
     }
+    remaining
 }
 
 fn main() {
     let args: Vec<_> = std::env::args().skip(1).collect();
-    if args.first().is_some_and(|x| x == "--catalog") {
+    if args.first().is_some_and(|x| x == "--shell5") {
+        assert_eq!(args.len(), 5, "expected --shell5 FIRST COUNT NODES INPUT");
+        let [first, count, cap] = std::array::from_fn(|i| args[i + 1].parse::<usize>().unwrap());
+        assert!(count > 0 && cap > 0);
+        let mut summary = serde_json::Value::Null;
+        let seed = catalog(
+            &args[4],
+            5,
+            Some((first..first.saturating_add(count), &mut summary)),
+        );
+        let left = sweep(&mut [seed], 5, Some(cap));
+        summary["remaining"] = left.into();
+        summary["cap"] = cap.into();
+        println!("{summary}");
+    } else if args.first().is_some_and(|x| x == "--catalog") {
+        assert!(args.len() >= 4, "expected --catalog DEPTH NODES INPUT...");
         let depth = args[1].parse().unwrap();
         let cap = args[2].parse().unwrap();
-        let mut seeds: Vec<_> = args[3..].iter().map(|p| catalog(p, depth)).collect();
+        assert!(depth <= 4 && cap > 0);
+        let mut seeds: Vec<_> = args[3..].iter().map(|p| catalog(p, depth, None)).collect();
         sweep(&mut seeds, depth, Some(cap));
     } else if args.first().is_some_and(|x| x == "--round5") {
         assert!(args.len() >= 3, "expected --round5 DEPTH INPUT...");
@@ -453,7 +475,11 @@ fn main() {
 
 // Construct each required leg once. At depth five visit only the selected
 // interval of the outer shell in lexicographic frame order.
-fn catalog(path: &str, depth: usize) -> Seed {
+fn catalog(
+    path: &str,
+    depth: usize,
+    slice: Option<(std::ops::Range<usize>, &mut serde_json::Value)>,
+) -> Seed {
     let b = verify_bundle(Path::new(path), F2, Some((4, 4, 4))).unwrap();
     assert_eq!(
         (b.rank, b.d, b.core_stats.unary_neg + b.cob_stats.unary_neg),
@@ -470,6 +496,8 @@ fn catalog(path: &str, depth: usize) -> Seed {
     let mut by = vec![0; depth + 1];
     let mut cached = 0;
     let mut open = vec![];
+    let mut shell = 0;
+    let mut used = vec![false; data.len()];
     for (i, &(_, _, d)) in fs.iter().enumerate() {
         for (j, &(_, _, e)) in fs.iter().enumerate() {
             if d + e > depth {
@@ -479,6 +507,18 @@ fn catalog(path: &str, depth: usize) -> Seed {
                 let dist = d + e + f;
                 if dist > depth {
                     break;
+                }
+                if let Some((range, _)) = &slice {
+                    if dist != depth {
+                        continue;
+                    }
+                    for id in ids([i, j, k], n) {
+                        used[id] = true;
+                    }
+                    shell += 1;
+                    if !range.contains(&(shell - 1)) {
+                        continue;
+                    }
                 }
                 by[dist] += 1;
                 let mut sum = 31;
@@ -498,6 +538,13 @@ fn catalog(path: &str, depth: usize) -> Seed {
     }
     let upper = vec![usize::MAX; data.len()];
     let hits = 3 * by.iter().sum::<usize>() - cached;
+    if let Some((range, out)) = slice {
+        assert!(range.start < shell, "offset past shell of {shell} frames");
+        let pairs = used.iter().filter(|&&b| b).count();
+        *out = serde_json::json!({"input":path,"distance":depth,"first":range.start,"next":range.end.min(shell),
+            "frames":by[depth],"cached":cached,"hits":hits,"initial_open":open.len(),"shell":shell,
+            "shell_pairs":pairs,"shell_hits":3*shell-pairs});
+    }
     println!(
         "{path} core={:?} basis={:?} total={} Brent=4096/4096 negations=0 frames={by:?} cached={cached} hits={hits} open={}",
         b.core_split,
