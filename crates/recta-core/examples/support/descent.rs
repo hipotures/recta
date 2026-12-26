@@ -163,12 +163,36 @@ struct Counts {
 }
 
 pub(crate) fn run(args: Vec<String>) {
+    execute(args, false)
+}
+#[path = "mix.rs"]
+mod mix;
+pub(crate) fn mix(args: Vec<String>) {
+    execute(args, true)
+}
+fn execute(args: Vec<String>, mixing: bool) {
+    let mut args = args;
+    let mut states = Vec::new();
+    if mixing && args.first().is_some_and(|x| x == "path") {
+        let root = args.remove(1);
+        for name in ["nearest.json", "AlphaTensor.json"] {
+            let text = std::fs::read_to_string(Path::new(&root).join(name)).unwrap();
+            let path = super::super::escape::path_states(&text);
+            states.extend(path.into_iter().filter(|v| (50..=55).contains(&v.len())));
+        }
+        assert!(!states.is_empty());
+    }
     assert_eq!(
         args.len(),
         6,
-        "--descend school|blocks|7x8|8x7 SEED FIRST TRIALS STEPS PATIENCE"
+        "expected START SEED FIRST TRIALS STEPS PATIENCE"
     );
     let start = match args[0].as_str() {
+        "plain" | "guided" | "twist" | "partial" | "elite" | "hybrid" if mixing => {
+            product(true, false)
+        }
+        "path" if mixing => states[0].clone(),
+        _ if mixing => panic!("expected plain, guided, twist, partial, elite, hybrid or path"),
         "school" | "blocks" => product(true, true),
         "7x8" => product(false, true),
         "8x7" => product(true, false),
@@ -180,8 +204,13 @@ pub(crate) fn run(args: Vec<String>) {
     assert!(steps > 0 && patience > 0 && trials > 0);
     let mut index = Index::new();
     let mut stats = Counts::default();
+    let mut metrics = mix::Metrics::default();
+    let mut inputs = BTreeMap::<usize, usize>::new();
     let mut depths = BTreeMap::<usize, usize>::new();
-    let mut reps = catalog(&Path::new(env!("CARGO_MANIFEST_DIR")).join("../../results"));
+    let root = std::env::var_os("RECTA_RESULTS")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("../../results"));
+    let mut reps = catalog(&root);
     reps.remove(1); // 166b belongs to C3.
     let g = group();
     let mut seen = BTreeMap::new();
@@ -193,7 +222,12 @@ pub(crate) fn run(args: Vec<String>) {
         }
         let mut rng =
             Rng((seed as u64).wrapping_add((trial as u64).wrapping_mul(0xd1342543de82ef95)));
-        let mut v = start.clone();
+        let mut v = if states.is_empty() {
+            start.clone()
+        } else {
+            states[rng.pick(states.len())].clone()
+        };
+        *inputs.entry(v.len()).or_default() += 1;
         let mut left = steps;
         if args[0] == "blocks" {
             // In school order each contiguous octet is an embedded 2x2 product.
@@ -209,7 +243,18 @@ pub(crate) fn run(args: Vec<String>) {
                 v.extend(part);
             }
         }
-        let min = index.trial(&mut v, &mut rng, left, patience, &mut stats);
+        let min = if mixing {
+            metrics.search(
+                &args[0],
+                &mut index,
+                &mut v,
+                &mut rng,
+                (left, patience),
+                &mut stats,
+            )
+        } else {
+            index.trial(&mut v, &mut rng, left, patience, &mut stats)
+        };
         *depths.entry(min).or_default() += 1;
         verify(&v);
         if min <= 47 {
@@ -244,9 +289,12 @@ pub(crate) fn run(args: Vec<String>) {
         }
         next = trial + 1;
     }
+    if mixing {
+        metrics.report(&args[0], &g);
+    }
     println!(
         "{}",
-        json!({"start":args[0],"rank":start.len(),"seed":seed,"first":first,"next":next,
+        json!({"start":args[0],"rank":if states.is_empty(){json!(start.len())}else{json!(inputs)},"seed":seed,"first":first,"next":next,
         "trials":next-first,"steps":steps,"patience":patience,"flips":stats.flips,"reductions":stats.reductions,
         "lifts":stats.lifts,"stalls":stats.stalls,"minima":depths,"hits47":hits.iter().sum::<usize>(),
         "by_class":hits,"distinct47":seen.len(),"new_classes":reps.len()-5})
@@ -261,6 +309,9 @@ mod tests {
     use super::*;
     #[test]
     fn descent_replay() {
+        mix(["elite", "801", "0", "2", "5000", "64"]
+            .map(String::from)
+            .to_vec());
         run(["blocks", "707", "0", "2", "20000", "128"]
             .map(String::from)
             .to_vec());

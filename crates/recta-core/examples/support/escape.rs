@@ -17,6 +17,12 @@ pub(super) fn read(path: &Path) -> Scheme {
             .collect();
     }
     let text = std::fs::read_to_string(path).unwrap();
+    if path.extension().is_some_and(|ext| ext == "json") {
+        return path_states(&text).pop().unwrap();
+    }
+    if path.extension().is_some_and(|ext| ext == "exp") {
+        return expressions(&text);
+    }
     assert!(text.lines().any(|l| l == "shape=4x4x4"));
     text.lines()
         .filter_map(|line| {
@@ -322,4 +328,80 @@ pub(super) fn hop(
         ends.contains(&original)
     );
     (nodes, queue.len(), ends.len(), ends.contains(&original))
+}
+
+// Kauers and Moosbauer .exp files list cyclic matrix coordinates with
+// one product per line. Parse the small grammar directly over F2.
+fn expressions(text: &str) -> Scheme {
+    text.lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|line| {
+            let mut parts = line.trim().split('*');
+            let t = [b'a', b'b', b'c'].map(|letter| {
+                let part = parts
+                    .next()
+                    .unwrap()
+                    .strip_prefix('(')
+                    .unwrap()
+                    .strip_suffix(')')
+                    .unwrap();
+                part.split('+').fold(0, |mask, x| {
+                    let [l, i, j] = *x.trim().as_bytes() else {
+                        panic!("expected a matrix entry")
+                    };
+                    assert!(
+                        l == letter && (b'1'..=b'4').contains(&i) && (b'1'..=b'4').contains(&j)
+                    );
+                    mask ^ (1 << (4 * (i - b'1') + j - b'1'))
+                })
+            });
+            assert!(parts.next().is_none());
+            t
+        })
+        .collect()
+}
+
+// Replay a binary schoolbook path. Preserve the file's order of terms
+// until the entire path has been validated, including the final rank.
+pub(super) fn path_states(text: &str) -> Vec<Scheme> {
+    let obj: serde_json::Value = serde_json::from_str(text).unwrap();
+    assert_eq!(obj["dimension"], serde_json::json!([4, 4, 4]));
+    assert_eq!(obj["mod"], 2);
+    let mut s: Scheme = (0..64)
+        .map(|p| {
+            let (i, j, k) = (p / 16, p % 4, p / 4 % 4);
+            [1 << (4 * i + j), 1 << (4 * j + k), 1 << (4 * k + i)]
+        })
+        .collect();
+    let mut states = vec![];
+    for (step, op) in obj["path"].as_array().unwrap().iter().enumerate() {
+        let [a, b, i, j, k] =
+            ["index1", "index2", "i", "j", "k"].map(|key| op[key].as_u64().unwrap() as usize);
+        assert!(a != b && i != j && j != k && i != k);
+        assert_eq!(s[a][i], s[b][i], "step {step}");
+        match op["op"].as_str().unwrap() {
+            "flip" => {
+                s[a][j] ^= s[b][j];
+                s[b][k] ^= s[a][k];
+            }
+            "reduce" => {
+                assert_eq!(s[a][j], s[b][j]);
+                s[a][k] ^= s[b][k];
+                s.remove(b);
+            }
+            _ => panic!("unsupported move"),
+        }
+        verify(&s);
+        states.push(s.clone());
+    }
+    assert_eq!(s.len(), 47);
+    states
+}
+
+#[test]
+fn binary_expression_coordinates() {
+    assert_eq!(
+        expressions("(a12 + a11)*(b23)*(c31+c44)\n"),
+        vec![[3, 64, 0x8100]]
+    );
 }

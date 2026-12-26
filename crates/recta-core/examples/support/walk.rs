@@ -71,7 +71,7 @@ fn insert(p: &mut [u64], mut v: u64) -> bool {
 fn profile(s: &[Term]) -> [(usize, [usize; 5]); 3] {
     let mut profile = [0, 1, 2].map(|l| {
         let mut ranks = [0; 5];
-        let mut piv = [0; 47];
+        let mut piv = [0; 64];
         let mut count = 0;
         for (i, t) in s.iter().enumerate() {
             let mut basis = [0; 4];

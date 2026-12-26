@@ -1,0 +1,27 @@
+results/4x4x4_47_f2_157_166 Brent=4096 triangles=[23, 7, 23] representative
+results/round6/C4 Brent=4096 triangles=[21, 21, 7] representative
+results/4x4x4_47_f2_163_168 Brent=4096 triangles=[24, 24, 3] representative
+results/round6/KM47 Brent=4096 triangles=[23, 22, 5] representative
+results/round6/AT47 Brent=4096 triangles=[21, 21, 13] representative
+km.exp Brent=4096 triangles=[23, 5, 22] matches=results/round6/KM47 reverse=true cycle=2 matrices=[6291, c341, e547]
+kauers/j05133b035125fc9.exp Brent=4096 triangles=[23, 22, 5] matches=results/round6/KM47 reverse=false cycle=0 matrices=[1e42, b314, 852c]
+kauers/j1ac63ebac348ade3.exp Brent=4096 triangles=[23, 5, 22] matches=results/round6/KM47 reverse=true cycle=2 matrices=[b84e, 7b15, b5cd]
+kauers/j1b8560e020060ab4-s1.exp Brent=4096 triangles=[5, 22, 23] matches=results/round6/KM47 reverse=true cycle=0 matrices=[6ab8, c382, 8e52]
+kauers/j1b8560e020060ab4-s2.exp Brent=4096 triangles=[23, 22, 5] matches=results/round6/KM47 reverse=false cycle=0 matrices=[24c7, 6941, 865c]
+kauers/j1b8560e020060ab4-w1.exp Brent=4096 triangles=[5, 23, 22] matches=results/round6/KM47 reverse=false cycle=1 matrices=[8465, 6928, 6af4]
+kauers/j1b8560e020060ab4-w2.exp Brent=4096 triangles=[22, 5, 23] matches=results/round6/KM47 reverse=false cycle=2 matrices=[bd54, 5a18, e218]
+kauers/j1b8560e020060ab4.exp Brent=4096 triangles=[23, 5, 22] matches=results/round6/KM47 reverse=true cycle=2 matrices=[bf7d, af9e, b215]
+kauers/j1c3432ba0fa70a8.exp Brent=4096 triangles=[21, 13, 21] matches=results/round6/AT47 reverse=false cycle=2 matrices=[8136, 4a29, 421d]
+kauers/j2811c1388611a575.exp Brent=4096 triangles=[21, 21, 13] matches=results/round6/AT47 reverse=false cycle=0 matrices=[51b2, 254a, 236f]
+kauers/j2e624b129e23d00e.exp Brent=4096 triangles=[13, 21, 21] matches=results/round6/AT47 reverse=false cycle=1 matrices=[d62c, 7a3f, 281e]
+kauers/j4ad1a9bc9f607a7c.exp Brent=4096 triangles=[5, 22, 23] matches=results/round6/KM47 reverse=true cycle=0 matrices=[92c6, a521, 18fa]
+kauers/j54a64f6a5ae77815.exp Brent=4096 triangles=[22, 23, 5] matches=results/round6/KM47 reverse=true cycle=1 matrices=[18e2, 91ed, 421a]
+kauers/j55c22f3e833ca8ba.exp Brent=4096 triangles=[13, 21, 21] matches=results/round6/AT47 reverse=false cycle=1 matrices=[8e3c, 3eb2, adc8]
+kauers/j5aaedf6c4bff4416.exp Brent=4096 triangles=[22, 5, 23] matches=results/round6/KM47 reverse=false cycle=2 matrices=[48fa, 7a24, 16a9]
+kauers/j6c3a25ade251b872.exp Brent=4096 triangles=[22, 23, 5] matches=results/round6/KM47 reverse=true cycle=1 matrices=[28c5, 6129, 7cd4]
+kauers/j6f7c55570a35f007.exp Brent=4096 triangles=[5, 23, 22] matches=results/round6/KM47 reverse=false cycle=1 matrices=[c4a3, 6a49, 7fa9]
+kauers/j721607e0797f289d.exp Brent=4096 triangles=[13, 21, 21] matches=results/round6/AT47 reverse=false cycle=1 matrices=[61a2, bc5f, 2a4d]
+kauers/ja4257b2ce026a25.exp Brent=4096 triangles=[22, 5, 23] matches=results/round6/KM47 reverse=false cycle=2 matrices=[98c3, d216, 69a8]
+kauers/jb050da4aa249f5a.exp Brent=4096 triangles=[7, 23, 23] matches=results/4x4x4_47_f2_157_166 reverse=false cycle=2 matrices=[db41, 8c1e, 135f]
+nearest.json Brent=4096 triangles=[21, 13, 21] matches=results/round6/AT47 reverse=false cycle=2 matrices=[d2ab, 8649, 2b15]
+AlphaTensor.json Brent=4096 triangles=[21, 21, 13] matches=results/round6/AT47 reverse=false cycle=0 matrices=[d2ab, 832c, 8e45]

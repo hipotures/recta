@@ -2,6 +2,8 @@
 //! Pass --hop NODE_LIMIT before the inputs to explore rank-48 neighbors.
 //! Pass --pairs to report every unordered pair (first input maps to second).
 //! Use --mirror INPUT OUTPUT to transport the left core to the right by a stabilizer.
+//! Use --mix path DIR SEED FIRST TRIALS STEPS PATIENCE with two public JSON paths.
+//! Use --mix plain|guided|twist|partial|elite|hybrid SEED FIRST TRIALS STEPS PATIENCE.
 //! Use --descend START SEED FIRST TRIALS STEPS PATIENCE for high-rank starts.
 //! Use --walk INPUT SEED FIRST TRIALS STEPS PLUS for JSON Lines trials.
 //! INPUT is strassen, a bundle or a scheme. PLUS is 0, 1 or 2. Resume
@@ -17,6 +19,9 @@ mod walk;
 fn main() {
     let mut reps: Vec<(String, Scheme)> = vec![];
     let mut args = std::env::args().skip(1).peekable();
+    if args.next_if(|x| x == "--mix").is_some() {
+        return walk::descent::mix(args.collect());
+    }
     if args.next_if(|x| x == "--descend").is_some() {
         return walk::descent::run(args.collect());
     }
