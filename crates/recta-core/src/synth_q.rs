@@ -2830,6 +2830,7 @@ fn try_hoist_column_scales(
         let mut lcm_den = 1u128;
         let mut g_num = 0u128;
         let mut nz = 0usize;
+        let mut frac_entries = 0usize;
         let mut ok = true;
         for r in 0..rows {
             let v = mat.at(r, c);
@@ -2837,6 +2838,9 @@ fn try_hoist_column_scales(
                 continue;
             }
             nz += 1;
+            if !v.den.is_one() {
+                frac_entries += 1;
+            }
             let (Some(n), Some(d)) = (v.num.to_u128(), v.den.to_u128()) else {
                 ok = false;
                 break;
@@ -2851,8 +2855,27 @@ fn try_hoist_column_scales(
         if ok && nz >= 2 && (lcm_den > 1 || g_num > 1) {
             let sc = BigRat::normalize(false, BigUint::from_u128(g_num), BigUint::from_u128(lcm_den));
             if !sc.is_one() {
-                col_scales[c] = sc;
-                any_hoisted = true;
+                // Skip columns where a rare fraction forces many integer entries (e.g. 1 -> 2) to inflate.
+                let beneficial = if lcm_den == 1 && g_num > 1 {
+                    true
+                } else {
+                    let mut blown_up = 0usize;
+                    for r in 0..rows {
+                        let v = mat.at(r, c);
+                        if v.is_zero() || !v.den.is_one() {
+                            continue;
+                        }
+                        let scaled = v.div(&sc);
+                        if scaled.num > v.num {
+                            blown_up += 1;
+                        }
+                    }
+                    frac_entries >= 2 && blown_up <= frac_entries
+                };
+                if beneficial {
+                    col_scales[c] = sc;
+                    any_hoisted = true;
+                }
             }
         }
     }
