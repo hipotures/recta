@@ -887,3 +887,41 @@ fn seeded_greedy_ties_are_reproducible() {
         assert_eq!(first, replay());
     }
 }
+
+#[test]
+fn structural_witnesses() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../results");
+    let mut bundles = 0;
+    for dir in [root.clone(), root.join("round6")] {
+        for item in std::fs::read_dir(&dir).unwrap() {
+            let path = item.unwrap().path();
+            if !path.join("ALT_P.slp").exists()
+                || (dir == root
+                    && !path
+                        .file_name()
+                        .unwrap()
+                        .to_str()
+                        .unwrap()
+                        .starts_with("4x4x4_47_f2_"))
+            {
+                continue;
+            }
+            let b = verify_bundle(&path, F2, Some((4, 4, 4))).unwrap();
+            assert_eq!(b.brent_ok, 4096);
+            bundles += 1;
+            for i in 0..3 {
+                let targets = gl::leg(&b, i).0;
+                let units: Vec<u16> = (0..16).map(|j| 1 << j).collect();
+                let base = targets.iter().filter(|x| !units.contains(x)).count();
+                let actual = b.core_split[i] + b.cob_split[i] - if i == 2 { 31 } else { 0 };
+                for h in 0..=16 {
+                    if project::structural(&units, &targets, h, 100) == project::Outcome::Excluded {
+                        assert!(base + h < actual, "{path:?} leg {i} h={h}");
+                    }
+                }
+            }
+        }
+    }
+    assert!(bundles >= 21);
+    eprintln!("witnesses={bundles}");
+}

@@ -1,0 +1,59 @@
+results/4x4x4_47_f2_163_168 core=[43, 43, 77] basis=[1, 1, 3] total=168 Brent=4096/4096 negations=0 frames=[1, 36] cached=75 hits=36 open=37
+base=37 lower=42 windows=256 gates=44
+base=37 lower=42 windows=256 gates=44
+base=34 lower=41 windows=256 gates=49
+frame=[0, 0, 0] legs=[44, 44, 49] joined=168
+base=39 lower=44 windows=256 gates=45
+base=39 lower=44 windows=256 gates=45
+frame=[0, 1, 0] legs=[45, 45, 49] joined=170
+base=39 lower=44 windows=256 gates=45
+base=39 lower=44 windows=256 gates=45
+frame=[0, 2, 0] legs=[45, 45, 49] joined=170
+base=39 lower=44 windows=256 gates=45
+base=39 lower=44 windows=256 gates=45
+frame=[0, 4, 0] legs=[45, 45, 49] joined=170
+base=39 lower=44 windows=256 gates=45
+base=39 lower=44 windows=256 gates=45
+frame=[0, 5, 0] legs=[45, 45, 49] joined=170
+base=39 lower=44 windows=256 gates=45
+base=39 lower=44 windows=256 gates=45
+frame=[0, 7, 0] legs=[45, 45, 49] joined=170
+base=39 lower=44 windows=256 gates=45
+base=39 lower=44 windows=256 gates=45
+frame=[0, 8, 0] legs=[45, 45, 49] joined=170
+base=39 lower=44 windows=256 gates=45
+base=37 lower=44 windows=362 gates=50
+frame=[0, 0, 1] legs=[44, 45, 50] joined=170
+base=39 lower=44 windows=256 gates=45
+base=37 lower=44 windows=357 gates=50
+frame=[0, 0, 2] legs=[44, 45, 50] joined=170
+base=39 lower=44 windows=256 gates=45
+base=37 lower=44 windows=362 gates=50
+frame=[0, 0, 4] legs=[44, 45, 50] joined=170
+base=39 lower=44 windows=256 gates=45
+base=37 lower=44 windows=355 gates=50
+frame=[0, 0, 5] legs=[44, 45, 50] joined=170
+base=39 lower=44 windows=256 gates=45
+base=37 lower=44 windows=346 gates=50
+frame=[0, 0, 7] legs=[44, 45, 50] joined=170
+base=39 lower=44 windows=256 gates=45
+base=37 lower=44 windows=355 gates=50
+frame=[0, 0, 8] legs=[44, 45, 50] joined=170
+base=39 lower=44 windows=256 gates=45
+base=37 lower=44 windows=256 gates=52
+frame=[5, 0, 0] legs=[45, 44, 52] joined=172
+base=39 lower=44 windows=256 gates=45
+base=37 lower=44 windows=256 gates=52
+frame=[6, 0, 0] legs=[45, 44, 52] joined=172
+base=39 lower=44 windows=256 gates=45
+base=37 lower=44 windows=256 gates=52
+frame=[8, 0, 0] legs=[45, 44, 52] joined=172
+base=39 lower=44 windows=256 gates=45
+base=37 lower=44 windows=256 gates=52
+frame=[9, 0, 0] legs=[45, 44, 52] joined=172
+base=39 lower=44 windows=256 gates=45
+base=37 lower=44 windows=256 gates=52
+frame=[11, 0, 0] legs=[45, 44, 52] joined=172
+base=39 lower=44 windows=256 gates=45
+base=37 lower=44 windows=256 gates=52
+frame=[12, 0, 0] legs=[45, 44, 52] joined=172

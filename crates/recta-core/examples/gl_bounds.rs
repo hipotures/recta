@@ -1,3 +1,6 @@
+//! --frontier NODES INPUT [EXACT_NODES] screens the full distance-four ball.
+//! --focus NODES INPUT EXACT_NODES rechecks only identity and distance one.
+//! --polish INPUT NODES I,J,K ... synthesizes a list of coupled frames.
 //! Cache whole-leg lower bounds across coupled transvection paths.
 //! Run gl_bounds --catalog DEPTH NODES INPUT... for bounded catalog synthesis.
 //! Use --shell5 FIRST COUNT NODES INPUT for a zero-based slice of distance
@@ -253,6 +256,9 @@ fn ids([i, j, k]: [usize; 3], n: usize) -> [usize; 3] {
 }
 
 fn sweep(seeds: &mut [Seed], depth: usize, cap: Option<usize>) -> usize {
+    passes(seeds, depth, cap, false)
+}
+fn passes(seeds: &mut [Seed], depth: usize, cap: Option<usize>, projection_only: bool) -> usize {
     use project::{Outcome, project};
     let fs: Vec<_> = frames().into_iter().take_while(|x| x.2 <= depth).collect();
     let n = fs.len();
@@ -368,6 +374,10 @@ fn sweep(seeds: &mut [Seed], depth: usize, cap: Option<usize>) -> usize {
             break;
         }
         if cap.is_some() && h == 6 && !exact {
+            if projection_only {
+                seeds[0].open = todo.iter().map(|x| x.3).collect();
+                return todo.len();
+            }
             let parent = parents(&fs);
             let mut tried = std::collections::BTreeSet::new();
             let mut saved = 0;
@@ -441,6 +451,69 @@ fn sweep(seeds: &mut [Seed], depth: usize, cap: Option<usize>) -> usize {
 
 fn main() {
     let args: Vec<_> = std::env::args().skip(1).collect();
+    if args.first().is_some_and(|x| x == "--focus") {
+        assert_eq!(args.len(), 4, "--focus NODES INPUT EXACT_NODES");
+        let mut s = catalog(&args[2], 1, None);
+        passes(std::slice::from_mut(&mut s), 1, Some(1000), true);
+        frontier(
+            &mut s,
+            args[1].parse().unwrap(),
+            Some(args[3].parse().unwrap()),
+            1,
+        );
+        return;
+    }
+    if args.first().is_some_and(|x| x == "--polish") {
+        assert!(args.len() >= 4, "--polish INPUT NODES I,J,K ...");
+        let fs = frames();
+        let depth = args[3..]
+            .iter()
+            .map(|x| {
+                x.split(',')
+                    .map(|i| fs[i.parse::<usize>().unwrap()].2)
+                    .sum::<usize>()
+            })
+            .max()
+            .unwrap();
+        let s = catalog(&args[1], depth, None);
+        let parent = parents(&fs);
+        let mut cache = std::collections::BTreeMap::new();
+        for f in &args[3..] {
+            let a: [usize; 3] = f
+                .split(',')
+                .map(|x| x.parse().unwrap())
+                .collect::<Vec<_>>()
+                .try_into()
+                .unwrap();
+            let q = [0, 1, 2].map(|l| {
+                let (i, j) = (a[l], a[(l + 1) % 3]);
+                *cache.entry((l, i, j)).or_insert_with(|| {
+                    let (u, gates) = transported(&s, l, i, j, &fs, &parent);
+                    polish(&u, &s.targets[l], gates, args[2].parse().unwrap())
+                })
+            });
+            println!(
+                "frame={a:?} legs={q:?} joined={}",
+                31 + q.iter().sum::<usize>()
+            );
+        }
+        return;
+    }
+    if args.first().is_some_and(|x| x == "--frontier") {
+        assert!(
+            (3..=4).contains(&args.len()),
+            "--frontier NODES INPUT [EXACT_NODES]"
+        );
+        let mut s = catalog(&args[2], 4, None);
+        passes(std::slice::from_mut(&mut s), 4, Some(1000), true);
+        frontier(
+            &mut s,
+            args[1].parse().unwrap(),
+            args.get(3).map(|x| x.parse().unwrap()),
+            4,
+        );
+        return;
+    }
     if args.first().is_some_and(|x| x == "--shell5") {
         assert_eq!(args.len(), 5, "expected --shell5 FIRST COUNT NODES INPUT");
         let [first, count, cap] = std::array::from_fn(|i| args[i + 1].parse::<usize>().unwrap());
@@ -597,17 +670,14 @@ fn parents(fs: &[(gl::Frame, gl::Frame, usize)]) -> Vec<usize> {
         .collect()
 }
 
-// Request a one-gate improvement after freezing a prefix. Removing the
-// last two helpers gives the exact one-helper SAT-LNS pre-solver a
-// bounded window even on legs where the whole problem needs >6 helpers.
-fn synthesize(
+fn transported(
     s: &Seed,
     l: usize,
     mut i: usize,
     mut j: usize,
     fs: &[(gl::Frame, gl::Frame, usize)],
     parent: &[usize],
-) -> (usize, bool) {
+) -> ([u16; 16], Vec<(usize, usize)>) {
     let (core, boundary) = &s.signals[l];
     let u = units(fs[i].0, fs[j].1);
     let mut allowed = core.clone();
@@ -627,6 +697,18 @@ fn synthesize(
         &allowed,
     )
     .unwrap();
+    (u, gates)
+}
+// Try a one-helper suffix after freezing a prefix.
+fn synthesize(
+    s: &Seed,
+    l: usize,
+    i: usize,
+    j: usize,
+    fs: &[(gl::Frame, gl::Frame, usize)],
+    parent: &[usize],
+) -> (usize, bool) {
+    let (u, gates) = transported(s, l, i, j, fs, parent);
     let mut vals = u.map(u64::from).to_vec();
     for &(a, b) in &gates {
         vals.push(vals[a] ^ vals[b]);
@@ -657,4 +739,185 @@ fn synthesize(
         return (full_gates.len(), true);
     }
     (gates.len(), false)
+}
+
+fn frontier(s: &mut Seed, cap: usize, exact_cap: Option<usize>, depth: usize) {
+    use std::collections::{BTreeMap, BTreeSet};
+    let fs: Vec<_> = frames().into_iter().take_while(|x| x.2 <= depth).collect();
+    let n = fs.len();
+    let pool = |id: usize| units(fs[id / n % n].0, fs[id % n].1);
+    let mut todo = std::mem::take(&mut s.open);
+    let cost = |data: &[Bound], f| 31 + ids(f, n).map(|id| data[id].cost).iter().sum::<usize>();
+    todo.retain(|&f| cost(&s.data, f) < 166);
+    let unique = [0, 1, 2].map(|l| {
+        todo.iter()
+            .map(|&f| {
+                let mut p = pool(ids(f, n)[l]);
+                p.sort_unstable();
+                p
+            })
+            .collect::<BTreeSet<_>>()
+            .len()
+    });
+    println!(
+        "frontier={} unique={unique:?} cap={cap} exact_cap={exact_cap:?}",
+        todo.len()
+    );
+    for (exact, h) in (5..=16)
+        .map(|h| (false, h))
+        .chain((3..=6).filter(|_| exact_cap.is_some()).map(|h| (true, h)))
+    {
+        let mut queries = [0; 3];
+        let mut excluded = [0; 3];
+        let mut limited = [0; 3];
+        let mut solved = [0; 3];
+        for l in [2, 0, 1] {
+            let keys: BTreeSet<_> = todo
+                .iter()
+                .filter_map(|&f| {
+                    let id = ids(f, n)[l];
+                    // Concentrate the expensive exact passes on the repeatedly
+                    // shared identity legs.
+                    if exact && h >= 5 && id % (n * n) != 0 {
+                        return None;
+                    }
+                    let b = s.data[id];
+                    let q = b.base + h;
+                    (b.cost <= q && q < s.upper[id] && cost(&s.data, f) + q - b.cost <= 165)
+                        .then_some(id)
+                })
+                .collect();
+            for id in keys {
+                let b = s.data[id];
+                let p = pool(id);
+                queries[l] += 1;
+                let result = if exact {
+                    project::project(&p, &s.targets[l], h, exact_cap.unwrap(), true)
+                } else {
+                    project::structural(
+                        &p,
+                        &s.targets[l],
+                        h,
+                        if l == 2 || depth == 4 {
+                            cap
+                        } else {
+                            cap.min(50000)
+                        },
+                    )
+                };
+                match result {
+                    project::Outcome::Excluded => {
+                        s.data[id].cost = b.base + h + 1;
+                        excluded[l] += 1;
+                    }
+                    project::Outcome::Limit => limited[l] += 1,
+                    project::Outcome::Survives(xs) if exact => {
+                        s.upper[id] = b.base + xs.len();
+                        solved[l] += 1;
+                    }
+                    _ => {}
+                }
+                assert!(s.upper[id] >= s.data[id].cost);
+            }
+            todo.retain(|&f| cost(&s.data, f) < 166);
+        }
+        if queries != [0; 3] {
+            println!(
+                "exact={exact} h={h} queries={queries:?} excluded={excluded:?} limits={limited:?} solved={solved:?} open={}",
+                todo.len()
+            );
+        }
+    }
+    let mut hist = BTreeMap::new();
+    let mut distances = [0; 5];
+    todo.sort_by_key(|&f| (cost(&s.data, f), f));
+    for &f in &todo {
+        *hist.entry(cost(&s.data, f)).or_insert(0usize) += 1;
+        distances[f.iter().map(|&i| fs[i].2).sum::<usize>()] += 1;
+    }
+    println!(
+        "remaining={} layers={distances:?} lower={hist:?}",
+        todo.len()
+    );
+    println!("{}", serde_json::json!({"frames":todo}));
+    for &f in todo.iter().take(7) {
+        println!(
+            "frame={f:?} base_lower={:?}",
+            ids(f, n).map(|id| (s.data[id].base, s.data[id].cost))
+        );
+    }
+}
+
+// Search a stratified selection of non-prefix SAT-LNS windows. The
+// exact zero-, one- and two-helper solvers also return a reconstruction.
+fn polish(u: &[u16; 16], targets: &[u16], mut gates: Vec<(usize, usize)>, nodes: usize) -> usize {
+    let t: Vec<_> = targets.iter().copied().map(u64::from).collect();
+    let base = targets.iter().filter(|x| !u.contains(x)).count();
+    let mut lower = base;
+    for h in 0..=6 {
+        if base + h >= gates.len() {
+            break;
+        }
+        match project::project(u, targets, h, nodes, true) {
+            project::Outcome::Excluded => lower = base + h + 1,
+            project::Outcome::Survives(helpers) => {
+                // Reconstruct from the closed set by ordinary forward peeling.
+                let mut vals = u.to_vec();
+                gates.clear();
+                while !targets.iter().all(|x| vals.contains(x)) {
+                    let (a, b, x) = targets
+                        .iter()
+                        .chain(&helpers)
+                        .find_map(|&x| {
+                            if vals.contains(&x) {
+                                return None;
+                            }
+                            vals.iter().enumerate().find_map(|(a, &v)| {
+                                vals.iter().position(|&y| y == v ^ x).map(|b| (a, b, x))
+                            })
+                        })
+                        .unwrap();
+                    vals.push(x);
+                    gates.push((a, b));
+                }
+                break;
+            }
+            project::Outcome::Limit => {}
+        }
+    }
+    let mut tried = 0;
+    loop {
+        let mut vals = u.map(u64::from).to_vec();
+        for &(a, b) in &gates {
+            vals.push(vals[a] ^ vals[b]);
+        }
+        assert!(t.iter().all(|v| vals.contains(v)));
+        assert!(gates.len() >= lower);
+        if gates.len() == lower {
+            break;
+        }
+        let windows = generate_windows(&gates, 16, &t, &vals, gates.len() - 1, 1, 24)
+            .into_iter()
+            .filter(|w| w.q_rem <= w.t_rem + 2)
+            .collect();
+        let Some(next) = stratified_sample_windows(windows, 256)
+            .into_iter()
+            .find_map(|w| {
+                tried += 1;
+                match pre_reduce_window_f2(&w, &gates, &vals, 16, &t) {
+                    PreReduceResult::FastSat { full_gates, .. } => Some(full_gates),
+                    _ => None,
+                }
+            })
+        else {
+            break;
+        };
+        assert!(next.len() < gates.len());
+        gates = next;
+    }
+    println!(
+        "base={base} lower={lower} windows={tried} gates={}",
+        gates.len()
+    );
+    gates.len()
 }

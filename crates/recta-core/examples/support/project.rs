@@ -8,10 +8,18 @@ pub enum Outcome {
     Limit,
 }
 
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy)]
 struct Span {
-    rows: [u64; 32],
+    rows: [u64; 64],
     rank: usize,
+}
+impl Default for Span {
+    fn default() -> Self {
+        Self {
+            rows: [0; 64],
+            rank: 0,
+        }
+    }
 }
 impl Span {
     fn add(&mut self, mut x: u64) {
@@ -52,6 +60,7 @@ struct Search {
     rich: Vec<u16>,
     budget: usize,
     exact: bool,
+    structural: bool,
 }
 
 // Only pair sums need a profile. Slot zero is the default for unseen
@@ -85,6 +94,16 @@ impl std::ops::IndexMut<usize> for Profiles {
 fn capacity(h: usize) -> usize {
     [0, 0, 1, 2, 4, 7, 11][h]
 }
+// In structural mode select independent mixed rows modulo ALL rows
+// with at most one helper. Edges xy with x+y in D form a triangle-free
+// graph. A triple xyz forbids a common edge-neighbor w of x and y:
+// the two edges and triple sum to a one-helper row z=(w+x)+(w+y).
+// Thus for an edge uv its two disjoint neighborhoods exclude both
+// other endpoints of each triple through u (and likewise v). Those
+// pairs are disjoint at u, so the two incidence degrees (edges plus
+// triples) sum to at most h. Without edges the degrees are <=(h-1)/2.
+// Delete a vertex of degree <=floor(h/2) and induct to get floor(h²/4).
+// Unanchored helpers still need their own pivots and cannot add rank.
 impl Search {
     fn pair(&mut self, x: u16, v: u64) {
         let a = &mut self.profiles[x as usize];
@@ -143,7 +162,15 @@ impl Search {
         // An independent family of two-helper edges is triangle-free.
         // For h <= 6, even including three-helper rows, the bound is
         // capacity(h). See the exhaustive combinatorial test below.
-        let min = need.saturating_sub(capacity(h)).div_ceil(h);
+        let cap = if self.structural {
+            h * h / 4
+        } else {
+            capacity(h)
+        };
+        let min = need.saturating_sub(cap).div_ceil(h);
+        if self.structural && min == 0 {
+            return Outcome::Limit;
+        }
         let mut candidates = vec![];
         let list = if min == 0 { &self.anchored } else { &self.rich };
         for &x in list {
@@ -157,6 +184,31 @@ impl Search {
             }
         }
         candidates.sort_unstable();
+        if self.structural {
+            // Every omitted profile gains at most min-1. Bound the union
+            // by the h largest marginal ranks and by the joint span of
+            // all profiles above a threshold plus h times the threshold.
+            let mut span = s;
+            let mut upper = h * (min - 1);
+            for (i, &(gain, x)) in candidates.iter().rev().enumerate() {
+                if span.rank - s.rank + h * gain + cap < need {
+                    return Outcome::Excluded;
+                }
+                if i < h {
+                    upper += gain - (min - 1);
+                }
+                span = self.profiles[x as usize].extend(span);
+                if i + 1 >= h && span.rank == self.k {
+                    break;
+                }
+            }
+            if upper.min(span.rank - s.rank + h * (min - 1)) + cap < need {
+                return Outcome::Excluded;
+            }
+            if self.d.len() - self.original >= 6 {
+                return Outcome::Limit;
+            }
+        }
         let mut result = Outcome::Excluded;
         for &(_, x) in candidates.iter().rev() {
             let a = &mut self.profiles[x as usize];
@@ -215,6 +267,24 @@ impl Search {
 /// limited to 32 dimensions and the formal target set to 63 values.
 pub fn project(pool: &[u16], targets: &[u16], h: usize, budget: usize, exact: bool) -> Outcome {
     assert!(h <= 6);
+    solve(pool, targets, h, budget, exact, false)
+}
+
+/// Fixed-depth rank relaxation. A limit, including the depth cutoff,
+/// is inconclusive. The budget counts expanded nodes.
+pub fn structural(pool: &[u16], targets: &[u16], h: usize, budget: usize) -> Outcome {
+    assert!(h <= 63);
+    solve(pool, targets, h, budget, false, true)
+}
+
+fn solve(
+    pool: &[u16],
+    targets: &[u16],
+    h: usize,
+    budget: usize,
+    exact: bool,
+    structural: bool,
+) -> Outcome {
     let mut d = pool.to_vec();
     d.sort_unstable();
     d.dedup();
@@ -267,7 +337,7 @@ pub fn project(pool: &[u16], targets: &[u16], h: usize, budget: usize, exact: bo
             a
         };
     }
-    if k > 32 {
+    if k > 32 && !structural {
         return Outcome::Limit;
     }
     let mut search = Search {
@@ -284,6 +354,7 @@ pub fn project(pool: &[u16], targets: &[u16], h: usize, budget: usize, exact: bo
         rich: vec![],
         budget,
         exact,
+        structural,
     };
     for &x in &search.d {
         search.profiles[x as usize].blocked = true;
@@ -425,6 +496,108 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod structural_tests {
+    use super::*;
+    use std::collections::{BTreeMap, BTreeSet};
+
+    // Enumerate reachable sets in increasing gate count. Every subset
+    // of each reachable set has an exact optimum when first encountered.
+    #[test]
+    fn small_dp() {
+        for (n, limit) in [(4, 11), (5, 4), (6, 4)] {
+            let p: Vec<u16> = (0..n).map(|i| 1 << i).collect();
+            let start = p.iter().fold(0u64, |m, x| m | 1 << x);
+            let mut layer = BTreeSet::from([start]);
+            let mut opt = BTreeMap::new();
+            for cost in 0..=limit {
+                let mut next = BTreeSet::new();
+                for m in layer {
+                    let mut subset = m ^ start;
+                    while subset != 0 {
+                        opt.entry(subset).or_insert(cost);
+                        subset = (subset - 1) & (m ^ start);
+                    }
+                    if cost == limit {
+                        continue;
+                    }
+                    let mut a = m;
+                    while a != 0 {
+                        let x = a.trailing_zeros();
+                        a &= a - 1;
+                        let mut b = a;
+                        while b != 0 {
+                            let z = 1u64 << (x ^ b.trailing_zeros());
+                            b &= b - 1;
+                            if m & z == 0 {
+                                next.insert(m | z);
+                            }
+                        }
+                    }
+                }
+                layer = next;
+            }
+            if n == 4 {
+                assert_eq!(opt.len(), 2047);
+            }
+            eprintln!("inputs={n} exact={}", opt.len());
+            for (m, cost) in opt {
+                let t: Vec<_> = (1..64).filter(|x| m >> x & 1 == 1).collect();
+                for h in cost - t.len()..=7 {
+                    assert_ne!(structural(&p, &t, h, 100), Outcome::Excluded);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn planted_chains() {
+        let mut seed = 983u64;
+        let mut pick = |n: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed as usize % n
+        };
+        for i in 0..400 {
+            let h = 7 + i % 10;
+            let mut p: Vec<u16> = (0..16).map(|i| 1 << i).collect();
+            if i % 4 >= 2 {
+                p.extend([3, 5, 12, 12]);
+            }
+            let mut v = p.clone();
+            let mut t = vec![];
+            let mut last = 0;
+            for j in 0..h {
+                let x = loop {
+                    let a = if i % 2 == 0 && j > 0 {
+                        last
+                    } else {
+                        v[pick(v.len())]
+                    };
+                    let x = a ^ v[pick(v.len())];
+                    if x != 0 && !v.contains(&x) {
+                        break x;
+                    }
+                };
+                last = x;
+                v.push(x);
+                for _ in 0..(if i % 3 == 0 { 48 } else { 32 } / h) {
+                    let y = loop {
+                        let y = x ^ v[pick(v.len())];
+                        if y != 0 && !v.contains(&y) {
+                            break y;
+                        }
+                    };
+                    t.push(y);
+                    v.push(y);
+                }
+            }
+            assert_ne!(structural(&p, &t, h, 200), Outcome::Excluded, "{i}");
         }
     }
 }
