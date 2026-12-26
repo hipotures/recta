@@ -78,6 +78,25 @@ pub(super) struct Metrics {
 type Elite = (usize, usize, [u32; 3], Scheme);
 
 impl Metrics {
+    // Merge in trial order so the sample at rank 49 remains reproducible.
+    pub(super) fn merge(&mut self, other: Self) {
+        for (rank, profiles) in other.profiles {
+            self.profiles.entry(rank).or_default().extend(profiles);
+        }
+        for (rank, count) in other.best_mixed {
+            let peak = self.best_mixed.entry(rank).or_default();
+            *peak = (*peak).max(count);
+        }
+        if self.first49.is_none() {
+            self.first49 = other.first49;
+        }
+        self.rigid49 += other.rigid49;
+        self.mixed49 += other.mixed49;
+        self.restarts += other.restarts;
+        self.peak = self.peak.max(other.peak);
+        self.cross_flips += other.cross_flips;
+    }
+
     pub(super) fn report(&self, mode: &str, g: &[(u16, u16)]) {
         let diversity: BTreeMap<_, _> = self.profiles.iter().map(|(r, p)| (r, p.len())).collect();
         let same = self

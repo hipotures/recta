@@ -162,6 +162,50 @@ struct Counts {
     stalls: u64,
 }
 
+// Each worker owns its index. Bounded channels prevent a slow trial from
+// accumulating an unbounded backlog. Only a contiguous prefix is committed
+// on interruption, so the first missing trial is always the resume offset.
+fn ordered<T: Send>(
+    range: std::ops::Range<usize>,
+    workers: usize,
+    compute: impl Fn(usize, &mut Index) -> T + Sync,
+    mut record: impl FnMut(usize, T),
+) {
+    let workers = workers.min(range.len());
+    let stopped = || Path::new(".a2/stop").exists();
+    if workers <= 1 {
+        let mut index = Index::new();
+        for trial in range {
+            if stopped() {
+                break;
+            }
+            record(trial, compute(trial, &mut index));
+        }
+        return;
+    }
+    std::thread::scope(|scope| {
+        let mut lanes = Vec::with_capacity(workers);
+        let compute = &compute;
+        for lane in 0..workers {
+            let (tx, rx) = std::sync::mpsc::sync_channel(1);
+            lanes.push(rx);
+            let trials = range.clone().skip(lane).step_by(workers);
+            scope.spawn(move || {
+                let mut index = Index::new();
+                for trial in trials {
+                    if stopped() || tx.send(compute(trial, &mut index)).is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+        for (trial, rx) in range.zip(lanes.iter().cycle()) {
+            let Ok(result) = rx.recv() else { break };
+            record(trial, result);
+        }
+    });
+}
+
 pub(crate) fn run(args: Vec<String>) {
     execute(args, false)
 }
@@ -202,7 +246,13 @@ fn execute(args: Vec<String>, mixing: bool) {
     let [seed, first, trials, steps, patience] =
         std::array::from_fn(|i| args[i + 1].parse::<usize>().unwrap());
     assert!(steps > 0 && patience > 0 && trials > 0);
-    let mut index = Index::new();
+    let workers = std::env::var("RECTA_THREADS")
+        .map(|s| {
+            s.parse::<std::num::NonZeroUsize>()
+                .expect("positive RECTA_THREADS")
+                .get()
+        })
+        .unwrap_or(1);
     let mut stats = Counts::default();
     let mut metrics = mix::Metrics::default();
     let mut inputs = BTreeMap::<usize, usize>::new();
@@ -216,10 +266,9 @@ fn execute(args: Vec<String>, mixing: bool) {
     let mut seen = BTreeMap::new();
     let mut hits = vec![0usize; 5];
     let mut next = first;
-    for trial in first..first.checked_add(trials).unwrap() {
-        if Path::new(".a2/stop").exists() {
-            break;
-        }
+    let compute = |trial: usize, index: &mut Index| {
+        let mut stats = Counts::default();
+        let mut metrics = mix::Metrics::default();
         let mut rng =
             Rng((seed as u64).wrapping_add((trial as u64).wrapping_mul(0xd1342543de82ef95)));
         let mut v = if states.is_empty() {
@@ -227,7 +276,7 @@ fn execute(args: Vec<String>, mixing: bool) {
         } else {
             states[rng.pick(states.len())].clone()
         };
-        *inputs.entry(v.len()).or_default() += 1;
+        let input = v.len();
         let mut left = steps;
         if args[0] == "blocks" {
             // In school order each contiguous octet is an embedded 2x2 product.
@@ -246,7 +295,7 @@ fn execute(args: Vec<String>, mixing: bool) {
         let min = if mixing {
             metrics.search(
                 &args[0],
-                &mut index,
+                index,
                 &mut v,
                 &mut rng,
                 (left, patience),
@@ -255,40 +304,54 @@ fn execute(args: Vec<String>, mixing: bool) {
         } else {
             index.trial(&mut v, &mut rng, left, patience, &mut stats)
         };
-        *depths.entry(min).or_default() += 1;
         verify(&v);
-        if min <= 47 {
-            assert_eq!(min, 47, "shorter verified trace at trial {trial}: {v:?}");
-            v.sort_unstable();
-            let id = *seen.entry(v.clone()).or_insert_with(|| {
-                let p = profile(&v);
-                let weights = [0, 1, 2].map(|l| {
-                    let mut w = [0; 17];
-                    for t in &v {
-                        w[t[l].count_ones() as usize] += 1;
-                    }
-                    w
-                });
-                let id = reps
-                    .iter()
-                    .position(|(q, u)| p == *q && equivalent(&v, u, &g).is_some())
-                    .unwrap_or_else(|| {
-                        assert!(reps.iter().all(|(_, u)| equivalent(&v, u, &g).is_none()));
-                        reps.push((p, v.clone()));
-                        hits.push(0);
-                        println!("{}", json!({"trial":trial,"trace_terms":v}));
-                        reps.len() - 1
+        (input, min, v, stats, metrics)
+    };
+    ordered(
+        first..first.checked_add(trials).unwrap(),
+        workers,
+        compute,
+        |trial, (input, min, mut v, counts, sample)| {
+            stats.flips += counts.flips;
+            stats.reductions += counts.reductions;
+            stats.lifts += counts.lifts;
+            stats.stalls += counts.stalls;
+            metrics.merge(sample);
+            *inputs.entry(input).or_default() += 1;
+            *depths.entry(min).or_default() += 1;
+            if min <= 47 {
+                assert_eq!(min, 47, "shorter verified trace at trial {trial}: {v:?}");
+                v.sort_unstable();
+                let id = *seen.entry(v.clone()).or_insert_with(|| {
+                    let p = profile(&v);
+                    let weights = [0, 1, 2].map(|l| {
+                        let mut w = [0; 17];
+                        for t in &v {
+                            w[t[l].count_ones() as usize] += 1;
+                        }
+                        w
                     });
-                println!(
-                    "{}",
-                    json!({"trial":trial,"class":id,"profile":p,"weights":weights,"brent":4096})
-                );
-                id
-            });
-            hits[id] += 1;
-        }
-        next = trial + 1;
-    }
+                    let id = reps
+                        .iter()
+                        .position(|(q, u)| p == *q && equivalent(&v, u, &g).is_some())
+                        .unwrap_or_else(|| {
+                            assert!(reps.iter().all(|(_, u)| equivalent(&v, u, &g).is_none()));
+                            reps.push((p, v.clone()));
+                            hits.push(0);
+                            println!("{}", json!({"trial":trial,"trace_terms":v}));
+                            reps.len() - 1
+                        });
+                    println!(
+                        "{}",
+                        json!({"trial":trial,"class":id,"profile":p,"weights":weights,"brent":4096})
+                    );
+                    id
+                });
+                hits[id] += 1;
+            }
+            next = trial + 1;
+        },
+    );
     if mixing {
         metrics.report(&args[0], &g);
     }
@@ -307,6 +370,28 @@ fn execute(args: Vec<String>, mixing: bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn ordered_descent_matches_serial() {
+        let replay = |workers| {
+            let mut out = vec![];
+            ordered(
+                73..92,
+                workers,
+                |trial, index| {
+                    let mut v = product(true, false);
+                    let mut stats = Counts::default();
+                    let rank = index.trial(&mut v, &mut Rng(trial as u64), 1000, 64, &mut stats);
+                    verify(&v);
+                    (rank, stats.flips, v)
+                },
+                |id, data| out.push((id, data)),
+            );
+            out
+        };
+        let reference = replay(1);
+        assert_eq!(reference.len(), 19);
+        assert_eq!(reference, replay(6));
+    }
     #[test]
     fn descent_replay() {
         mix(["elite", "801", "0", "2", "5000", "64"]

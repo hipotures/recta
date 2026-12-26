@@ -5,6 +5,8 @@
 //! Use --mix path DIR SEED FIRST TRIALS STEPS PATIENCE with two public JSON paths.
 //! Use --mix plain|guided|twist|partial|elite|hybrid SEED FIRST TRIALS STEPS PATIENCE.
 //! Use --descend START SEED FIRST TRIALS STEPS PATIENCE for high-rank starts.
+//! Set RECTA_THREADS=6 for six independent workers in --descend or --mix.
+//! The default is one. Trial order, class IDs and JSON output are preserved.
 //! Use --walk INPUT SEED FIRST TRIALS STEPS PLUS for JSON Lines trials.
 //! INPUT is strassen, a bundle or a scheme. PLUS is 0, 1 or 2. Resume
 //! with FIRST equal to the previous summary’s next field.
