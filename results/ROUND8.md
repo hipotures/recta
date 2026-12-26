@@ -1,6 +1,6 @@
 # Round 8 — binary 4×4 rank 47
 
-**Only the C5 identity remains open at total cost below 166.** The [residual screen](round8/c5.txt) closes 18 of the 19 frames left by [Round 7](ROUND7.md). This covers 459,574 of 459,575 indexed triples across the five distance-four balls. The search for new decompositions has yielded no new class or witness in the pilot. C5 still has separate verified records of [163 core / 168 total](4x4x4_47_f2_163_168/) and [153 core / 174 total](4x4x4_47_f2_153_174/).
+**Only the C5 identity remains open at total cost below 166.** The [residual screen](round8/c5.txt) closes 18 of the 19 frames left by [Round 7](ROUND7.md). This covers 459,574 of 459,575 indexed triples across the five distance-four balls. The extended run raises the identity lower bound from 162 to 164. Neither phase yielded a new class or witness. C5 still has separate verified records of [163 core / 168 total](4x4x4_47_f2_163_168/) and [153 core / 174 total](4x4x4_47_f2_153_174/).
 
 ## Residual certificate
 
@@ -82,3 +82,37 @@ done | cmp - "$r/mix.jsonl"
   "$x/rank47_escape" --mix path "$d" 808 0 64 100000 512
 } | cmp - "$r/branches.jsonl"
 ```
+
+## Extended run
+
+The [deeper screen](round8/identity.txt) excludes six helpers for orbit 0. Both input legs rise to 44. The remaining identity bound is **44 + 44 + 45 + 31 = 164**. The orbit 0 h=7 and orbit 3 h=11 rank tests hit their limits. With the stronger input result, the twelve frames using orbit 2 close even without repeating its h=5 exclusion. The pilot and extended logs therefore allocate the 166 lower bound differently across those legs.
+
+| Mode | Additional walks | Flips | Rank 47 | C4 | AT47 |
+|---|---:|---:|---:|---:|---:|
+| [Partial](round8/partial.jsonl) | 32,768 | 3,147,512,261 | 0 | 0 | 0 |
+| [Path](round8/path.jsonl) | 16,384 | 471,745,654 | 12,810 | 1 | 12,809 |
+| Combined | 49,152 | 3,619,257,915 | 12,810 | 1 | 12,809 |
+
+Partial twists reached 49 in 27,620 walks, including 3,354 nonrigid first arrivals. None advanced to 48. Path trial 12,452 started at 54, used 37,235 flips and four restarts, and matched C4. Replaying this trial alone gave the same class. The two public endpoints are both AT47, so path branching can reach at least one other class. This observation does not establish that the walks can reach an uncatalogued class.
+
+Including the pilot, Round 8 covered 49,600 walks and 3,657,601,590 flips. Of 12,862 exact Brent hits, 12,861 were AT47 and one was C4. C3, C5, KM47 and novel classes all had zero hits. The class order in by_class is C3, C4, C5, KM47, AT47. Every extended batch and the deeper screen matched a second execution byte for byte. Counts exclude replays. The locked release suite at a5fed87 passed 125 tests with zero failures, ignored tests or warnings. The single filtered regression rank_48_flip_components would repeat the forbidden single-split experiment.
+
+### Parallel replay
+
+RECTA_THREADS controls independent workers in --mix and --descend. The default is one. Each worker reuses a private membership index. Trial seeds depend only on the seed and trial number. A bounded channel per worker feeds a coordinator in trial order for stable class IDs, sample selection and resume offsets. Keep batch boundaries fixed to reproduce the logs. On one short comparison of partial trials 64–319, six workers took 0.563 seconds versus 3.186 seconds for one, with identical output. This timing depends on host load.
+
+Using the variables and data above, run these as batch payloads. Resume fresh discovery at 32832 for partial and 16448 for path.
+
+```bash
+"$x/gl_bounds" --residual "$c" 128000000 1200000 | cmp - "$r/identity.txt"
+export RECTA_THREADS=6
+for ((i=0; i<128; ++i)); do
+  "$x/rank47_escape" --mix partial 808 "$((64+256*i))" 256 100000 512
+done | cmp - "$r/partial.jsonl"
+for ((i=0; i<64; ++i)); do
+  "$x/rank47_escape" --mix path "$d" 808 "$((64+256*i))" 256 100000 512
+done | cmp - "$r/path.jsonl"
+"$x/rank47_escape" --mix path "$d" 808 12452 1 100000 512
+```
+
+A useful next experiment is to trace the rare C4 branch and restart just before its last independent rank reductions. For the identity proof, either two more input-leg contributions from a shared h=7 exclusion or two more output contributions would suffice.
