@@ -1485,7 +1485,8 @@ impl VisualisSink {
         );
     }
 
-    fn send_datasets(&mut self, datasets: Map<String, Value>, status: &str) {
+    /// Publish rows for a caller-supplied Visualis definition.
+    pub fn send_datasets(&mut self, datasets: Map<String, Value>, status: &str) {
         let norm_status = normalize_status(status);
         let m = json!({
             "protocol_version": 1,
