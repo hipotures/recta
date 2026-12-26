@@ -828,3 +828,6 @@ fn catalog_square_costs() {
         assert_eq!(b.core_stats.unary_neg + b.cob_stats.unary_neg, 0);
     }
 }
+
+#[path = "../examples/support/walk.rs"]
+mod walk;

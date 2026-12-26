@@ -1,16 +1,24 @@
 //! Compare rank-47 bundles or hexadecimal scheme files in trace coordinates.
 //! Pass --hop NODE_LIMIT before the inputs to explore rank-48 neighbors.
 //! Pass --pairs to report every unordered pair (first input maps to second).
+//! Use --walk INPUT SEED FIRST TRIALS STEPS PLUS for JSON Lines trials.
+//! INPUT is strassen, a bundle or a scheme. PLUS is 0, 1 or 2. Resume
+//! with FIRST equal to the previous summary’s next field.
 use std::path::Path;
 #[path = "support/escape.rs"]
 mod escape;
 #[path = "support/gl.rs"]
 mod gl;
 use escape::*;
+#[path = "support/walk.rs"]
+mod walk;
 fn main() {
-    let group = group();
     let mut reps: Vec<(String, Scheme)> = vec![];
     let mut args = std::env::args().skip(1).peekable();
+    if args.next_if(|x| x == "--walk").is_some() {
+        return walk::run(args.collect());
+    }
+    let group = group();
     if args.next_if(|x| x == "--pairs").is_some() {
         let mut classes = 0;
         for arg in args {

@@ -141,6 +141,21 @@ pub(super) fn equivalent(
     b: &[Term],
     group: &[(u16, u16)],
 ) -> Option<(bool, usize, [u16; 3])> {
+    let mut result = None;
+    transforms(a, b, group, |r, c, g, _| {
+        result = Some((r, c, g));
+        true
+    });
+    result
+}
+
+// Keep term order in the callback so a stabilizer can act on split indices.
+pub(super) fn transforms(
+    a: &[Term],
+    b: &[Term],
+    group: &[(u16, u16)],
+    mut found: impl FnMut(bool, usize, [u16; 3], &[Term]) -> bool,
+) {
     let mut a = a.to_vec();
     let mut b = b.to_vec();
     b.sort_unstable();
@@ -164,7 +179,7 @@ pub(super) fn equivalent(
                             let basis: [_; 3] = std::array::from_fn(|i| {
                                 gl::units(unpack(transpose(g[i].0)), unpack(g[(i + 1) % 3].1))
                             });
-                            let mut moved: Scheme = a
+                            let moved: Scheme = a
                                 .iter()
                                 .map(|t| {
                                     std::array::from_fn(|i| {
@@ -178,9 +193,10 @@ pub(super) fn equivalent(
                                     })
                                 })
                                 .collect();
-                            moved.sort_unstable();
-                            if moved == b {
-                                return Some((reverse, cycle, g.map(|p| p.0)));
+                            let mut sorted = moved.clone();
+                            sorted.sort_unstable();
+                            if sorted == b && found(reverse, cycle, g.map(|p| p.0), &moved) {
+                                return;
                             }
                         }
                     }
@@ -191,7 +207,6 @@ pub(super) fn equivalent(
             }
         }
     }
-    None
 }
 
 // Split a term along a factor taken from another term. Flipping the

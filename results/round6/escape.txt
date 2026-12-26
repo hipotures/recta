@@ -1,0 +1,6 @@
+results/round6/KM47 Brent=4096 triangles=[23, 22, 5] representative
+splits=6336 nodes=15351 depth=6 flips=54804 reductions=6336 pending=0 distinct_returns=1 original=true
+results/round6/AT47 Brent=4096 triangles=[21, 21, 13] representative
+splits=6321 nodes=19050 depth=8 flips=84852 reductions=6321 pending=0 distinct_returns=1 original=true
+results/round6/C4 Brent=4096 triangles=[21, 21, 7] representative
+splits=6339 nodes=17988 depth=8 flips=77832 reductions=6339 pending=0 distinct_returns=1 original=true
