@@ -19,6 +19,10 @@ impl Rng {
 
 // Strassen's seven products in trace order, followed by a Kronecker square.
 fn strassen() -> Scheme {
+    product(false, false)
+}
+
+fn product(outer_school: bool, inner_school: bool) -> Scheme {
     let v = [
         [9u16, 9, 9],
         [12, 1, 10],
@@ -29,8 +33,12 @@ fn strassen() -> Scheme {
         [10, 12, 1],
     ];
     let mut out = vec![];
-    for a in v {
-        for b in v {
+    let school = std::array::from_fn::<_, 8, _>(|t| {
+        let (i, j, k) = (t / 4, t / 2 % 2, t % 2);
+        [1 << (2 * i + j), 1 << (2 * j + k), 1 << (2 * k + i)]
+    });
+    for a in if outer_school { &school[..] } else { &v[..] } {
+        for b in if inner_school { &school[..] } else { &v[..] } {
             out.push(std::array::from_fn(|l| {
                 let mut x = 0;
                 for i in 0..4 {
@@ -255,20 +263,7 @@ pub(super) fn run(args: Vec<String>) {
     start.sort_unstable();
     let g = group();
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../results");
-    let mut reps = vec![];
-    for name in [
-        "4x4x4_47_f2_157_166",
-        "4x4x4_47_f2_158_166",
-        "round6/C4",
-        "4x4x4_47_f2_163_168",
-        "round6/KM47",
-        "round6/AT47",
-    ] {
-        let mut v = read(&root.join(name));
-        verify(&v);
-        v.sort_unstable();
-        reps.push((profile(&v), v));
-    }
+    let mut reps = catalog(&root);
     let (autos, starts) = if lifts == 0 {
         (0, vec![])
     } else {
@@ -397,3 +392,25 @@ mod tests {
         ]);
     }
 }
+
+type Fingerprint = [(usize, [usize; 5]); 3];
+fn catalog(root: &Path) -> Vec<(Fingerprint, Scheme)> {
+    let mut reps = vec![];
+    for name in [
+        "4x4x4_47_f2_157_166",
+        "4x4x4_47_f2_158_166",
+        "round6/C4",
+        "4x4x4_47_f2_163_168",
+        "round6/KM47",
+        "round6/AT47",
+    ] {
+        let mut v = read(&root.join(name));
+        verify(&v);
+        v.sort_unstable();
+        reps.push((profile(&v), v));
+    }
+    reps
+}
+
+#[path = "descent.rs"]
+pub(super) mod descent;
