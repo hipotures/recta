@@ -99,6 +99,10 @@ Including the pilot, Round 8 covered 49,600 walks and 3,657,601,590 flips. Of 12
 
 ### Parallel replay
 
+At `8211e54`, six workers reproduced the serial logs byte for byte for all 49,152 extended trials across 128 partial batches and 64 path batches. Both files also matched the committed copies. The replay adds no new walks to the counts above.
+
+The command `cargo test --release --locked --offline -- --skip rank_48_flip_components` passed 126 tests, including the new serial versus parallel regression. There were zero failures, zero ignored tests, one filtered test and zero warnings. The filter preserves the single-split exclusion. The sandbox lockfile matched the repository copy.
+
 RECTA_THREADS controls independent workers in --mix and --descend. The default is one. Each worker reuses a private membership index. Trial seeds depend only on the seed and trial number. A bounded channel per worker feeds a coordinator in trial order for stable class IDs, sample selection and resume offsets. Keep batch boundaries fixed to reproduce the logs. On one short comparison of partial trials 64–319, six workers took 0.563 seconds versus 3.186 seconds for one, with identical output. This timing depends on host load.
 
 Using the variables and data above, run these as batch payloads. Resume fresh discovery at 32832 for partial and 16448 for path.
