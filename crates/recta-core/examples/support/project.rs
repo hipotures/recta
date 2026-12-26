@@ -1,0 +1,398 @@
+//! Rank projection with a bounded exhaustive extension to helper sets.
+//! An exhausted node budget is never evidence of infeasibility.
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum Outcome {
+    Excluded,
+    Survives(Vec<u16>),
+    Limit,
+}
+
+#[derive(Clone, Copy, Default)]
+struct Span {
+    rows: [u64; 32],
+    rank: usize,
+}
+impl Span {
+    fn add(&mut self, mut x: u64) {
+        while x != 0 {
+            let p = &mut self.rows[x.trailing_zeros() as usize];
+            if *p == 0 {
+                *p = x;
+                self.rank += 1;
+                return;
+            }
+            x ^= *p;
+        }
+    }
+}
+
+#[derive(Default)]
+struct Profile {
+    anchor: Option<u64>,
+    differences: Vec<u64>,
+    blocked: bool,
+}
+impl Profile {
+    fn extend(&self, mut s: Span) -> Span {
+        for &v in &self.differences {
+            s.add(v);
+        }
+        s
+    }
+}
+struct Search {
+    d: Vec<u16>,
+    pool: usize,
+    original: usize,
+    k: usize,
+    labels: Vec<u64>,
+    profiles: Vec<Profile>,
+    anchored: Vec<u16>,
+    rich: Vec<u16>,
+    budget: usize,
+    exact: bool,
+}
+
+// After eliminating one anchor per anchored helper, the only other rows
+// use two helpers and a value of D, or three helpers. Three edges on a
+// triangle sum to an old relation in D. A triple uses three pairs which
+// cannot occur in any other triple or edge. Count the largest possible
+// independent family under these restrictions. Unanchored helpers can
+// only consume rows. The test enumerates every graph and triple packing.
+fn capacity(h: usize) -> usize {
+    [0, 0, 1, 2, 4, 7, 11][h]
+}
+impl Search {
+    fn pair(&mut self, x: u16, v: u64) {
+        let a = &mut self.profiles[x as usize];
+        if a.blocked {
+            return;
+        }
+        if let Some(old) = a.anchor {
+            if old != v {
+                if a.differences.is_empty() {
+                    self.rich.push(x);
+                }
+                a.differences.push(old ^ v);
+            }
+        } else {
+            self.anchored.push(x);
+            a.anchor = Some(v);
+        }
+    }
+    fn closes(&self) -> bool {
+        let mut d = self.d.clone();
+        let mut i = self.pool;
+        while i < d.len() {
+            let Some(j) =
+                (i..d.len()).find(|&j| d[..i].iter().any(|&a| d[..i].contains(&(a ^ d[j]))))
+            else {
+                return false;
+            };
+            d.swap(i, j);
+            i += 1;
+        }
+        true
+    }
+    // D includes every target, even one not yet reachable. Eliminate a
+    // chosen helper by its first pair in D. Every other representation
+    // contributes a difference of labels. Extend D, retaining the original
+    // labels modulo the growing span. There is no topological constraint
+    // on this elimination order. If a realization exists, some remaining
+    // helper has a pair in D (the earliest remaining gate).
+    //
+    // With h slots, the remaining rank is at most h times the largest
+    // individual gain plus capacity(h). Thus the first candidate in a
+    // feasible set, in descending gain order, passes the cutoff. Block
+    // earlier siblings for the entire subtree to enumerate each set once.
+    fn visit(&mut self, s: Span, h: usize) -> Outcome {
+        let need = self.k - s.rank;
+        if need == 0 && (!self.exact || self.closes()) {
+            return Outcome::Survives(self.d[self.original..].to_vec());
+        }
+        if h == 0 {
+            return Outcome::Excluded;
+        }
+        if self.budget == 0 {
+            return Outcome::Limit;
+        }
+        self.budget -= 1;
+        // An independent family of two-helper edges is triangle-free.
+        // For h <= 6, even including three-helper rows, the bound is
+        // capacity(h). See the exhaustive combinatorial test below.
+        let min = need.saturating_sub(capacity(h)).div_ceil(h);
+        let mut candidates = vec![];
+        let list = if min == 0 { &self.anchored } else { &self.rich };
+        for &x in list {
+            let a = &self.profiles[x as usize];
+            if a.blocked || a.differences.len() < min {
+                continue;
+            }
+            let gain = a.extend(s).rank - s.rank;
+            if gain >= min {
+                candidates.push((gain, x));
+            }
+        }
+        candidates.sort_unstable();
+        let mut result = Outcome::Excluded;
+        for &(_, x) in candidates.iter().rev() {
+            let a = &mut self.profiles[x as usize];
+            let next = a.extend(s);
+            let label = a.anchor.unwrap();
+            a.blocked = true;
+            if h == 1 {
+                self.d.push(x);
+                if !self.exact || self.closes() {
+                    result = Outcome::Survives(self.d[self.original..].to_vec());
+                }
+                self.d.pop();
+            } else {
+                let lengths = (self.rich.len(), self.anchored.len());
+                for i in 0..self.d.len() {
+                    self.pair(x ^ self.d[i], label ^ self.labels[i]);
+                }
+                self.d.push(x);
+                self.labels.push(label);
+                result = self.visit(next, h - 1);
+                self.d.pop();
+                self.labels.pop();
+                for (&y, &v) in self.d.iter().zip(&self.labels) {
+                    let a = &mut self.profiles[(x ^ y) as usize];
+                    if !a.blocked && a.anchor != Some(label ^ v) {
+                        a.differences.pop().unwrap();
+                    }
+                }
+                self.rich.truncate(lengths.0);
+                for y in self.anchored.drain(lengths.1..) {
+                    self.profiles[y as usize].anchor = None;
+                }
+            }
+            if result != Outcome::Excluded {
+                break;
+            }
+        }
+        for (_, x) in candidates {
+            self.profiles[x as usize].blocked = false;
+        }
+        result
+    }
+}
+
+/// Try to rule out all XOR programs using at most h distinct non-target
+/// intermediate values. In exact mode also check monotone closure and
+/// return helper values on success. A rank survivor alone is inconclusive.
+/// Repeated inputs, targets and input targets are free. The quotient is
+/// limited to 32 dimensions and the formal target set to 63 values.
+pub fn project(pool: &[u16], targets: &[u16], h: usize, budget: usize, exact: bool) -> Outcome {
+    assert!(h <= 6);
+    let mut d = pool.to_vec();
+    d.sort_unstable();
+    d.dedup();
+    let pool = d.len();
+    for &x in targets {
+        if !d.contains(&x) {
+            d.push(x);
+        }
+    }
+    if d.contains(&0) || d.len() - pool > 63 {
+        return Outcome::Limit;
+    }
+    let size = 1usize << (16 - d.iter().copied().max().unwrap_or(0).leading_zeros());
+    let mut pos = vec![usize::MAX; size];
+    let mut labels = vec![0; pool];
+    labels.extend((0..d.len() - pool).map(|i| 1u64 << i));
+    for (i, &x) in d.iter().enumerate() {
+        pos[x as usize] = i;
+    }
+    let mut base = [0u64; 63];
+    for (i, &x) in d.iter().enumerate() {
+        for (j, &y) in d[..i].iter().enumerate() {
+            let z = pos[(x ^ y) as usize];
+            if z >= j {
+                continue;
+            }
+            let mut r = labels[i] ^ labels[j] ^ labels[z];
+            while r != 0 {
+                let p = &mut base[r.trailing_zeros() as usize];
+                if *p == 0 {
+                    *p = r;
+                    break;
+                }
+                r ^= *p;
+            }
+        }
+    }
+    let mut k = 0;
+    for i in (0..d.len() - pool).rev() {
+        labels[pool + i] = if base[i] == 0 {
+            k += 1;
+            1 << (k - 1)
+        } else {
+            let mut v = base[i] ^ (1 << i);
+            let mut a = 0;
+            while v != 0 {
+                a ^= labels[pool + v.trailing_zeros() as usize];
+                v &= v - 1;
+            }
+            a
+        };
+    }
+    if k > 32 {
+        return Outcome::Limit;
+    }
+    let mut search = Search {
+        original: d.len(),
+        pool,
+        k,
+        d,
+        labels,
+        profiles: (0..size).map(|_| Profile::default()).collect(),
+        anchored: vec![],
+        rich: vec![],
+        budget,
+        exact,
+    };
+    for &x in &search.d {
+        search.profiles[x as usize].blocked = true;
+    }
+    for i in 0..search.d.len() {
+        for j in 0..i {
+            search.pair(
+                search.d[i] ^ search.d[j],
+                search.labels[i] ^ search.labels[j],
+            );
+        }
+    }
+    search.visit(Span::default(), h)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn edge_capacity() {
+        for n in 1usize..=6 {
+            let pairs: Vec<_> = (0..n)
+                .flat_map(|i| (0..i).map(move |j| (1usize << i) | (1 << j)))
+                .collect();
+            let triples: Vec<_> = (0usize..1 << n).filter(|x| x.count_ones() == 3).collect();
+            let mut max = 0;
+            for set in 0usize..1 << pairs.len() {
+                let mut free = vec![];
+                let mut valid = true;
+                for &t in &triples {
+                    let degree = pairs
+                        .iter()
+                        .enumerate()
+                        .filter(|&(i, p)| set >> i & 1 == 1 && p & t == *p)
+                        .count();
+                    if degree == 3 {
+                        valid = false;
+                        break;
+                    }
+                    if degree == 0 {
+                        free.push(t);
+                    }
+                }
+                if valid {
+                    // Two all-helper triangles cannot share a pair.
+                    fn count(rest: &[usize]) -> usize {
+                        let Some((&x, tail)) = rest.split_first() else {
+                            return 0;
+                        };
+                        count(tail).max(
+                            1 + count(
+                                &tail
+                                    .iter()
+                                    .copied()
+                                    .filter(|y| (x & y).count_ones() < 2)
+                                    .collect::<Vec<_>>(),
+                            ),
+                        )
+                    }
+                    max = max.max(set.count_ones() as usize + count(&free));
+                }
+            }
+            assert_eq!(max, capacity(n));
+        }
+    }
+
+    #[test]
+    fn planted_dependent() {
+        let mut seed = 1234567u32;
+        let mut pick = |n: usize| {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            (seed >> 8) as usize % n
+        };
+        for r in 0..300 {
+            let n = 7 + pick(10);
+            let mut p: Vec<u16> = (0..n).map(|i| 1 << i).collect();
+            p.extend([3, 5, 12, 12]);
+            let mut v = p.clone();
+            let mut t = vec![];
+            let h = 4 + r % 3;
+            let mut used = 0;
+            for _ in 0..28 {
+                let x = v[pick(v.len())] ^ v[pick(v.len())];
+                if x == 0 || v.contains(&x) {
+                    continue;
+                }
+                if used < h && (used == 0 || pick(3) == 0) {
+                    used += 1;
+                } else {
+                    t.push(x);
+                }
+                v.push(x);
+            }
+            assert!(
+                matches!(project(&p, &t, h, 5000, false), Outcome::Survives(_)),
+                "{p:?} {t:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn subset_dp() {
+        for p in [
+            vec![1u16, 2, 4, 8],
+            vec![1, 2, 4, 8, 3, 5],
+            vec![1, 2, 4, 7],
+        ] {
+            let start = p.iter().fold(0usize, |s, x| s | 1 << x);
+            let mut cost = vec![100usize; 65536];
+            cost[start] = 0;
+            for mask in start..65536 {
+                if cost[mask] == 100 {
+                    continue;
+                }
+                for i in 1..16 {
+                    for j in 1..i {
+                        if mask >> i & mask >> j & 1 != 0 {
+                            let m = mask | 1 << (i ^ j);
+                            cost[m] = cost[m].min(cost[mask] + 1);
+                        }
+                    }
+                }
+            }
+            for mask in (0..65536).rev() {
+                for i in 1..16 {
+                    cost[mask] = cost[mask].min(cost[mask | 1 << i]);
+                }
+            }
+            for mask in (2..65536).step_by(34) {
+                let t: Vec<_> = (1..16).filter(|x| mask >> x & 1 == 1).collect();
+                for h in 0..=6 {
+                    let sat = cost[mask] <= h + (mask & !start).count_ones() as usize;
+                    let result = project(&p, &t, h, 10000, true);
+                    assert_ne!(result, Outcome::Limit);
+                    assert_eq!(
+                        matches!(result, Outcome::Survives(_)),
+                        sat,
+                        "{p:?} {t:?} {h}"
+                    );
+                }
+            }
+        }
+    }
+}

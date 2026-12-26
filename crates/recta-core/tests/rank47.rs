@@ -687,3 +687,71 @@ fn c3_two_signal_exchanges_cannot_reach_a_two_xor_right_boundary() {
     }
     assert_eq!(counts, [0, 0, 0, 2, 9]);
 }
+
+#[path = "../examples/support/project.rs"]
+mod project;
+
+// Replay independently of the depth-four cache, starting only with the
+// mandatory nonunit outputs. One entry per leg and ordered frame pair.
+#[test]
+fn distance_two_optimality() {
+    use project::{Outcome, project};
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../results");
+    let fs: Vec<_> = gl::frames().into_iter().take_while(|x| x.2 <= 2).collect();
+    assert_eq!(fs[49], ([1, 3, 4, 12], [3, 2, 12, 8], 2));
+    for name in ["4x4x4_47_f2_157_166", "4x4x4_47_f2_158_166"] {
+        let b = verify_bundle(&root.join(name), F2, Some((4, 4, 4))).unwrap();
+        assert_eq!((b.brent_ok, b.one_shot()), (4096, 166));
+        let t: Vec<_> = (0..3).map(|l| gl::leg(&b, l).0).collect();
+        for row in &t {
+            assert!(
+                row.iter()
+                    .enumerate()
+                    .all(|(i, x)| *x != 0 && !row[..i].contains(x))
+            );
+        }
+        let mut open = vec![];
+        let mut data = std::collections::BTreeMap::new();
+        let mut counts = [0; 3];
+        for (i, &(_, _, d)) in fs.iter().enumerate() {
+            for (j, &(_, _, e)) in fs.iter().enumerate() {
+                for (k, &(_, _, f)) in fs.iter().enumerate() {
+                    if d + e + f > 2 {
+                        break;
+                    }
+                    counts[d + e + f] += 1;
+                    let ids = [(0, i, j), (1, j, k), (2, k, i)];
+                    for id @ (l, x, y) in ids {
+                        data.entry(id).or_insert_with(|| {
+                            let u = gl::units(fs[x].0, fs[y].1);
+                            let base = t[l].iter().filter(|x| !u.contains(x)).count();
+                            (base, base)
+                        });
+                    }
+                    open.push(ids);
+                }
+            }
+        }
+        assert_eq!(counts, [1, 36, 684]);
+        for h in 0..=6 {
+            let mut tried = std::collections::BTreeSet::new();
+            open.retain(|ids| {
+                for id @ (l, x, y) in [ids[1], ids[0], ids[2]] {
+                    if ids.iter().map(|i| data[i].1).sum::<usize>() >= 135 {
+                        return false;
+                    }
+                    let (base, cost) = data.get_mut(&id).unwrap();
+                    if *cost == *base + h && tried.insert(id) {
+                        let u = gl::units(fs[x].0, fs[y].1);
+                        let budget = if h == 6 { 2500000 } else { 100000 };
+                        if project(&u, &t[l], h, budget, true) == Outcome::Excluded {
+                            *cost += 1;
+                        }
+                    }
+                }
+                ids.iter().map(|i| data[i].1).sum::<usize>() < 135
+            });
+        }
+        assert!(open.is_empty());
+    }
+}
