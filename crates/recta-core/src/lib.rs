@@ -12,6 +12,7 @@
 
 pub mod algebra;
 pub mod backend;
+pub mod basis_exchange;
 pub mod bundle;
 pub mod catalog_f2;
 pub mod circuit;
