@@ -49,6 +49,12 @@ The replay recomputes the 37 local triples independently. It excludes h9 on all 
 
 [Polishing](round7/polish.txt) used basis exchange, bounded exact helper subsets and the SAT-LNS algebraic pre-solver on stratified windows with at most two helpers. Each of the original and reflected runs examined 10,585 windows across 39 cached legs covering all 19 triples. Every candidate was evaluated against the leg targets. Joined costs were 168 once, 170 twelve times and 172 six times. Both runs gave identical numerical logs. Only the existing verified bundles are claimed as records.
 
+## Release verification
+
+Agent Angel test `cf0feadf-9f5d-4330-9c80-7dae28c5d0ae` ran `cargo test --release --locked --offline` on a staged copy of `aa2485e` with vendored dependencies and one test thread. It exited with status 0. **124 passed, 0 failed, 0 ignored, 0 filtered out, 0 warnings.** The source files and lockfile matched the checkout. The lockfile also matched `198d3f2`.
+
+Round 7 added four tests. The other two passes beyond the Round 6 baseline of 118 came from running the suite without the two Round 6 filters. This included `repeated_pair_dictionary_plus_three_arbitrary_helpers` and `rank_48_flip_components`. The latter repeated the single-split regression on C3, 166b and C5 contrary to the do-not-repeat instruction. These checks are excluded from the discovery counts.
+
 ## Replay
 
 From the repository root in Bash, with the locked release examples built, these commands compare the five logs byte for byte.
