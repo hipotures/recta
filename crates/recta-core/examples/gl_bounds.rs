@@ -1,5 +1,6 @@
 //! Cache whole-leg lower bounds across coupled transvection paths.
 //! Run gl_bounds INPUT DEPTH on either verified rank-47 total-166 seed.
+//! Use gl_bounds --round5 DEPTH INPUT... for the sorted frontier replay.
 //! Open triples are inconclusive. The output transposition adds 31 XORs.
 use recta_core::{algebra::RingKind::F2, bundle::verify_bundle, sat_lns::*};
 use std::path::Path;
@@ -115,12 +116,19 @@ fn excludes(p: [u16; 16], t: &[u16], q: usize) -> bool {
         PreReduceResult::FastUnsat { .. }
     )
 }
-fn main() {
-    let args: Vec<_> = std::env::args().skip(1).collect();
-    assert_eq!(args.len(), 2, "expected INPUT DEPTH");
-    let b = verify_bundle(Path::new(&args[0]), F2, Some((4, 4, 4))).unwrap();
+#[path = "support/project.rs"]
+mod project;
+
+struct Seed {
+    targets: Vec<Vec<u16>>,
+    data: Vec<Bound>,
+    upper: Vec<usize>,
+    open: Vec<[usize; 3]>,
+}
+fn round4(path: &str, depth: usize) -> Seed {
+    let b = verify_bundle(Path::new(path), F2, Some((4, 4, 4))).unwrap();
     assert_eq!(b.one_shot(), 166);
-    let depth: usize = args[1].parse().unwrap();
+    let mut open = vec![];
     assert!(depth <= 18);
     let mut fs = frames();
     fs.retain(|f| f.2 <= depth);
@@ -175,6 +183,9 @@ fn main() {
                     let ids = [i * n + j, (n + j) * n + k, (2 * n + k) * n + i];
                     let sum = ids.iter().map(|&id| data[id].cost).sum::<usize>();
                     if sum < 135 {
+                        if limit == 5 {
+                            open.push([i, j, k]);
+                        }
                         if dep <= 2 && limit == 5 {
                             println!("open ({i},{j},{k}) bound={}", sum + 31);
                         }
@@ -223,5 +234,145 @@ fn main() {
             }
         }
         println!("h<={limit} tried={count} unsat={unsat}");
+    }
+    Seed {
+        data,
+        upper,
+        open,
+        targets,
+    }
+}
+
+fn ids([i, j, k]: [usize; 3], n: usize) -> [usize; 3] {
+    [i * n + j, (n + j) * n + k, (2 * n + k) * n + i]
+}
+
+fn sweep(seeds: &mut [Seed], depth: usize) {
+    use project::{Outcome, project};
+    let fs: Vec<_> = frames().into_iter().take_while(|x| x.2 <= depth).collect();
+    let n = fs.len();
+    let mut todo = vec![];
+    for (index, s) in seeds.iter().enumerate() {
+        for &f in &s.open {
+            let legs = ids(f, n);
+            let sum = 31 + legs.iter().map(|&id| s.data[id].cost).sum::<usize>();
+            // With unknown upper costs, order by the smallest unresolved
+            // helper budget (gap above mandatory nonunit gates).
+            let gap = legs
+                .iter()
+                .filter(|&&id| s.upper[id] > s.data[id].cost)
+                .map(|&id| s.data[id].cost - s.data[id].base)
+                .min()
+                .unwrap_or(0);
+            todo.push((sum, gap, index, f));
+        }
+    }
+    todo.sort_unstable();
+    for index in 0..seeds.len() {
+        let mut hist = std::collections::BTreeMap::new();
+        for &(q, _, i, _) in &todo {
+            if index == i {
+                *hist.entry(q).or_insert(0) += 1;
+            }
+        }
+        println!("seed={index} initial={hist:?}");
+    }
+    // Never use a rank survivor as an upper bound. Only exact closure
+    // establishes feasibility. Charge each frame to the first decisive pass.
+    for (h, exact, limit) in [
+        (4, false, 100_000),
+        (5, false, 200_000),
+        (4, true, 100_000),
+        (5, true, 200_000),
+        (6, false, 2_500_000),
+        (6, true, 2_500_000),
+    ] {
+        let mut tried = std::collections::BTreeSet::new();
+        let mut stats = vec![[0usize; 6]; seeds.len()];
+        todo.retain(|&(_, _, index, f)| {
+            let s = &mut seeds[index];
+            let stat = &mut stats[index];
+            let mut legs = ids(f, n);
+            let mut sum = 31 + legs.iter().map(|&id| s.data[id].cost).sum::<usize>();
+            if sum >= 166 {
+                stat[1] += 1;
+                return false;
+            }
+            legs.sort_by_key(|&id| {
+                (
+                    s.upper[id] - s.data[id].cost,
+                    s.data[id].cost - s.data[id].base,
+                    id,
+                )
+            });
+            for id in legs {
+                let b = s.data[id];
+                let q = (b.base + h).min(165 - sum + b.cost).min(s.upper[id] - 1);
+                if q < b.cost || !tried.insert((index, id, q)) {
+                    continue;
+                }
+                let l = id / n / n;
+                let p = units(fs[id / n % n].0, fs[id % n].1);
+                stat[2] += 1;
+                match project(&p, &s.targets[l], q - b.base, limit, exact) {
+                    Outcome::Excluded => {
+                        stat[3] += 1;
+                        sum += q + 1 - b.cost;
+                        s.data[id].cost = q + 1;
+                    }
+                    Outcome::Survives(xs) if exact => {
+                        s.upper[id] = b.base + xs.len();
+                        assert!(s.upper[id] >= b.cost);
+                    }
+                    Outcome::Survives(_) => {}
+                    Outcome::Limit => stat[4] += 1,
+                }
+                if sum >= 166 {
+                    stat[0] += 1;
+                    return false;
+                }
+            }
+            stat[5] += 1;
+            true
+        });
+        for (index, [direct, cached, queries, excluded, capped, open]) in
+            stats.into_iter().enumerate()
+        {
+            println!(
+                "seed={index} h<={h} exact={exact} direct={direct} cached={cached} queries={queries} excluded={excluded} capped={capped} open={open}"
+            );
+        }
+        if todo.is_empty() {
+            break;
+        }
+    }
+    for (i, s) in seeds.iter().enumerate() {
+        for &f in &s.open {
+            if f.iter().map(|&x| fs[x].2).sum::<usize>() == 2 {
+                let by = ids(f, n).map(|id| s.data[id].cost);
+                println!(
+                    "seed={i} distance-two {f:?} bounds={by:?} total={}",
+                    by.iter().sum::<usize>() + 31
+                );
+            }
+        }
+    }
+    for (q, _, index, f) in todo {
+        let s = &seeds[index];
+        let by = ids(f, n).map(|id| (s.data[id].base, s.data[id].cost, s.upper[id].min(99)));
+        println!("seed={index} remaining {f:?} initial={q} legs={by:?}");
+    }
+}
+
+fn main() {
+    let args: Vec<_> = std::env::args().skip(1).collect();
+    if args.first().is_some_and(|x| x == "--round5") {
+        assert!(args.len() >= 3, "expected --round5 DEPTH INPUT...");
+        let depth = args[1].parse().unwrap();
+        let mut seeds: Vec<_> = args[2..].iter().map(|p| round4(p, depth)).collect();
+        sweep(&mut seeds, depth);
+    } else {
+        assert_eq!(args.len(), 2, "expected INPUT DEPTH");
+        round4(&args[0], args[1].parse().unwrap());
     }
 }
