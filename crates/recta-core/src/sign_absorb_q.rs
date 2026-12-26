@@ -18,6 +18,7 @@
 use crate::algebra::RingKind;
 use crate::bundle::{eval_slp_to_matrix, verify_bundle};
 use crate::format::{Expr, SlpStats, SmsMatrix, parse_slp_statements, write_atomic_text};
+use crate::sat_lns::{NodusBackend, SatBackend, SatResult};
 use crate::synth_q::{OptQConfig, synthesize_matrix};
 use crate::topology::PinMode;
 use anyhow::{Context, Result, bail};
@@ -951,6 +952,72 @@ impl BundleState {
         false
     }
 
+    /// Simultaneously orient all wires, basis coordinates and products. A
+    /// timeout or unsupported expression leaves the local incumbent intact.
+    fn try_zero_negations(&mut self) -> bool {
+        if self.score().2 == 0 {
+            return false;
+        }
+        let mut sat = NodusBackend::default();
+        let vars = self.ssas.each_ref().map(|s| {
+            (0..s.nodes.len()).map(|_| sat.new_var()).collect::<Vec<_>>()
+        });
+        let equal = |sat: &mut NodusBackend, x: i32, y: i32| {
+            sat.add_clause(&[-x, y]);
+            sat.add_clause(&[x, -y]);
+        };
+        for (s, v) in self.ssas.iter().zip(&vars) {
+            if s.out_nodes.contains(&None) {
+                return false;
+            }
+            for (node, &z) in s.nodes.iter().zip(v) {
+                match node.op {
+                    SsaOp::Input => (),
+                    SsaOp::Copy(a) => equal(&mut sat, z, v[a]),
+                    SsaOp::Neg(a) => equal(&mut sat, z, -v[a]),
+                    SsaOp::Bin { op, a, b } => {
+                        // At least one operand must have the result's sign
+                        // after incorporating the original subtraction.
+                        let x = v[a];
+                        let y = if op == '-' { -v[b] } else { v[b] };
+                        sat.add_clause(&[x, y, -z]);
+                        sat.add_clause(&[-x, -y, z]);
+                    }
+                    SsaOp::Opaque(_) => return false,
+                }
+            }
+        }
+        let out = |f: usize, k: usize| vars[f][self.ssas[f].out_nodes[k].unwrap()];
+        for (src, dst) in [(3, 0), (4, 1), (2, 5)] {
+            for i in 0..self.ssas[src].n_out {
+                equal(&mut sat, out(src, i), vars[dst][i]);
+            }
+        }
+        for r in 0..self.ssas[0].n_out {
+            sat.add_xor(out(0, r), out(1, r), vars[2][r]);
+        }
+        for f in [3, 4] {
+            for &x in &vars[f][..self.ssas[f].n_in] {
+                sat.add_clause(&[-x]);
+            }
+        }
+        for k in 0..self.ssas[5].n_out {
+            sat.add_clause(&[-out(5, k)]);
+        }
+        let SatResult::Sat(model) = sat.solve(500) else { return false };
+        for (f, v) in vars.iter().enumerate() {
+            let bits: Vec<u8> = v.iter().map(|&x| model[x as usize] as u8).collect();
+            let s = &self.ssas[f];
+            self.in_flips[f].copy_from_slice(&bits[..s.n_in]);
+            for (k, id) in s.out_nodes.iter().enumerate() {
+                self.out_flips[f][k] = bits[id.unwrap()];
+            }
+            debug_assert!((0..bits.len()).all(|i| s.node_cost(i, &bits).1 == 0));
+            self.solved[f] = (self.solved[f].0, 0, bits);
+        }
+        true
+    }
+
     fn emit_all(&self) -> Result<[String; 6]> {
         let mut out = Vec::with_capacity(6);
         for i in 0..6 {
@@ -1088,6 +1155,7 @@ pub fn run_sign_absorb_q(cfg: &SignAbsorbConfig) -> Result<SignAbsorbSummary> {
         }
     }
 
+    moves_accepted += usize::from(state.try_zero_negations());
     let mut emitted = state.emit_all()?;
     let mut opt_fallback_hits = 0usize;
     if cfg.opt_fallback && (state.core_totals().1 > 0 || state.cob_totals().1 > 0) {
@@ -1120,6 +1188,7 @@ pub fn run_sign_absorb_q(cfg: &SignAbsorbConfig) -> Result<SignAbsorbSummary> {
                     break;
                 }
             }
+            moves_accepted += usize::from(state2.try_zero_negations());
             emitted = state2.emit_all()?;
         }
     }
@@ -1163,6 +1232,28 @@ pub fn run_sign_absorb_q(cfg: &SignAbsorbConfig) -> Result<SignAbsorbSummary> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn simultaneous_signs_cross_all_three_basis_boundaries() {
+        let id = SsaSlp::parse("o0:=i0;\n", Some(1), Some(1)).unwrap();
+        let neg = SsaSlp::parse("o0:=-i0;\n", Some(1), Some(1)).unwrap();
+        // Two minus signs cancel in the tensor. Neither can be removed by
+        // moving it to a single core factor without increasing core cost.
+        let mut st = BundleState::from_slps([
+            id.clone(), id.clone(), id.clone(), neg.clone(), id.clone(), neg.clone(),
+        ]);
+        assert_eq!(st.score(), (0, 2, 2, 0));
+        assert!(st.try_zero_negations());
+        assert_eq!(st.score(), (0, 0, 0, 0));
+        assert!(st.emit_all().unwrap().iter().all(|s| s == "o0:=i0;\n"));
+        // An odd number of sign inversions cannot disappear in a chain
+        // consisting entirely of copies and negations.
+        st = BundleState::from_slps([
+            id.clone(), id.clone(), id.clone(), id.clone(), id, neg,
+        ]);
+        assert!(!st.try_zero_negations());
+        assert_eq!(st.score(), (0, 1, 1, 0));
+    }
 
     #[test]
     fn ssa_temp_overwrite_is_not_corrupted() {
