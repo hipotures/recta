@@ -187,6 +187,27 @@ impl Dictionary {
             );
         }
         let mut triangles = vec![];
+        if ring == RingKind::F2 {
+            let packed: Vec<u16> = forms
+                .iter()
+                .map(|f| f.iter().rev().fold(0, |a, &b| (a << 1) | b as u16))
+                .collect();
+            let mut index = [0u8; 65536];
+            for (i, &x) in packed.iter().enumerate() {
+                for (j, &y) in packed[..i].iter().enumerate() {
+                    let k = index[(x ^ y) as usize] as usize;
+                    if k != 0 && k <= j {
+                        triangles.push((1u128 << i) | (1 << j) | (1 << (k - 1)));
+                    }
+                }
+                index[x as usize] = (i + 1) as u8;
+            }
+            return Ok(Self {
+                forms,
+                ring,
+                relations: triangles,
+            });
+        }
         for (i, &x) in forms.iter().enumerate() {
             for (j, &y) in forms[..i].iter().enumerate() {
                 for &sign in signs {
@@ -355,10 +376,7 @@ fn load_leg(b: &BundleVerifyReport, leg: usize) -> Result<Leg> {
     let cob = parse(leg + 3)?;
     let core = parse(leg)?;
     let n = cob.n_in;
-    ensure!(
-        n <= 16 && cob.outputs.len() == n && b.rank >= n,
-        "expected square bases of size <=16"
-    );
+    ensure!(n <= 16 && b.rank >= n, "expected input size <=16");
     let units: Vec<Form> = (0..n)
         .map(|i| {
             let mut a = [0; 16];
@@ -511,7 +529,10 @@ pub fn run_exchange(b: &BundleVerifyReport, out: &Path, opt: &Search) -> Result<
         opt.width > 0 && opt.depth > 0,
         "width and depth must be positive"
     );
-    ensure!(b.is_cob_bundle, "requires six factors");
+    ensure!(
+        b.is_cob_bundle && b.d == [b.m * b.k, b.k * b.n, b.m * b.n],
+        "exchange requires square boundaries"
+    );
     ensure!(!out.exists(), "choose a new output directory");
     let mut texts = b
         .legs
@@ -587,6 +608,59 @@ fn publish(
 mod tests {
     use super::*;
     use crate::bundle::eval_slp_to_matrix;
+    // Each shared axis has 12 moves, each affecting two legs. The two
+    // unchanged 166 costs are tight by tests/rank47.rs. Here even changing
+    // either leg in isolation cannot save a gate at distance one.
+    #[test]
+    fn one_transvection_cannot_beat_either_166_frame() {
+        use crate::sat_lns::{PreReduceResult, Window, eval_dag_f2, pre_reduce_window_f2};
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../results");
+        let units = eval_dag_f2(&[], 16);
+        let mut checked = 0;
+        for name in ["4x4x4_47_f2_158_166", "4x4x4_47_f2_157_166"] {
+            let b = verify_bundle(&root.join(name), RingKind::F2, Some((4, 4, 4))).unwrap();
+            for l in 0..3 {
+                let leg = load_leg(&b, l).unwrap();
+                let cost = b.legs[l].stats.add_sub + b.legs[l + 3].stats.add_sub
+                    - if l == 2 { 31 } else { 0 };
+                for axis in [l, (l + 1) % 3] {
+                    for i in 0..4 {
+                        for j in 0..4 {
+                            if i == j {
+                                continue;
+                            }
+                            let step = Step {
+                                axis,
+                                i,
+                                j,
+                                sign: 1,
+                            };
+                            let (_, _, tt) = leg.transformed(l, &[step]).unwrap();
+                            let rows: Vec<u64> = tt
+                                .iter()
+                                .map(|x| x.iter().rev().fold(0, |v, &z| v * 2 + z as u64))
+                                .collect();
+                            let w = Window {
+                                kept_mask: vec![],
+                                kept_old_ids: vec![],
+                                q_rem: cost - 1,
+                                t_rem: rows.iter().filter(|x| !x.is_power_of_two()).count(),
+                            };
+                            assert!(
+                                matches!(
+                                    pre_reduce_window_f2(&w, &[], &units, 16, &rows),
+                                    PreReduceResult::FastUnsat { .. }
+                                ),
+                                "{name} leg {l} {step:?}"
+                            );
+                            checked += 1;
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!(checked, 144);
+    }
 
     #[test]
     fn exact_subsets_match_brute_force() {
@@ -780,6 +854,9 @@ fn sandwich_leg(
 ) -> Result<(Pair, Option<(String, String)>)> {
     let (forms, basis, targets) = data.transformed(leg, path)?;
     let d = Dictionary::new(forms, data.ring, 0)?;
+    if data.ring == RingKind::F2 {
+        return binary_cut(&d, data, leg, &basis, &targets, obj, exact, nodes);
+    }
     let inputs = d.mask(&data.units);
     let required = d.mask(&targets);
     let all = (1u128 << d.forms.len()) - 1;
@@ -826,11 +903,12 @@ pub fn run_sandwich(b: &BundleVerifyReport, out: &Path, opt: &Search) -> Result<
     );
     ensure!(
         b.is_cob_bundle
-            && b.d == [b.m * b.k, b.k * b.n, b.m * b.n]
+            && (b.d == [b.m * b.k, b.k * b.n, b.m * b.n]
+                || (b.ring == RingKind::F2 && opt.objective == Objective::Total))
             && b.legs
                 .iter()
                 .all(|l| l.stats.shifts + l.stats.scalings == 0),
-        "requires square bases without scalar operations"
+        "requires additive square bases or a binary total-cost search"
     );
     ensure!(
         opt.width > 0 && opt.depth > 0,
@@ -871,7 +949,7 @@ pub fn run_sandwich(b: &BundleVerifyReport, out: &Path, opt: &Search) -> Result<
     for depth in 0..=opt.depth {
         let mut ranked = Vec::new();
         for path in paths {
-            let mut score = (b.rank - b.d[2], 0);
+            let mut score = (b.rank - b.m * b.n, 0);
             for (leg, data) in legs.iter().enumerate() {
                 let local: Vec<_> = path
                     .iter()
@@ -895,7 +973,7 @@ pub fn run_sandwich(b: &BundleVerifyReport, out: &Path, opt: &Search) -> Result<
         examined += ranked.len();
         ranked.sort_unstable();
         for (_, path) in ranked.iter().take(opt.width) {
-            let mut score = (b.rank - b.d[2], 0);
+            let mut score = (b.rank - b.m * b.n, 0);
             let mut candidate = vec![String::new(); 6];
             for (leg, data) in legs.iter().enumerate() {
                 let (cost, witness) =
@@ -943,4 +1021,87 @@ pub fn run_sandwich(b: &BundleVerifyReport, out: &Path, opt: &Search) -> Result<
         publish(b, out, opt.objective, &texts)?;
     }
     Ok(())
+}
+
+// Slide the boundary through reversible XOR triangles before ranking a
+// transvection path. Each step replaces one live input by a reachable sum.
+// Dropping that input is free only if we can still close on all targets.
+fn binary_cut(
+    d: &Dictionary,
+    data: &Leg,
+    leg: usize,
+    basis: &[Form],
+    targets: &[Form],
+    obj: Objective,
+    exact: bool,
+    nodes: &mut usize,
+) -> Result<(Pair, Option<(String, String)>)> {
+    let inputs = d.mask(&data.units);
+    let required = d.mask(targets);
+    let all = (1u128 << d.forms.len()) - 1;
+    let mut best = None;
+    for start in [inputs, d.mask(basis)] {
+        if start.count_ones() != inputs.count_ones() {
+            continue;
+        }
+        let solve = |a, t, nodes: &mut usize| -> Option<Mask> {
+            let h = d.shrink(a, t, all)?;
+            if !exact {
+                return Some(h);
+            }
+            // Bound the extra subset search on dense imported dictionaries.
+            let mut allowed = h;
+            for i in bits(all & !(a | h)).take(6) {
+                allowed |= 1 << i;
+            }
+            d.minimum(a, t, allowed, nodes)
+        };
+        let mut rows = start;
+        let mut h = solve(rows, required, nodes).context("unreachable targets")?;
+        let mut c = solve(inputs, rows, nodes).context("unreachable basis")?;
+        loop {
+            let cost = (h.count_ones() as usize, c.count_ones() as usize);
+            if best.is_none_or(|(old, _, _, _)| obj.key(cost) < obj.key(old)) {
+                best = Some((cost, rows, h, c));
+            }
+            let mut next = None;
+            for &tri in &d.relations {
+                let new = tri & !rows;
+                if !new.is_power_of_two() || new & h == 0 {
+                    continue;
+                }
+                for drop in bits(tri & rows & !required) {
+                    let cand = (rows ^ (1 << drop)) | new;
+                    if required & !d.close(cand, h, |_, _, _| {}) == 0 {
+                        next = Some((cand, new));
+                        break;
+                    }
+                }
+                if next.is_some() {
+                    break;
+                }
+            }
+            let Some((cand, new)) = next else {
+                break;
+            };
+            rows = cand;
+            h ^= new;
+            c |= new & !inputs;
+        }
+    }
+    let (cost, rows, mut h, mut c) = best.context("missing square cut")?;
+    if !exact {
+        return Ok((cost, None));
+    }
+    h = d.minimum(rows, required, h, nodes).context("lost core")?;
+    c = d.minimum(inputs, rows, c, nodes).context("lost basis")?;
+    let cost = (h.count_ones() as usize, c.count_ones() as usize);
+    let frame: Vec<_> = bits(rows).map(|i| d.forms[i]).collect();
+    Ok((
+        cost,
+        Some((
+            d.emit(&frame, targets, h, leg == 2),
+            d.emit(&data.units, &frame, c, leg == 2),
+        )),
+    ))
 }
