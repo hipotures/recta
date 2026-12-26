@@ -1,5 +1,5 @@
 //! A restricted lower bound on square-basis cores for the committed C5 tensor.
-//! See results/ROUND2.md for the projection and rank argument.
+//! See results/ROUND2.md and results/ROUND3.md for the projection and rank argument.
 use recta_core::{
     algebra::RingKind::F2,
     bundle::verify_bundle,
@@ -207,14 +207,12 @@ fn certify(leg: usize, targets: &[u64], signals: &[u64]) {
     let limit = [6, 6, 14][leg];
     d.check(leg, &d.base, &[], limit);
     let mut cases = 0;
-    for links in outside.iter().filter(|a| a.len() >= 2) {
+    let mut profiles = vec![];
+    for (x, links) in outside.iter().enumerate() {
         // Distinct pairs for one outside value have disjoint endpoints.
-        // Zero or one incident equation gives no projected constraint.
+        // Keep one anchor even for zero gain, for a possible joint equation.
         assert!(links.len() < usize::BITS as usize);
         for mask in 1usize..(1 << links.len()) {
-            if mask.count_ones() < 2 {
-                continue;
-            }
             let mut s = d.base.clone();
             let mut forced = vec![];
             let (a, b) = links[mask.trailing_zeros() as usize];
@@ -230,10 +228,100 @@ fn certify(leg: usize, targets: &[u64], signals: &[u64]) {
                 }
                 s.insert(d.reps[i] ^ d.reps[j] ^ d.reps[a] ^ d.reps[b]);
             }
+            if forced.len() <= limit - 2 {
+                let mut span = d.base.clone();
+                for &h in &forced {
+                    d.add(&mut span, h);
+                }
+                let gain = s.rank - span.rank;
+                // Keep a basis of differences modulo the forced rows. Removing
+                // redundant links can only reduce the forced set, which
+                // preserves independence. d.check can buy those helpers back.
+                if mask.count_ones() as usize == gain + 1 {
+                    let mut rows = vec![];
+                    for (p, &(i, j)) in links.iter().enumerate() {
+                        if mask >> p & 1 == 1 && (i, j) != (a, b) {
+                            rows.push(d.reps[i] ^ d.reps[j] ^ d.reps[a] ^ d.reps[b]);
+                        }
+                    }
+                    profiles.push((x as u64, d.reps[a] ^ d.reps[b], forced.clone(), rows));
+                }
+            }
+            if mask.count_ones() < 2 {
+                continue;
+            }
             d.check(leg, &s, &forced, limit - 1);
             cases += 1;
         }
     }
+    // A full solution must contribute at least three new dimensions.
+    // Twelve W helpers have rank at most 28 even with exceptional
+    // triangles. Four input helpers have rank at most 28 as well.
+    if leg == 2 {
+        for high in 0..=7 {
+            for low in 0..=12 - high {
+                let medium = 12 - high - low;
+                assert!((3 + 3 * high).min(7) + 2 * medium + low + low / 2 <= 28);
+            }
+        }
+    }
+    let mut checks = 0;
+    let mut ids = vec![None; 65536];
+    for (i, &v) in values.iter().enumerate() {
+        ids[v as usize] = Some(i);
+    }
+    profiles.sort_by_key(|p| std::cmp::Reverse(p.3.len()));
+    let mut tested = 0usize;
+    for (i, (x, a, fx, rx)) in profiles.iter().enumerate() {
+        for (y, b, fy, ry) in &profiles[..i] {
+            if x == y {
+                continue;
+            }
+            if rx.len() + ry.len() < 2 {
+                break;
+            }
+            let edge = ids[(x ^ y) as usize];
+            if rx.len() + ry.len() + usize::from(edge.is_some()) < 3 {
+                continue;
+            }
+            let mut forced = fx.clone();
+            for &h in fy {
+                if !forced.contains(&h) {
+                    forced.push(h);
+                }
+            }
+            if forced.len() > limit - 2 {
+                continue;
+            }
+            tested += 1;
+            let mut s = d.base.clone();
+            for &h in &forced {
+                d.add(&mut s, h);
+            }
+            let initial = s.rank;
+            for &r in rx.iter().chain(ry) {
+                s.insert(r);
+            }
+            if s.rank >= initial + 3 {
+                d.check(leg, &s, &forced, limit - 2);
+                checks += 1;
+            }
+            if let Some(h) = edge {
+                if h >= 47 && !forced.contains(&h) {
+                    forced.push(h);
+                    d.add(&mut s, h);
+                }
+                if s.insert(a ^ b ^ d.reps[h]) {
+                    d.check(leg, &s, &forced, limit - 2);
+                    checks += 1;
+                }
+            }
+        }
+    }
+    eprintln!(
+        "profiles={} tested={tested} checks={checks}",
+        profiles.len()
+    );
     eprintln!(
         "leg={leg} reusable={} link subsets={cases}",
         values.len() - 47
@@ -241,7 +329,7 @@ fn certify(leg: usize, targets: &[u64], signals: &[u64]) {
 }
 
 #[test]
-fn repeated_pair_dictionary_plus_one_arbitrary_helper() {
+fn repeated_pair_dictionary_plus_two_arbitrary_helpers() {
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../results/4x4x4_47_f2_153_174");
     let b = verify_bundle(&path, F2, Some((4, 4, 4))).unwrap();
     assert_eq!((b.rank, b.core_ops(), b.brent_ok), (47, 153, 4096));
@@ -260,5 +348,55 @@ fn repeated_pair_dictionary_plus_one_arbitrary_helper() {
         let signals = eval_dag_f2(&c.gates, 16);
         let targets: Vec<_> = c.outputs.iter().map(|x| signals[x.unwrap()]).collect();
         certify(leg, &targets, &signals);
+    }
+}
+
+// An empty prefix allows every XOR circuit on the original 16 coordinates.
+// Composing the two SLPs witnesses the upper bound. P is transposed.
+#[test]
+fn standard_frame_costs_are_tight() {
+    use recta_core::sat_lns::{PreReduceResult, Window, pre_reduce_window_f2};
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../results");
+    for (name, costs) in [
+        ("4x4x4_47_f2_158_166", [43, 48, 44]),
+        ("4x4x4_47_f2_157_166", [44, 48, 43]),
+    ] {
+        let b = verify_bundle(&root.join(name), F2, Some((4, 4, 4))).unwrap();
+        assert_eq!((b.brent_ok, b.one_shot()), (4096, 166));
+        let units = eval_dag_f2(&[], 16);
+        for (i, cost) in costs.into_iter().enumerate() {
+            let mut rows = units.clone();
+            let mut gates = 0;
+            for k in [i + 3, i] {
+                let l = &b.legs[k];
+                let c = Circuit::from_slp_text(
+                    &std::fs::read_to_string(&l.slp_path).unwrap(),
+                    l.cols,
+                    l.rows,
+                    F2,
+                )
+                .unwrap();
+                let c = circuit_to_f2_circuit(&if i == 2 { c.transpose() } else { c }).unwrap();
+                gates += c.gates.len();
+                for (u, v) in c.gates {
+                    rows.push(rows[u] ^ rows[v]);
+                }
+                rows = c.outputs.iter().map(|x| rows[x.unwrap()]).collect();
+            }
+            assert_eq!(gates, cost);
+            let win = Window {
+                kept_mask: vec![],
+                kept_old_ids: vec![],
+                q_rem: cost - 1,
+                t_rem: rows.iter().filter(|x| !x.is_power_of_two()).count(),
+            };
+            assert!(
+                matches!(
+                    pre_reduce_window_f2(&win, &[], &units, 16, &rows),
+                    PreReduceResult::FastUnsat { .. }
+                ),
+                "{name} leg {i}"
+            );
+        }
     }
 }
