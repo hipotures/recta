@@ -915,6 +915,9 @@ fn structural_witnesses() {
                 let base = targets.iter().filter(|x| !units.contains(x)).count();
                 let actual = b.core_split[i] + b.cob_split[i] - if i == 2 { 31 } else { 0 };
                 for h in 0..=16 {
+                    if project::refine(&units, &targets, h, 100) == project::Outcome::Excluded {
+                        assert!(base + h < actual, "{path:?} leg {i} h={h}");
+                    }
                     if project::structural(&units, &targets, h, 100) == project::Outcome::Excluded {
                         assert!(base + h < actual, "{path:?} leg {i} h={h}");
                     }

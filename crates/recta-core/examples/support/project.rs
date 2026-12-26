@@ -49,6 +49,8 @@ impl Profile {
         s
     }
 }
+#[path = "cycles.rs"]
+mod cycles;
 struct Search {
     d: Vec<u16>,
     pool: usize,
@@ -61,6 +63,7 @@ struct Search {
     budget: usize,
     exact: bool,
     structural: bool,
+    refine: bool,
 }
 
 // Only pair sums need a profile. Slot zero is the default for unseen
@@ -122,6 +125,32 @@ impl Search {
             a.anchor = Some(v);
         }
     }
+    // Any realization has an earliest remaining helper. Its operands
+    // are in the closure of the input pool within D. Use this rule only
+    // when no positive individual gain is required of the next pivot.
+    fn reachable_pairs(&self) -> Vec<u16> {
+        let mut d = self.d.clone();
+        let mut i = self.pool;
+        let mut pairs = Vec::new();
+        for j in 0..i {
+            for k in 0..j {
+                pairs.push(d[j] ^ d[k]);
+            }
+        }
+        let mut cursor = 0;
+        while cursor < pairs.len() {
+            let x = pairs[cursor];
+            cursor += 1;
+            if let Some(j) = d[i..].iter().position(|&y| y == x) {
+                d.swap(i, i + j);
+                pairs.extend(d[..i].iter().map(|&y| y ^ x));
+                i += 1;
+            }
+        }
+        pairs.sort_unstable();
+        pairs.dedup();
+        pairs
+    }
     fn closes(&self) -> bool {
         let mut d = self.d.clone();
         let mut i = self.pool;
@@ -162,17 +191,37 @@ impl Search {
         // An independent family of two-helper edges is triangle-free.
         // For h <= 6, even including three-helper rows, the bound is
         // capacity(h). See the exhaustive combinatorial test below.
-        let cap = if self.structural {
+        let cap = if self.refine {
+            if h >= 6 && self.d.len() == self.original {
+                let m = self
+                    .rich
+                    .iter()
+                    .map(|&x| self.profiles[x as usize].extend(s).rank - s.rank)
+                    .max()
+                    .unwrap_or(0);
+                cycles::capacity(h, m)
+            } else {
+                h * h / 4
+            }
+        } else if self.structural {
             h * h / 4
         } else {
             capacity(h)
         };
         let min = need.saturating_sub(cap).div_ceil(h);
-        if self.structural && min == 0 {
+        if self.structural && min == 0 && (!self.refine || self.d.len() > self.original) {
             return Outcome::Limit;
         }
         let mut candidates = vec![];
-        let list = if min == 0 { &self.anchored } else { &self.rich };
+        let reachable;
+        let list = if min == 0 && self.refine {
+            reachable = self.reachable_pairs();
+            &reachable
+        } else if min == 0 {
+            &self.anchored
+        } else {
+            &self.rich
+        };
         for &x in list {
             let a = &self.profiles[x as usize];
             if a.blocked || a.differences.len() < min {
@@ -184,7 +233,7 @@ impl Search {
             }
         }
         candidates.sort_unstable();
-        if self.structural {
+        if self.structural && min > 0 {
             // Every omitted profile gains at most min-1. Bound the union
             // by the h largest marginal ranks and by the joint span of
             // all profiles above a threshold plus h times the threshold.
@@ -206,6 +255,9 @@ impl Search {
                 return Outcome::Excluded;
             }
             if self.d.len() - self.original >= 6 {
+                if self.refine && self.partition(s, h, need) {
+                    return Outcome::Excluded;
+                }
                 return Outcome::Limit;
             }
         }
@@ -267,14 +319,20 @@ impl Search {
 /// limited to 32 dimensions and the formal target set to 63 values.
 pub fn project(pool: &[u16], targets: &[u16], h: usize, budget: usize, exact: bool) -> Outcome {
     assert!(h <= 6);
-    solve(pool, targets, h, budget, exact, false)
+    solve(pool, targets, h, budget, exact, false, false)
 }
 
 /// Fixed-depth rank relaxation. A limit, including the depth cutoff,
 /// is inconclusive. The budget counts expanded nodes.
 pub fn structural(pool: &[u16], targets: &[u16], h: usize, budget: usize) -> Outcome {
     assert!(h <= 63);
-    solve(pool, targets, h, budget, false, true)
+    solve(pool, targets, h, budget, false, true, false)
+}
+
+/// Topological search through six helpers and a bounded rank relaxation above.
+pub fn refine(pool: &[u16], targets: &[u16], h: usize, budget: usize) -> Outcome {
+    assert!(h <= 63);
+    solve(pool, targets, h, budget, h <= 6, h > 6, true)
 }
 
 fn solve(
@@ -284,6 +342,7 @@ fn solve(
     budget: usize,
     exact: bool,
     structural: bool,
+    refine: bool,
 ) -> Outcome {
     let mut d = pool.to_vec();
     d.sort_unstable();
@@ -337,7 +396,7 @@ fn solve(
             a
         };
     }
-    if k > 32 && !structural {
+    if k > 32 && !structural && !refine {
         return Outcome::Limit;
     }
     let mut search = Search {
@@ -355,6 +414,7 @@ fn solve(
         budget,
         exact,
         structural,
+        refine,
     };
     for &x in &search.d {
         search.profiles[x as usize].blocked = true;
@@ -488,6 +548,9 @@ mod tests {
                 for h in 0..=6 {
                     let sat = cost[mask] <= h + (mask & !start).count_ones() as usize;
                     let result = project(&p, &t, h, 10000, true);
+                    let r = refine(&p, &t, h, 10000);
+                    assert_ne!(r, Outcome::Limit);
+                    assert_eq!(matches!(r, Outcome::Survives(_)), sat);
                     assert_ne!(result, Outcome::Limit);
                     assert_eq!(
                         matches!(result, Outcome::Survives(_)),
@@ -549,6 +612,7 @@ mod structural_tests {
                 let t: Vec<_> = (1..64).filter(|x| m >> x & 1 == 1).collect();
                 for h in cost - t.len()..=7 {
                     assert_ne!(structural(&p, &t, h, 100), Outcome::Excluded);
+                    assert_ne!(refine(&p, &t, h, 100), Outcome::Excluded);
                 }
             }
         }
@@ -598,6 +662,95 @@ mod structural_tests {
                 }
             }
             assert_ne!(structural(&p, &t, h, 200), Outcome::Excluded, "{i}");
+            assert_ne!(refine(&p, &t, h, 200), Outcome::Excluded, "{i}");
         }
+    }
+}
+
+impl Search {
+    // At the peel limit split remaining values into high (gain >=2)
+    // and low. For r selected high values bound the high-only mixed
+    // gain by the span of all possible high edges and triples. Drop
+    // those already dependent on their own endpoints' differences.
+    // For each low value include every possible representation using
+    // D and any high values, even ones that won't fit. Use the original
+    // quotient to avoid losing dimensions from unselected high helpers.
+    fn partition(&self, s: Span, h: usize, need: usize) -> bool {
+        use std::collections::BTreeMap;
+        if h + h * h / 4 >= need {
+            return false;
+        }
+        let mut high = vec![];
+        for &x in &self.rich {
+            let p = &self.profiles[x as usize];
+            if !p.blocked && p.differences.len() >= 2 {
+                let g = p.extend(s).rank - s.rank;
+                if g >= 2 {
+                    high.push((g, x, p.anchor.unwrap()));
+                }
+            }
+        }
+        high.sort_unstable_by(|a, b| b.cmp(a));
+        let mut mixed = s;
+        let mut extra = BTreeMap::<u16, Vec<u64>>::new();
+        for (i, &(_, x, a)) in high.iter().enumerate() {
+            for (&y, &b) in self.d.iter().zip(&self.labels) {
+                extra.entry(x ^ y).or_default().push(a ^ b);
+            }
+            for &(_, y, b) in &high[..i] {
+                let z = x ^ y;
+                extra.entry(z).or_default().push(a ^ b);
+                let mut local =
+                    self.profiles[x as usize].extend(self.profiles[y as usize].extend(s));
+                let c = if let Some(j) = self.d.iter().position(|&w| w == z) {
+                    self.labels[j]
+                } else if let Some(&(_, _, c)) = high.iter().find(|t| t.1 == z) {
+                    local = self.profiles[z as usize].extend(local);
+                    c
+                } else {
+                    continue;
+                };
+                let old = local.rank;
+                local.add(a ^ b ^ c);
+                if local.rank != old {
+                    mixed.add(a ^ b ^ c);
+                }
+            }
+        }
+        let mut lows = vec![1; h];
+        for (y, rows) in extra {
+            let p = &self.profiles[y as usize];
+            if p.blocked {
+                continue;
+            }
+            let mut l = p.extend(s);
+            if l.rank > s.rank + 1 {
+                continue;
+            }
+            let a = p.anchor.unwrap_or(rows[0]);
+            for v in rows {
+                l.add(v ^ a);
+            }
+            if l.rank > s.rank + 1 {
+                lows.push(l.rank - s.rank);
+            }
+        }
+        lows.sort_unstable_by(|a, b| b.cmp(a));
+        let mut sum = 0;
+        for r in 0..=h.min(high.len()) {
+            if r > 0 {
+                sum += high[r - 1].0;
+            }
+            let n = h - r;
+            let anchors = sum + n;
+            let upper = sum
+                + (r * r / 4).min(mixed.rank - s.rank)
+                + lows[..n].iter().sum::<usize>()
+                + n * n / 4;
+            if upper.min(anchors + h * h / 4) >= need {
+                return false;
+            }
+        }
+        true
     }
 }

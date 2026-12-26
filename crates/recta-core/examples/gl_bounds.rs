@@ -1,3 +1,4 @@
+//! --residual INPUT EXACT_NODES RANK_NODES [GROUP] quotients the local survivors.
 //! --frontier NODES INPUT [EXACT_NODES] screens the full distance-four ball.
 //! --focus NODES INPUT EXACT_NODES rechecks only identity and distance one.
 //! --polish INPUT NODES I,J,K ... synthesizes a list of coupled frames.
@@ -371,6 +372,10 @@ fn passes(seeds: &mut [Seed], depth: usize, cap: Option<usize>, projection_only:
             );
         }
         if todo.is_empty() {
+            if projection_only {
+                seeds[0].open.clear();
+                return 0;
+            }
             break;
         }
         if cap.is_some() && h == 6 && !exact {
@@ -449,8 +454,26 @@ fn passes(seeds: &mut [Seed], depth: usize, cap: Option<usize>, projection_only:
     remaining
 }
 
+#[path = "support/residual.rs"]
+mod residual;
 fn main() {
     let args: Vec<_> = std::env::args().skip(1).collect();
+    if args.first().is_some_and(|x| x == "--residual") {
+        assert!(
+            (4..=5).contains(&args.len()),
+            "--residual INPUT EXACT_NODES RANK_NODES [GROUP]"
+        );
+        let mut s = catalog(&args[1], 1, None);
+        passes(std::slice::from_mut(&mut s), 1, Some(1000), true);
+        frontier(&mut s, 2000000, Some(100000), 1);
+        residual::screen(
+            &mut s,
+            args[2].parse().unwrap(),
+            args[3].parse().unwrap(),
+            args.get(4).map(|x| x.parse().unwrap()),
+        );
+        return;
+    }
     if args.first().is_some_and(|x| x == "--focus") {
         assert_eq!(args.len(), 4, "--focus NODES INPUT EXACT_NODES");
         let mut s = catalog(&args[2], 1, None);
@@ -846,6 +869,7 @@ fn frontier(s: &mut Seed, cap: usize, exact_cap: Option<usize>, depth: usize) {
             ids(f, n).map(|id| (s.data[id].base, s.data[id].cost))
         );
     }
+    s.open = todo;
 }
 
 // Search a stratified selection of non-prefix SAT-LNS windows. The
