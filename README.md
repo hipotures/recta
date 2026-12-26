@@ -88,6 +88,8 @@ Or pass `--visualis-spool /path/to/spool --experiment-id my-run`. Publications w
 
 ## Benchmarks
 
+See [square-basis search results](results/RESEARCH.md) for verified bundles, the `basis_exchange` Rust example, joint sign elimination and exact h4–h6 window probes.
+
 See [BENCHMARKS.md](BENCHMARKS.md) for full Phase 0–3 results comparing `recta` (Zen 4 AVX-512), `recta` (portable), original ATS Rust, and native C++ PLinOpt on an AMD Ryzen 9 7950X3D.
 
 ## License
