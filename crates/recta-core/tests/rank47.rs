@@ -1,5 +1,5 @@
 //! A restricted lower bound on square-basis cores for the committed C5 tensor.
-//! See results/ROUND2.md and results/ROUND3.md for the projection and rank argument.
+//! See results/ROUND2.md through results/ROUND4.md for the projection argument.
 use recta_core::{
     algebra::RingKind::F2,
     bundle::verify_bundle,
@@ -35,6 +35,184 @@ impl Span {
     }
 }
 
+// A profile fixes the outside value, its formal anchor, the forced
+// dictionary helpers and independent projected differences.
+type Profile = (u64, u64, Vec<usize>, Vec<u64>);
+fn triples(leg: usize, d: &Dictionary, profiles: &[Profile], ids: &[Option<usize>]) {
+    // With eleven W dictionary helpers, the highest possible rank
+    // including the target triangles is 26. At most 27 on U or V.
+    // Charge a loss for each low slot, allowing one exceptional
+    // triangle for every two such slots.
+    let budget: usize = if leg == 2 { 11 } else { 3 };
+    if leg == 2 {
+        for high in 0..=7 {
+            for low in 0..=budget - high {
+                let medium = budget - high - low;
+                assert!((3 + 3 * high).min(7) + 2 * medium + low + low / 2 + low.div_ceil(2) <= 26);
+            }
+        }
+    }
+    let mut low_index = vec![0; d.reps.len()];
+    let mut n = 0;
+    for i in d.group(1) {
+        low_index[i] = 1u128 << n;
+        n += 1;
+    }
+    let lows: Vec<_> = profiles
+        .iter()
+        .map(|p| p.2.iter().fold(0, |v, &i| v | low_index[i]))
+        .collect();
+    let required = |low: u128| {
+        if leg == 2 {
+            5 + (low.count_ones() as usize).div_ceil(2)
+        } else {
+            4
+        }
+    };
+    // In x+y=z there can be no pair edge to D. Without an anchor on
+    // every outsider, the triangle only eliminates a free symbol.
+    let mut best = vec![0usize; 65536];
+    let mut anchored = vec![];
+    for (x, _, f, rows) in profiles {
+        if f.len() <= budget {
+            let i = *x as usize;
+            if best[i] == 0 {
+                anchored.push(i);
+            }
+            best[i] = best[i].max(rows.len() + 1);
+        }
+    }
+    assert!(best.iter().copied().max().unwrap() < required(0));
+    anchored.sort_unstable();
+    let mut triangles = 0usize;
+    let mut candidates = 0;
+    for (i, &x) in anchored.iter().enumerate() {
+        for &y in &anchored[..i] {
+            let z = x ^ y;
+            if z > x && best[z] > 0 {
+                triangles += 1;
+                if best[x] + best[y] + best[z] >= required(0) + 2 {
+                    candidates += 1;
+                }
+            }
+        }
+    }
+    eprintln!("leg={leg} anchored triangles={triangles} potential={candidates}");
+    let mut checked = [0usize; 3];
+    for (i, (x, a, fx, rx)) in profiles.iter().enumerate() {
+        let g = rx.len();
+        if 3 * g + 2 < required(lows[i]) {
+            continue;
+        }
+        for (j, (y, b, fy, ry)) in profiles.iter().enumerate().skip(i + 1) {
+            let h = ry.len();
+            if g + 2 * h + 2 < required(lows[i]) {
+                break;
+            }
+            if x == y {
+                continue;
+            }
+            let low = lows[i] | lows[j];
+            if g + 2 * h + 2 < required(low) {
+                continue;
+            }
+            let mut forced = fx.clone();
+            for &u in fy {
+                if !forced.contains(&u) {
+                    forced.push(u);
+                }
+            }
+            if forced.len() > budget {
+                continue;
+            }
+            let mut s = d.base.clone();
+            for &u in &forced {
+                d.add(&mut s, u);
+            }
+            let initial = s.rank;
+            for &r in rx.iter().chain(ry) {
+                s.insert(r);
+            }
+            let gain = s.rank - initial;
+            // An unanchored third outsider can supply at most one
+            // projected relation through both edges.
+            assert!(gain + 1 < required(low), "unanchored");
+            if gain + h + 2 < required(low) {
+                continue;
+            }
+            let ab = ids[(x ^ y) as usize];
+            for (k, (z, c, fz, rz)) in profiles.iter().enumerate().skip(j + 1) {
+                let potential = gain + rz.len();
+                if potential + 2 < required(low) {
+                    break;
+                }
+                if z == x || z == y {
+                    continue;
+                }
+                let need = required(low | lows[k]);
+                if potential + 2 < need {
+                    continue;
+                }
+                let triangle = x ^ y == *z;
+                let ac = ids[(x ^ z) as usize];
+                let bc = ids[(y ^ z) as usize];
+                let edges = [ab, ac, bc].iter().flatten().count().min(2);
+                if potential + edges + usize::from(triangle) < need {
+                    continue;
+                }
+                let mut trial = s.clone();
+                let mut f = forced.clone();
+                for &u in fz {
+                    if !f.contains(&u) {
+                        f.push(u);
+                        d.add(&mut trial, u);
+                    }
+                }
+                if f.len() > budget {
+                    continue;
+                }
+                for &r in rz {
+                    trial.insert(r);
+                }
+                if triangle {
+                    trial.insert(a ^ b ^ c);
+                }
+                let links: Vec<_> = [(ab, a ^ b), (ac, a ^ c), (bc, b ^ c)]
+                    .into_iter()
+                    .filter_map(|(u, r)| Some((u?, r)))
+                    .collect();
+                for mask in 0usize..(1 << links.len()) {
+                    if potential + mask.count_ones() as usize + usize::from(triangle) < need {
+                        continue;
+                    }
+                    let mut span = trial.clone();
+                    let mut used = f.clone();
+                    for (i, &(u, r)) in links.iter().enumerate() {
+                        if mask >> i & 1 != 0 {
+                            if u >= 47 && !used.contains(&u) {
+                                used.push(u);
+                                d.add(&mut span, u);
+                            }
+                            span.insert(d.reps[u] ^ r);
+                        }
+                    }
+                    if used.len() > budget {
+                        continue;
+                    }
+                    checked[if triangle {
+                        2
+                    } else if mask == 0 {
+                        0
+                    } else {
+                        1
+                    }] += 1;
+                    d.check(leg, &span, &used, budget);
+                }
+            }
+        }
+    }
+    eprintln!("leg={leg} triples={checked:?}");
+}
 struct Dictionary {
     base: Span,
     // Indices 0..47 are targets. Each helper is represented by one
@@ -117,7 +295,12 @@ impl Dictionary {
                 let bound =
                     ((span.rank + 3 * rich).min(high_rank) + 2 * medium).min(mid_rank + 3 * rich);
                 if bound.min(both) + low + (low + low0) / 2 >= 31 {
-                    assert_eq!((low + low0) / 2, 1);
+                    assert_eq!(
+                        (low + low0) / 2,
+                        1,
+                        "{forced:?} low={low} rich={rich} medium={medium} rank={}",
+                        span.rank
+                    );
                     self.refine(span, forced, rich, low, medium);
                 }
             }
@@ -271,6 +454,7 @@ fn certify(leg: usize, targets: &[u64], signals: &[u64]) {
         ids[v as usize] = Some(i);
     }
     profiles.sort_by_key(|p| std::cmp::Reverse(p.3.len()));
+    triples(leg, &d, &profiles, &ids);
     let mut tested = 0usize;
     for (i, (x, a, fx, rx)) in profiles.iter().enumerate() {
         for (y, b, fy, ry) in &profiles[..i] {
@@ -329,7 +513,7 @@ fn certify(leg: usize, targets: &[u64], signals: &[u64]) {
 }
 
 #[test]
-fn repeated_pair_dictionary_plus_two_arbitrary_helpers() {
+fn repeated_pair_dictionary_plus_three_arbitrary_helpers() {
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../results/4x4x4_47_f2_153_174");
     let b = verify_bundle(&path, F2, Some((4, 4, 4))).unwrap();
     assert_eq!((b.rank, b.core_ops(), b.brent_ok), (47, 153, 4096));
@@ -399,4 +583,107 @@ fn standard_frame_costs_are_tight() {
             );
         }
     }
+}
+
+#[path = "../examples/support/gl.rs"]
+mod gl;
+
+#[test]
+fn coupled_frames_and_four_helper_projection() {
+    use recta_core::sat_lns::reject_four_by_rank;
+    let fs = gl::frames();
+    assert_eq!(fs.len(), 840);
+    for &(a, b, _) in &fs {
+        for (i, &x) in a.iter().enumerate() {
+            for (j, &y) in b.iter().enumerate() {
+                assert_eq!((x & y).count_ones() % 2, u32::from(i == j));
+            }
+        }
+    }
+    let u = gl::units(fs[0].0, fs[0].1);
+    // A six-term sum needs exactly four helpers.
+    assert!(!reject_four_by_rank(&u, &[63]));
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../results");
+    for name in ["4x4x4_47_f2_157_166", "4x4x4_47_f2_158_166"] {
+        let b = verify_bundle(&root.join(name), F2, Some((4, 4, 4))).unwrap();
+        let (t, _) = gl::leg(&b, 1);
+        assert!(reject_four_by_rank(&u, &t));
+    }
+}
+
+// A 45+2 program contains at most 63 distinct signals including units.
+// Keep at least 59 of the seed's 61 core signals. Dropping a unit does
+// not free a slot because every unit is present before the first gate.
+#[test]
+fn c3_two_signal_exchanges_cannot_reach_a_two_xor_right_boundary() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../results/4x4x4_47_f2_154_174");
+    let b = verify_bundle(&path, F2, Some((4, 4, 4))).unwrap();
+    let (t, s) = gl::leg(&b, 1);
+    let mut present = [false; 65536];
+    assert_eq!(s.len(), 61);
+    for &x in &s {
+        assert!(!present[x as usize]);
+        present[x as usize] = true;
+    }
+    let fs = gl::frames();
+    let mut counts = [0; 5];
+    for &(a, _, _) in &fs {
+        for &(_, b, _) in &fs {
+            let u = gl::units(a, b);
+            let loss = u.iter().filter(|&&x| !present[x as usize]).count();
+            if loss > 4 {
+                continue;
+            }
+            counts[loss] += 1;
+            assert!(loss >= 3);
+            // Without a fresh value even the full seed cannot cover t.
+            let close = |p: &mut Vec<u16>, allowed: &[u16]| loop {
+                let old = p.len();
+                for &x in allowed {
+                    if !p.contains(&x) && p.iter().any(|a| p.contains(&(x ^ a))) {
+                        p.push(x);
+                    }
+                }
+                if p.len() == old {
+                    break;
+                }
+            };
+            let mut p = u.to_vec();
+            close(&mut p, &s);
+            assert!(t.iter().any(|x| !p.contains(x)));
+            if loss == 4 {
+                continue;
+            }
+            // Exactly two nonunit helpers must be absent to afford
+            // one fresh value. Its operands precede it in the closure.
+            let removable: Vec<_> = s
+                .iter()
+                .copied()
+                .filter(|x| !u.contains(x) && !t.contains(x))
+                .collect();
+            for (i, &x) in removable.iter().enumerate() {
+                for &y in &removable[..i] {
+                    let keep: Vec<_> = s.iter().copied().filter(|&z| z != x && z != y).collect();
+                    let mut pool = u.to_vec();
+                    close(&mut pool, &keep);
+                    let mut tried = [false; 65536];
+                    for (j, &v) in pool.iter().enumerate() {
+                        for &w in &pool[..j] {
+                            let z = v ^ w;
+                            if present[z as usize]
+                                || std::mem::replace(&mut tried[z as usize], true)
+                            {
+                                continue;
+                            }
+                            let mut trial = pool.clone();
+                            trial.push(z);
+                            close(&mut trial, &keep);
+                            assert!(keep.iter().any(|x| !trial.contains(x)));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert_eq!(counts, [0, 0, 0, 2, 9]);
 }
