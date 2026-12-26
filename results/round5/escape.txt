@@ -1,0 +1,10 @@
+crates/recta-core/tests/fixtures/km47.scheme.txt Brent=4096 triangles=[23, 22, 5] representative
+splits=6336 nodes=15351 depth=6 flips=54804 reductions=6336 pending=0 distinct_returns=1 original=true
+../rad/matrix-multiplication-flip-graph/runs/20261128T0010Z-gpu-baseline-rust-core/results/4x4x4_r47_74cbbf40ebe01b5e.scheme.txt Brent=4096 triangles=[22, 5, 23] matches=crates/recta-core/tests/fixtures/km47.scheme.txt reverse=false cycle=2 matrices=[4129, 97b8, 3f86]
+splits=6336 nodes=15351 depth=6 flips=54804 reductions=6336 pending=0 distinct_returns=1 original=true
+results/4x4x4_47_f2_158_166 Brent=4096 triangles=[23, 7, 23] representative
+splits=6327 nodes=16123 depth=11 flips=59748 reductions=6327 pending=0 distinct_returns=1 original=true
+results/4x4x4_47_f2_157_166 Brent=4096 triangles=[23, 7, 23] matches=results/4x4x4_47_f2_158_166 reverse=false cycle=0 matrices=[ce3b, 8b7d, 97ab]
+splits=6327 nodes=16123 depth=11 flips=59748 reductions=6327 pending=0 distinct_returns=1 original=true
+results/4x4x4_47_f2_153_174 Brent=4096 triangles=[24, 24, 3] representative
+splits=6333 nodes=14595 depth=4 flips=49716 reductions=6333 pending=0 distinct_returns=1 original=true

@@ -1,0 +1,52 @@
+cached=56247 initial_refinements=22
+frames=[1, 36, 684, 8772, 82422] open=[0, 0, 45, 394, 2179] cache_reuses=219498
+h<=2 tried=590 unsat=567
+frames=[1, 36, 684, 8772, 82422] open=[0, 0, 20, 274, 1440] cache_reuses=219498
+h<=3 tried=1128 unsat=1102
+frames=[1, 36, 684, 8772, 82422] open=[0, 0, 8, 87, 437] cache_reuses=219498
+h<=4 tried=187 unsat=138
+open (0,44,0) bound=165
+open (4,5,0) bound=164
+open (4,8,0) bound=165
+open (12,5,0) bound=165
+open (12,8,0) bound=164
+open (49,0,0) bound=163
+frames=[1, 36, 684, 8772, 82422] open=[0, 0, 6, 42, 265] cache_reuses=219498
+cached=56247 initial_refinements=22
+frames=[1, 36, 684, 8772, 82422] open=[0, 0, 40, 390, 2104] cache_reuses=219498
+h<=2 tried=562 unsat=537
+frames=[1, 36, 684, 8772, 82422] open=[0, 0, 20, 269, 1420] cache_reuses=219498
+h<=3 tried=1099 unsat=1071
+frames=[1, 36, 684, 8772, 82422] open=[0, 0, 10, 88, 437] cache_reuses=219498
+h<=4 tried=192 unsat=140
+open (0,0,16) bound=165
+open (4,0,6) bound=165
+open (4,0,11) bound=164
+open (12,0,6) bound=164
+open (12,0,11) bound=165
+open (49,0,0) bound=163
+frames=[1, 36, 684, 8772, 82422] open=[0, 0, 6, 43, 261] cache_reuses=219498
+seed=0 initial={159: 6, 160: 3, 161: 14, 162: 10, 163: 37, 164: 93, 165: 150}
+seed=1 initial={159: 6, 160: 3, 161: 14, 162: 10, 163: 37, 164: 97, 165: 143}
+seed=0 h<=4 exact=false direct=91 cached=112 queries=205 excluded=194 capped=0 open=110
+seed=1 h<=4 exact=false direct=90 cached=110 queries=208 excluded=195 capped=0 open=110
+seed=0 h<=5 exact=false direct=35 cached=57 queries=81 excluded=67 capped=3 open=18
+seed=1 h<=5 exact=false direct=35 cached=57 queries=81 excluded=67 capped=3 open=18
+seed=0 h<=4 exact=true direct=0 cached=0 queries=4 excluded=0 capped=0 open=18
+seed=1 h<=4 exact=true direct=0 cached=0 queries=4 excluded=0 capped=0 open=18
+seed=0 h<=5 exact=true direct=0 cached=0 queries=4 excluded=0 capped=3 open=18
+seed=1 h<=5 exact=true direct=0 cached=0 queries=4 excluded=0 capped=3 open=18
+seed=0 h<=6 exact=false direct=8 cached=10 queries=15 excluded=13 capped=0 open=0
+seed=1 h<=6 exact=false direct=8 cached=10 queries=15 excluded=13 capped=0 open=0
+seed=0 distance-two [0, 44, 0] bounds=[45, 48, 43] total=167
+seed=0 distance-two [4, 5, 0] bounds=[42, 49, 44] total=166
+seed=0 distance-two [4, 8, 0] bounds=[43, 49, 44] total=167
+seed=0 distance-two [12, 5, 0] bounds=[43, 49, 44] total=167
+seed=0 distance-two [12, 8, 0] bounds=[42, 49, 44] total=166
+seed=0 distance-two [49, 0, 0] bounds=[44, 48, 44] total=167
+seed=1 distance-two [0, 0, 16] bounds=[43, 48, 45] total=167
+seed=1 distance-two [4, 0, 6] bounds=[44, 49, 43] total=167
+seed=1 distance-two [4, 0, 11] bounds=[44, 49, 42] total=166
+seed=1 distance-two [12, 0, 6] bounds=[44, 49, 42] total=166
+seed=1 distance-two [12, 0, 11] bounds=[44, 49, 43] total=167
+seed=1 distance-two [49, 0, 0] bounds=[44, 48, 44] total=167
