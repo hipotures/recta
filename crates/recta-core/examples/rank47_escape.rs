@@ -1,6 +1,7 @@
 //! Compare rank-47 bundles or hexadecimal scheme files in trace coordinates.
 //! Pass --hop NODE_LIMIT before the inputs to explore rank-48 neighbors.
 //! Pass --pairs to report every unordered pair (first input maps to second).
+//! Use --mirror INPUT OUTPUT to transport the left core to the right by a stabilizer.
 //! Use --walk INPUT SEED FIRST TRIALS STEPS PLUS for JSON Lines trials.
 //! INPUT is strassen, a bundle or a scheme. PLUS is 0, 1 or 2. Resume
 //! with FIRST equal to the previous summary’s next field.
@@ -19,6 +20,10 @@ fn main() {
         return walk::run(args.collect());
     }
     let group = group();
+    if args.next_if(|x| x == "--mirror").is_some() {
+        let [src, dst]: [String; 2] = args.collect::<Vec<_>>().try_into().unwrap();
+        return mirror(Path::new(&src), Path::new(&dst), &group);
+    }
     if args.next_if(|x| x == "--pairs").is_some() {
         let mut classes = 0;
         for arg in args {
@@ -65,4 +70,77 @@ fn main() {
             hop(&s, &group, limit);
         }
     }
+}
+
+// A reflection followed by one left rotation sends L to R. Transport
+// only its 16 basis rows. The permutation of products supplies all 47
+// outputs of the new core without any further gates.
+fn mirror(src: &Path, dst: &Path, group: &[(u16, u16)]) {
+    use recta_core::{
+        algebra::RingKind::F2, bundle::verify_bundle, circuit::Circuit, synth_f2::greedy_xor_f2,
+    };
+    use std::fs;
+    let s = read(src);
+    let b = verify_bundle(src, F2, Some((4, 4, 4))).unwrap();
+    assert_eq!((b.rank, b.d), (47, [16; 3]));
+    let basis = gl::leg(&b, 0).1;
+    let left = Circuit::from_slp_text(
+        &fs::read_to_string(&b.legs[0].slp_path).unwrap(),
+        16,
+        47,
+        F2,
+    )
+    .unwrap();
+    let mut best = None;
+    transforms(&s, &s, group, |r, c, g, moved| {
+        if r && c == 1 {
+            let inv = group.iter().find(|x| x.0 == g[2]).unwrap().1;
+            let targets: Vec<_> = basis[..16]
+                .iter()
+                .map(|&x| u64::from(mul(mul(g[1], transpose(x)), inv)))
+                .collect();
+            let boundary = greedy_xor_f2(16, &targets, 128, 606);
+            let mut right = left.clone();
+            for (i, t) in moved.iter().enumerate() {
+                right.outputs[s.iter().position(|u| u == t).unwrap()] = left.outputs[i].clone();
+            }
+            let candidate = (
+                boundary.gate_count(),
+                g,
+                boundary.to_slp_string(),
+                right.to_slp_string(false),
+            );
+            if best.as_ref().is_none_or(|old| &candidate < old) {
+                best = Some(candidate);
+            }
+        }
+        false
+    });
+    let (_, g, c, h) = best.expect("no L/R reflection");
+    fs::create_dir(dst).unwrap();
+    for (i, l) in b.legs.iter().enumerate() {
+        let path = dst.join(format!("{}.slp", l.name));
+        match i {
+            1 => fs::write(path, &h).unwrap(),
+            4 => fs::write(path, &c).unwrap(),
+            _ => {
+                fs::copy(&l.slp_path, path).unwrap();
+            }
+        }
+    }
+    let out = verify_bundle(dst, F2, Some((4, 4, 4))).unwrap();
+    assert_eq!(
+        (
+            out.rank,
+            out.brent_ok,
+            out.core_stats.unary_neg + out.cob_stats.unary_neg
+        ),
+        (47, 4096, 0)
+    );
+    println!(
+        "reverse=true cycle=1 matrices={g:04x?} core={:?} basis={:?} total={} Brent=4096/4096 negations=0",
+        out.core_split,
+        out.cob_split,
+        out.one_shot()
+    );
 }

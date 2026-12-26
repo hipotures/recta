@@ -513,7 +513,6 @@ fn certify(leg: usize, targets: &[u64], signals: &[u64]) {
 }
 
 #[test]
-#[ignore = "explicit replay of the Round 4 C5 certificate"]
 fn repeated_pair_dictionary_plus_three_arbitrary_helpers() {
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../results/4x4x4_47_f2_153_174");
     let b = verify_bundle(&path, F2, Some((4, 4, 4))).unwrap();
@@ -761,7 +760,6 @@ fn distance_two_optimality() {
 mod escape;
 
 #[test]
-#[ignore = "explicit replay of the Round 5 split certificates"]
 fn rank_48_flip_components() {
     use escape::*;
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../results");
@@ -819,6 +817,11 @@ fn catalog_square_costs() {
         ("AT47-core", 157, 182),
         ("KM47-core", 158, 172),
         ("C4-core", 161, 181),
+        ("KM47-167", 159, 167),
+        ("KM47-156", 156, 173),
+        ("AT47-155", 155, 172),
+        ("C4-158", 158, 174),
+        ("C4-171", 160, 171),
     ] {
         let b = verify_bundle(&root.join(name), F2, Some((4, 4, 4))).unwrap();
         assert_eq!(
@@ -871,5 +874,16 @@ fn transported_frame_reconstructs_all_targets() {
             wires.push(wires[x] ^ wires[y]);
         }
         assert!(t.iter().all(|v| wires.contains(v)));
+    }
+}
+
+#[test]
+fn seeded_greedy_ties_are_reproducible() {
+    use recta_core::synth_f2::greedy_xor_f2;
+    let targets = [3, 5, 6, 9, 10, 12, 15];
+    let replay = || greedy_xor_f2(4, &targets, 8, 606).to_slp_string();
+    let first = replay();
+    for _ in 0..10 {
+        assert_eq!(first, replay());
     }
 }

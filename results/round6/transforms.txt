@@ -1,0 +1,8 @@
+results/round6/KM47 Brent=4096 triangles=[23, 22, 5] representative
+results/round6/KM47-167 Brent=4096 triangles=[22, 5, 23] matches=results/round6/KM47 reverse=false cycle=2 matrices=[1428, 8421, 8421]
+results/round6/KM47-156 Brent=4096 triangles=[22, 5, 23] matches=results/round6/KM47 reverse=false cycle=2 matrices=[54c3, b581, e827]
+results/round6/AT47 Brent=4096 triangles=[21, 21, 13] representative
+results/round6/AT47-155 Brent=4096 triangles=[21, 21, 13] matches=results/round6/AT47 reverse=false cycle=0 matrices=[8421, 8421, 8d31]
+results/round6/C4 Brent=4096 triangles=[21, 21, 7] representative
+results/round6/C4-158 Brent=4096 triangles=[21, 21, 7] matches=results/round6/C4 reverse=false cycle=0 matrices=[8421, 8421, 8421]
+results/round6/C4-171 Brent=4096 triangles=[21, 21, 7] matches=results/round6/C4 reverse=false cycle=0 matrices=[8421, 8421, 8421]

@@ -5,7 +5,7 @@ use std::path::Path;
 type Term = [u16; 3];
 pub(super) type Scheme = Vec<Term>;
 
-fn transpose(x: u16) -> u16 {
+pub(super) fn transpose(x: u16) -> u16 {
     (0..16).fold(0, |v, i| v | ((x >> i & 1) << (4 * (i % 4) + i / 4)))
 }
 pub(super) fn read(path: &Path) -> Scheme {
@@ -70,7 +70,7 @@ fn apply(a: u16, x: u16) -> u16 {
         y | ((a >> (4 * i) & x & 15).count_ones() as u16 & 1) << i
     })
 }
-fn mul(a: u16, b: u16) -> u16 {
+pub(super) fn mul(a: u16, b: u16) -> u16 {
     (0..4).fold(0, |v, i| v | (apply(transpose(b), a >> (4 * i)) << (4 * i)))
 }
 pub(super) fn group() -> Vec<(u16, u16)> {

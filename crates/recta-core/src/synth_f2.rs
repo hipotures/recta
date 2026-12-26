@@ -593,11 +593,13 @@ pub fn greedy_xor_f2_with_progress(
                 }
             }
             let max_c = counts.values().copied().max().unwrap_or(1);
-            let top: Vec<(usize, usize)> = counts
+            let mut top: Vec<(usize, usize)> = counts
                 .iter()
                 .filter(|&(_, &c)| c == max_c || (run > 0 && c + 1 >= max_c && max_c > 2))
                 .map(|(&p, _)| p)
                 .collect();
+            // Seeded choices must be independent of randomized hash iteration.
+            top.sort_unstable();
             let (a, b) = if run == 0 {
                 top[0]
             } else {
@@ -809,11 +811,13 @@ pub fn greedy_xor_f2_wide_with_progress(
                 }
             }
             let max_c = counts.values().copied().max().unwrap_or(1);
-            let top: Vec<(usize, usize)> = counts
+            let mut top: Vec<(usize, usize)> = counts
                 .iter()
                 .filter(|&(_, &c)| c == max_c || (run > 0 && c + 1 >= max_c && max_c > 2))
                 .map(|(&p, _)| p)
                 .collect();
+            // Seeded choices must be independent of randomized hash iteration.
+            top.sort_unstable();
             let (a, b) = if run == 0 {
                 top[0]
             } else {
