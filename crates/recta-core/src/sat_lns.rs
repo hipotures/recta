@@ -148,6 +148,7 @@ impl SatBackendKind {
 /// Zero temp files, zero DIMACS serialization, zero `fork/exec`. Each worker thread
 /// constructs its own independent 1-thread `nodus::Solver` instance (zero contention).
 pub struct NodusBackend {
+    conflict_limit: Option<u64>,
     solver: nodus::Solver,
     n_vars: usize,
     lit_buf: Vec<nodus::Lit>,
@@ -155,6 +156,12 @@ pub struct NodusBackend {
 }
 
 impl NodusBackend {
+    /// Bound a deterministic single-thread probe by conflicts.
+    pub fn with_conflict_limit(mut self, limit: u64) -> Self {
+        self.conflict_limit = Some(limit);
+        self
+    }
+
     pub fn new(seed: u64) -> Self {
         Self::new_with_xor(seed, false)
     }
@@ -172,6 +179,7 @@ impl NodusBackend {
         let enable_xor = cfg.enable_xor;
         Self {
             solver: nodus::Solver::new(0, cfg),
+            conflict_limit: None,
             n_vars: 0,
             lit_buf: Vec::with_capacity(64),
             enable_xor,
@@ -222,6 +230,7 @@ impl SatBackend for NodusBackend {
     fn solve(&mut self, timeout_ms: u64) -> SatResult {
         self.solver.reserve_vars(self.n_vars);
         let budget = nodus::SolveBudget {
+            max_conflicts: self.conflict_limit,
             timeout_ms: Some(timeout_ms.max(1)),
             ..Default::default()
         };
@@ -1609,61 +1618,21 @@ fn solve_three_helper_u16(
     None
 }
 
-/// A circuit on the free pool P realizes some matrix X with XP = T.
-/// If X uses u columns, reversing its live edges needs at most q + |T| - u
-/// additions. Each distinct non-unit, nonzero column costs at least one.
-/// Enumerate the columns of X on the extra pool signals. The unit prefix
-/// then forces all remaining columns. Never reject on a partial enumeration.
-fn dual_floor_rejects(pool: &[u64], targets: &[u64], n: usize, q: usize) -> bool {
-    let m = targets.len();
-    if m == 0 || m > 64 || n > 64 || pool.len() < n
-        || (pool.len() - n) * m > 16
-        || pool[..n].iter().enumerate().any(|(i, &v)| v != 1 << i)
-    {
-        return false;
-    }
-    let mut base = [0u64; 80];
-    for (r, &t) in targets.iter().enumerate() {
-        for (i, col) in base[..n].iter_mut().enumerate() {
-            *col |= ((t >> i) & 1) << r;
-        }
-    }
-    for mut assignment in 0..1u64 << ((pool.len() - n) * m) {
-        let mut cols = base;
-        for (j, &v) in pool[n..].iter().enumerate() {
-            let x = assignment & ((1 << m) - 1);
-            assignment >>= m;
-            cols[n + j] = x;
-            for (i, col) in cols[..n].iter_mut().enumerate() {
-                if (v >> i) & 1 != 0 {
-                    *col ^= x;
-                }
-            }
-        }
-        let mut cost = 0;
-        for (i, &col) in cols[..pool.len()].iter().enumerate() {
-            if col != 0 {
-                cost += 1 + usize::from(!col.is_power_of_two() && !cols[..i].contains(&col));
-            }
-        }
-        if cost <= q + m {
-            return false;
-        }
-    }
-    true
-}
+mod frontier;
+use frontier::Frontier;
+pub use frontier::FrontierStats;
 
 /// At a peeling fixed point the first useful gate produces a new helper.
 /// Its value completely determines the suffix problem, regardless of which
 /// pair produced it. Peel all newly available targets before solving h3.
-fn solve_four_helper_u16(pool: &[u16], targets: &[u16]) -> Option<Vec<(usize, usize)>> {
+fn solve_four_helper_u16(frontier: &mut Frontier, pool: &[u16], targets: &[u16]) -> Option<Vec<(usize, usize)>> {
     let (present, _, mut first) = build_p2_bitsets_u16(pool);
     first.sort_by_key(|&h| !targets.iter().any(|&t| present.get(t ^ h)));
     for h in first {
         let (next, rest, peeled) = peel_after_u16(pool, targets, &[h]);
         let suffix = if rest.is_empty() {
             Vec::new()
-        } else if let Some((gates, _)) = solve_three_helper_u16(&next, &rest) {
+        } else if let Some(gates) = frontier.suffix(&next, &rest) {
             gates
         } else {
             continue;
@@ -1684,7 +1653,7 @@ pub fn pre_reduce_window_f2(
     n_in: usize,
     all_targets: &[u64],
 ) -> PreReduceResult {
-    pre_reduce_with_cap(win, gates, vals, n_in, all_targets, None)
+    pre_reduce_with_cap(win, gates, vals, n_in, all_targets, None, &mut Frontier::default())
 }
 
 fn pre_reduce_with_cap(
@@ -1694,6 +1663,7 @@ fn pre_reduce_with_cap(
     n_in: usize,
     all_targets: &[u64],
     cap: Option<usize>,
+    frontier: &mut Frontier,
 ) -> PreReduceResult {
     let k_kept = win.kept_old_ids.len();
     let mut cur_pool: Vec<u64> = Vec::with_capacity(n_in + k_kept + win.q_rem);
@@ -1923,15 +1893,16 @@ fn pre_reduce_with_cap(
 
     let helpers = rem_k - cur_targets.len();
     if helpers >= 4 && cap.is_none_or(|limit| helpers <= limit) {
-        if dual_floor_rejects(&cur_pool, &cur_targets, n_in, rem_k) {
+        if frontier.rejects(&cur_pool, &cur_targets, n_in, rem_k) {
             return PreReduceResult::FastUnsat { peeled_gates: base_peeled };
         }
-        if helpers == 4 && n_in <= 16 && cur_pool.len() <= 32 && cur_targets.len() <= 16
+        if helpers == 4 && n_in <= 16 && cur_pool.len() <= 56 && cur_targets.len() <= 16
             && cur_pool.iter().chain(&cur_targets).all(|&x| x != 0 && x <= u16::MAX as u64)
         {
             let pool: Vec<_> = cur_pool.iter().map(|&x| x as u16).collect();
             let targets: Vec<_> = cur_targets.iter().map(|&x| x as u16).collect();
-            if let Some(suffix) = solve_four_helper_u16(&pool, &targets) {
+            if let Some(suffix) = solve_four_helper_u16(frontier, &pool, &targets) {
+                frontier.stats.h4_sat += 1;
                 let mut full_gates = kept_remapped(&old_to_pool);
                 full_gates.extend(peeled);
                 full_gates.extend(suffix);
@@ -1940,6 +1911,7 @@ fn pre_reduce_with_cap(
                     peeled_gates: base_peeled + targets.len(),
                 };
             }
+            frontier.stats.h4_unsat += 1;
             return PreReduceResult::FastUnsat { peeled_gates: base_peeled };
         }
     }
@@ -2397,6 +2369,7 @@ pub struct SatLnsProgress {
 /// Final outcome of a single-matrix SAT-LNS run.
 #[derive(Clone, Debug)]
 pub struct SatLnsSummary {
+    pub frontier: FrontierStats,
     /// Gate count on the working side (`M^T` if `transpose`, else `M`).
     pub initial_work_q: usize,
     pub best_work_q: usize,
@@ -2540,6 +2513,7 @@ where
             verified: true,
         });
         return Ok(SatLnsSummary {
+            frontier: FrontierStats::default(),
             initial_work_q,
             best_work_q: q0,
             initial_out_q: initial_stats.total(),
@@ -2563,6 +2537,7 @@ where
         });
     }
 
+    let mut frontier_stats = FrontierStats::default();
     let mut passes_run = 0usize;
     let mut total_unique_windows = 0usize;
     let mut total_windows_done = 0usize;
@@ -2641,6 +2616,7 @@ where
             let mut handles = Vec::with_capacity(threads);
             for _ in 0..threads {
                 handles.push(s.spawn(|| {
+                    let mut frontier = Frontier::default();
                     loop {
                         if found.load(Ordering::Relaxed) || stop.load(Ordering::Relaxed) {
                             break;
@@ -2652,7 +2628,7 @@ where
                         let w = &windows[idx];
                         let h_bucket = w.q_rem.saturating_sub(w.t_rem).min(4);
                         let (pool_vecs, rem_targets, rem_q, peeled, old_to_pool) =
-                            match pre_reduce_with_cap(w, gates_ref, vals_ref, n_in, all_targets_ref, cfg.max_helpers) {
+                            match pre_reduce_with_cap(w, gates_ref, vals_ref, n_in, all_targets_ref, cfg.max_helpers, &mut frontier) {
                                 PreReduceResult::FastSat { full_gates, peeled_gates } => {
                                     peeled_cnt.fetch_add(peeled_gates, Ordering::Relaxed);
                                     fast_sat_cnt.fetch_add(1, Ordering::Relaxed);
@@ -2689,12 +2665,14 @@ where
                         if let Some(cap) = cfg.max_helpers
                             && n_helpers > cap
                         {
+                            frontier.stats.capped += 1;
                             done_cnt.fetch_add(1, Ordering::Relaxed);
                             to_cnt.fetch_add(1, Ordering::Relaxed);
                             to_by_q[w.q_rem].fetch_add(1, Ordering::Relaxed);
                             to_by_h[h_bucket].fetch_add(1, Ordering::Relaxed);
                             continue;
                         }
+                        frontier.stats.backend_windows += 1;
                         let mut backend = make_backend(passes_run - 1, idx);
                         let enc = match encode_pool_f2_with_opts(
                             &mut backend,
@@ -2748,10 +2726,11 @@ where
                             }
                         }
                     }
+                    frontier.stats
                 }));
             }
             for h in handles {
-                let _ = h.join();
+                frontier_stats.merge(h.join().expect("LNS worker panicked"));
             }
         });
 
@@ -2867,6 +2846,7 @@ where
     });
 
     Ok(SatLnsSummary {
+        frontier: frontier_stats,
         initial_work_q,
         best_work_q: best_work_f2.gate_count(),
         initial_out_q: initial_stats.total(),
@@ -4500,7 +4480,7 @@ mod tests {
                 let win = Window { kept_mask: vec![], kept_old_ids: vec![], q_rem: q, t_rem: targets.len() };
                 let expected = cost[mask] <= q;
                 if expected {
-                    assert!(!dual_floor_rejects(&units, &targets, 4, q));
+                    assert!(!Frontier::default().rejects(&units, &targets, 4, q));
                 }
                 match pre_reduce_window_f2(&win, &[], &units, 4, &targets) {
                     PreReduceResult::FastSat { full_gates, .. } => {
@@ -4523,7 +4503,7 @@ mod tests {
             (&[0b1111_1111][..], false),
             (&[0b1111, 0b1111_0000][..], true),
         ] {
-            let solution = solve_four_helper_u16(&pool, targets);
+            let solution = solve_four_helper_u16(&mut Frontier::default(), &pool, targets);
             assert_eq!(solution.is_some(), possible);
             if let Some(gates) = solution {
                 let mut values = pool.to_vec();
@@ -4534,7 +4514,7 @@ mod tests {
                 assert!(targets.iter().all(|t| values.contains(t)));
                 let p: Vec<_> = pool.iter().map(|&x| x as u64).collect();
                 let t: Vec<_> = targets.iter().map(|&x| x as u64).collect();
-                assert!(!dual_floor_rejects(&p, &t, 8, targets.len() + 4));
+                assert!(!Frontier::default().rejects(&p, &t, 8, targets.len() + 4));
             }
         }
     }
