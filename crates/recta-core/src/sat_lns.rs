@@ -1609,15 +1609,91 @@ fn solve_three_helper_u16(
     None
 }
 
-/// Apply exact monotone `P^2` target peeling, the exact 1-helper fast pre-solver
-/// (`k == T + 1`), and the exact 2-helper fast pre-solver (`k == T + 2`, when `|pool| <= 160`)
-/// to a SAT-LNS window before invoking the SAT backend.
+/// A circuit on the free pool P realizes some matrix X with XP = T.
+/// If X uses u columns, reversing its live edges needs at most q + |T| - u
+/// additions. Each distinct non-unit, nonzero column costs at least one.
+/// Enumerate the columns of X on the extra pool signals. The unit prefix
+/// then forces all remaining columns. Never reject on a partial enumeration.
+fn dual_floor_rejects(pool: &[u64], targets: &[u64], n: usize, q: usize) -> bool {
+    let m = targets.len();
+    if m == 0 || m > 64 || n > 64 || pool.len() < n
+        || (pool.len() - n) * m > 16
+        || pool[..n].iter().enumerate().any(|(i, &v)| v != 1 << i)
+    {
+        return false;
+    }
+    let mut base = [0u64; 80];
+    for (r, &t) in targets.iter().enumerate() {
+        for (i, col) in base[..n].iter_mut().enumerate() {
+            *col |= ((t >> i) & 1) << r;
+        }
+    }
+    for mut assignment in 0..1u64 << ((pool.len() - n) * m) {
+        let mut cols = base;
+        for (j, &v) in pool[n..].iter().enumerate() {
+            let x = assignment & ((1 << m) - 1);
+            assignment >>= m;
+            cols[n + j] = x;
+            for (i, col) in cols[..n].iter_mut().enumerate() {
+                if (v >> i) & 1 != 0 {
+                    *col ^= x;
+                }
+            }
+        }
+        let mut cost = 0;
+        for (i, &col) in cols[..pool.len()].iter().enumerate() {
+            if col != 0 {
+                cost += 1 + usize::from(!col.is_power_of_two() && !cols[..i].contains(&col));
+            }
+        }
+        if cost <= q + m {
+            return false;
+        }
+    }
+    true
+}
+
+/// At a peeling fixed point the first useful gate produces a new helper.
+/// Its value completely determines the suffix problem, regardless of which
+/// pair produced it. Peel all newly available targets before solving h3.
+fn solve_four_helper_u16(pool: &[u16], targets: &[u16]) -> Option<Vec<(usize, usize)>> {
+    let (present, _, mut first) = build_p2_bitsets_u16(pool);
+    first.sort_by_key(|&h| !targets.iter().any(|&t| present.get(t ^ h)));
+    for h in first {
+        let (next, rest, peeled) = peel_after_u16(pool, targets, &[h]);
+        let suffix = if rest.is_empty() {
+            Vec::new()
+        } else if let Some((gates, _)) = solve_three_helper_u16(&next, &rest) {
+            gates
+        } else {
+            continue;
+        };
+        let mut gates = vec![find_pair_u16(pool, h).expect("helper from pool pair")];
+        gates.extend(peeled);
+        gates.extend(suffix);
+        return Some(gates);
+    }
+    None
+}
+
+/// Peel available targets, then try exact algebraic reductions before SAT.
 pub fn pre_reduce_window_f2(
     win: &Window,
     gates: &[(usize, usize)],
     vals: &[u64],
     n_in: usize,
     all_targets: &[u64],
+) -> PreReduceResult {
+    pre_reduce_with_cap(win, gates, vals, n_in, all_targets, None)
+}
+
+fn pre_reduce_with_cap(
+    win: &Window,
+    gates: &[(usize, usize)],
+    vals: &[u64],
+    n_in: usize,
+    all_targets: &[u64],
+    cap: Option<usize>,
 ) -> PreReduceResult {
     let k_kept = win.kept_old_ids.len();
     let mut cur_pool: Vec<u64> = Vec::with_capacity(n_in + k_kept + win.q_rem);
@@ -1843,6 +1919,29 @@ pub fn pre_reduce_window_f2(
             };
         }
         return PreReduceResult::FastUnsat { peeled_gates: base_peeled };
+    }
+
+    let helpers = rem_k - cur_targets.len();
+    if helpers >= 4 && cap.is_none_or(|limit| helpers <= limit) {
+        if dual_floor_rejects(&cur_pool, &cur_targets, n_in, rem_k) {
+            return PreReduceResult::FastUnsat { peeled_gates: base_peeled };
+        }
+        if helpers == 4 && n_in <= 16 && cur_pool.len() <= 32 && cur_targets.len() <= 16
+            && cur_pool.iter().chain(&cur_targets).all(|&x| x != 0 && x <= u16::MAX as u64)
+        {
+            let pool: Vec<_> = cur_pool.iter().map(|&x| x as u16).collect();
+            let targets: Vec<_> = cur_targets.iter().map(|&x| x as u16).collect();
+            if let Some(suffix) = solve_four_helper_u16(&pool, &targets) {
+                let mut full_gates = kept_remapped(&old_to_pool);
+                full_gates.extend(peeled);
+                full_gates.extend(suffix);
+                return PreReduceResult::FastSat {
+                    full_gates,
+                    peeled_gates: base_peeled + targets.len(),
+                };
+            }
+            return PreReduceResult::FastUnsat { peeled_gates: base_peeled };
+        }
     }
 
     PreReduceResult::NeedSat {
@@ -2553,7 +2652,7 @@ where
                         let w = &windows[idx];
                         let h_bucket = w.q_rem.saturating_sub(w.t_rem).min(4);
                         let (pool_vecs, rem_targets, rem_q, peeled, old_to_pool) =
-                            match pre_reduce_window_f2(w, gates_ref, vals_ref, n_in, all_targets_ref) {
+                            match pre_reduce_with_cap(w, gates_ref, vals_ref, n_in, all_targets_ref, cfg.max_helpers) {
                                 PreReduceResult::FastSat { full_gates, peeled_gates } => {
                                     peeled_cnt.fetch_add(peeled_gates, Ordering::Relaxed);
                                     fast_sat_cnt.fetch_add(1, Ordering::Relaxed);
@@ -4361,6 +4460,129 @@ mod tests {
         }
         assert!(n_sat >= 20 && n_unsat >= 5, "weak 3-helper fuzz mix: sat={n_sat} unsat={n_unsat} slack={n_slack}");
         eprintln!("three_helper_fuzz: sat={n_sat} unsat={n_unsat} slack={n_slack}");
+    }
+
+    #[test]
+    fn exact_helper_frontier_against_all_four_input_sets() {
+        // Independent subset DP. A mask denotes *all* generated non-input
+        // values, so the cheapest reachable superset is the exact answer.
+        let values: Vec<u64> = (1u64..16).filter(|x| !x.is_power_of_two()).collect();
+        let units = eval_dag_f2(&[], 4);
+        let mut cost = vec![usize::MAX; 1 << values.len()];
+        cost[0] = 0;
+        for mask in 0..cost.len() {
+            if cost[mask] == usize::MAX {
+                continue;
+            }
+            let mut have = units.clone();
+            for (i, &v) in values.iter().enumerate() {
+                if mask >> i & 1 == 1 {
+                    have.push(v);
+                }
+            }
+            for (i, &v) in values.iter().enumerate() {
+                if mask >> i & 1 == 0 && have.iter().any(|a| have.contains(&(a ^ v))) {
+                    cost[mask | (1 << i)] = cost[mask] + 1;
+                }
+            }
+        }
+        for mask in (1..cost.len()).rev() {
+            let mut targets = Vec::new();
+            for (i, &v) in values.iter().enumerate() {
+                if mask >> i & 1 == 0 {
+                    cost[mask] = cost[mask].min(cost[mask | (1 << i)]);
+                } else {
+                    targets.push(v);
+                }
+            }
+            for h in 0..=4 {
+                let q = targets.len() + h;
+                let win = Window { kept_mask: vec![], kept_old_ids: vec![], q_rem: q, t_rem: targets.len() };
+                let expected = cost[mask] <= q;
+                if expected {
+                    assert!(!dual_floor_rejects(&units, &targets, 4, q));
+                }
+                match pre_reduce_window_f2(&win, &[], &units, 4, &targets) {
+                    PreReduceResult::FastSat { full_gates, .. } => {
+                        assert!(expected && full_gates.len() <= q);
+                        let vals = eval_dag_f2(&full_gates, 4);
+                        assert!(targets.iter().all(|t| vals.contains(t)));
+                    }
+                    PreReduceResult::FastUnsat { .. } => assert!(!expected),
+                    _ => panic!("missing small exact reduction"),
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn h4_witness_and_dual_bound_with_dependent_pool() {
+        let pool = [1u16, 2, 4, 8, 16, 32, 64, 128, 3];
+        for (targets, possible) in [
+            (&[0b111_1111, 0b1011_1111][..], true),
+            (&[0b1111_1111][..], false),
+            (&[0b1111, 0b1111_0000][..], true),
+        ] {
+            let solution = solve_four_helper_u16(&pool, targets);
+            assert_eq!(solution.is_some(), possible);
+            if let Some(gates) = solution {
+                let mut values = pool.to_vec();
+                assert!(gates.len() <= targets.len() + 4);
+                for (a, b) in gates {
+                    values.push(values[a] ^ values[b]);
+                }
+                assert!(targets.iter().all(|t| values.contains(t)));
+                let p: Vec<_> = pool.iter().map(|&x| x as u64).collect();
+                let t: Vec<_> = targets.iter().map(|&x| x as u64).collect();
+                assert!(!dual_floor_rejects(&p, &t, 8, targets.len() + 4));
+            }
+        }
+    }
+
+    #[test]
+    fn compare_hard_windows_to_conflict_limited_cnf() {
+        // Residuals from 20261225 CoB_L/R (47), CoB_P (48), ALT_R
+        // (2x4x4:26 and 3x4x4:38). All start with the 16 unit vectors.
+        let probes: &[(&str, usize, &[u64], &[u64])] = &[
+            ("47L", 4, &[33024, 33025, 33041], &[10274, 45346, 546, 17444, 16452]),
+            ("47R", 4, &[144, 208], &[16560, 11, 3328, 14, 9904]),
+            ("48P", 4, &[288, 768, 776, 36, 6144, 14336, 40960, 16400, 2112], &[16515, 49176, 2386, 17409, 18433]),
+            ("26R", 4, &[68, 324, 258, 770, 356, 484, 1348, 34116], &[26912, 1537, 18688, 4640, 19728]),
+            ("38R", 4, &[80, 16400, 24592, 132, 1028, 1284, 1412, 2080, 2081, 1492, 34260, 24724, 24726, 3493, 4005],
+                &[16466, 40976, 1106, 7201, 2312, 6152, 6184, 57616, 6796, 6185]),
+            ("47L", 5, &[34, 546], &[33041, 10274, 45346, 17444, 16452]),
+            ("47R", 5, &[], &[16560, 11, 3328, 14, 208, 9904]),
+            ("47L", 6, &[], &[33041, 10274, 45346, 546, 17444, 16452]),
+        ];
+        for &(name, h, extra, targets) in probes {
+            let mut pool = eval_dag_f2(&[], 16);
+            let mut gates = vec![];
+            for &v in extra {
+                let pair = pool.iter().enumerate().find_map(|(i, a)| {
+                    pool[..i].iter().position(|&b| a ^ b == v).map(|j| (j, i))
+                }).unwrap();
+                gates.push(pair);
+                pool.push(v);
+            }
+            let q = targets.len() + h;
+            let win = Window {
+                kept_mask: vec![], kept_old_ids: (0..gates.len()).collect(),
+                q_rem: q, t_rem: targets.len(),
+            };
+            let mut cnf = CnfCollector::new();
+            encode_pool_f2_with_opts(&mut cnf, &pool, targets, q, 16, HashMap::new(), true, true).unwrap();
+            let mut sat = NodusBackend::default();
+            for _ in 0..cnf.n_vars { sat.new_var(); }
+            for c in &cnf.clauses { sat.add_clause(c); }
+            sat.solver.reserve_vars(cnf.n_vars as usize);
+            let raw = sat.solver.solve(nodus::SolveBudget { max_conflicts: Some(2000), ..Default::default() });
+            let result = pre_reduce_window_f2(&win, &gates, &pool, 16, targets);
+            eprintln!("{name} h{h} vars={} clauses={} binary={} conflicts={} raw={raw:?} new={result:?}",
+                cnf.n_vars, cnf.clauses.len(), cnf.clauses.iter().filter(|c| c.len() == 2).count(),
+                sat.solver.stats().conflicts);
+            assert!(matches!(result, PreReduceResult::FastUnsat { .. }));
+            assert_ne!(raw, nodus::SolveStatus::Sat);
+        }
     }
 
     #[test]
