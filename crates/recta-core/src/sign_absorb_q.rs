@@ -33,7 +33,8 @@ enum SsaOp {
     Copy(usize),
     Neg(usize),
     Bin { op: char, a: usize, b: usize },
-    /// Non-trivial expression (e.g. scalar scaling/shift/nested compound) kept fixed.
+    Scale { src: usize, op: char, rhs: String },
+    /// Non-trivial nested expression kept fixed.
     Opaque(Expr),
 }
 
@@ -133,6 +134,13 @@ impl SsaSlp {
                         SsaOp::Opaque(expr.clone())
                     }
                 }
+                Expr::Bin(op @ ('*' | '/'), l, r)
+                    if let (Expr::Var(name), Expr::Const(c)) = (l.as_ref(), r.as_ref())
+                        && let Some(&src) = env.get(name)
+                        && !c.neg && !c.is_zero() =>
+                {
+                    SsaOp::Scale { src, op: *op, rhs: c.to_string() }
+                }
                 _ => SsaOp::Opaque(expr.clone()),
             };
             let out_idx = lhs
@@ -178,6 +186,7 @@ impl SsaSlp {
         let fx = flips[id];
         match &self.nodes[id].op {
             SsaOp::Input => (0, 0),
+            SsaOp::Scale { src, .. } => (1, usize::from(flips[*src] != fx)),
             SsaOp::Copy(src) => {
                 if flips[*src] == fx { (0, 0) } else { (0, 1) }
             }
@@ -227,7 +236,7 @@ impl SsaSlp {
         let mut adj: Vec<Vec<usize>> = vec![Vec::new(); n];
         for (id, node) in self.nodes.iter().enumerate() {
             match node.op {
-                SsaOp::Copy(s) | SsaOp::Neg(s) => {
+                SsaOp::Copy(s) | SsaOp::Neg(s) | SsaOp::Scale { src: s, .. } => {
                     adj[id].push(s);
                     adj[s].push(id);
                 }
@@ -278,7 +287,7 @@ impl SsaSlp {
                 for &v in &adj[u] {
                     // v is a factor depending on u if u is an operand of v.
                     let depends = match self.nodes[v].op {
-                        SsaOp::Copy(s) | SsaOp::Neg(s) => s == u,
+                        SsaOp::Copy(s) | SsaOp::Neg(s) | SsaOp::Scale { src: s, .. } => s == u,
                         SsaOp::Bin { a, b, .. } => a == u || b == u,
                         _ => false,
                     };
@@ -310,7 +319,7 @@ impl SsaSlp {
                 for &f in &factors {
                     let mut last_p = pos_in_comp.get(&f).copied().unwrap_or(0);
                     match self.nodes[f].op {
-                        SsaOp::Copy(s) | SsaOp::Neg(s) => {
+                        SsaOp::Copy(s) | SsaOp::Neg(s) | SsaOp::Scale { src: s, .. } => {
                             if let Some(&ps) = pos_in_comp.get(&s) {
                                 last_p = last_p.max(ps);
                             }
@@ -465,6 +474,10 @@ impl SsaSlp {
             names[id] = lhs.clone();
             match node.op {
                 SsaOp::Input => unreachable!(),
+                SsaOp::Scale { src, op, ref rhs } => {
+                    let sign = if flips[src] == fx { "" } else { "-" };
+                    writeln!(out, "{lhs}:={sign}{}{op}({rhs});", names[src])?;
+                }
                 SsaOp::Copy(s) => {
                     if flips[s] == fx {
                         writeln!(out, "{lhs}:={};", names[s])?;
@@ -973,7 +986,7 @@ impl BundleState {
             for (node, &z) in s.nodes.iter().zip(v) {
                 match node.op {
                     SsaOp::Input => (),
-                    SsaOp::Copy(a) => equal(&mut sat, z, v[a]),
+                    SsaOp::Copy(a) | SsaOp::Scale { src: a, .. } => equal(&mut sat, z, v[a]),
                     SsaOp::Neg(a) => equal(&mut sat, z, -v[a]),
                     SsaOp::Bin { op, a, b } => {
                         // At least one operand must have the result's sign
@@ -1133,8 +1146,8 @@ pub fn run_sign_absorb_q(cfg: &SignAbsorbConfig) -> Result<SignAbsorbSummary> {
     let before_cob_uneg = before.cob_stats.unary_neg;
 
     let mut state = BundleState::from_slps(ssas.try_into().unwrap());
-    let mut moves_accepted = 0usize;
-    loop {
+    let mut moves_accepted = usize::from(state.try_zero_negations());
+    while state.score().2 != 0 {
         let mut changed = false;
         if state.try_product_row_move() {
             moves_accepted += 1;
@@ -1155,7 +1168,6 @@ pub fn run_sign_absorb_q(cfg: &SignAbsorbConfig) -> Result<SignAbsorbSummary> {
         }
     }
 
-    moves_accepted += usize::from(state.try_zero_negations());
     let mut emitted = state.emit_all()?;
     let mut opt_fallback_hits = 0usize;
     if cfg.opt_fallback && (state.core_totals().1 > 0 || state.cob_totals().1 > 0) {
@@ -1168,7 +1180,8 @@ pub fn run_sign_absorb_q(cfg: &SignAbsorbConfig) -> Result<SignAbsorbSummary> {
                 new_ssas.push(SsaSlp::parse(txt, Some(leg_rep.cols), Some(leg_rep.rows))?);
             }
             let mut state2 = BundleState::from_slps(new_ssas.try_into().unwrap());
-            loop {
+            moves_accepted += usize::from(state2.try_zero_negations());
+            while state2.score().2 != 0 {
                 let mut changed = false;
                 if state2.try_product_row_move() {
                     moves_accepted += 1;
@@ -1188,7 +1201,6 @@ pub fn run_sign_absorb_q(cfg: &SignAbsorbConfig) -> Result<SignAbsorbSummary> {
                     break;
                 }
             }
-            moves_accepted += usize::from(state2.try_zero_negations());
             emitted = state2.emit_all()?;
         }
     }
@@ -1232,6 +1244,22 @@ pub fn run_sign_absorb_q(cfg: &SignAbsorbConfig) -> Result<SignAbsorbSummary> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shifts_follow_ssa_versions_and_selected_polarities() {
+        let text = "t0:=i0-i1;\no0:=t0/2;\nt0:=i0+i1;\no1:=t0*3;\n";
+        let ssa = SsaSlp::parse(text, Some(2), Some(2)).unwrap();
+        let (original, _) = eval_slp_to_matrix(text, RingKind::Q, Some((2, 2))).unwrap();
+        let (_, neg, flips) = ssa.solve_flips(&[0, 0], &[1, 0]);
+        assert_eq!(neg, 0);
+        let emitted = ssa.emit(&flips).unwrap();
+        let (result, stats) = eval_slp_to_matrix(&emitted, RingKind::Q, Some((2, 2))).unwrap();
+        assert_eq!((stats.shifts, stats.scalings, stats.unary_neg), (1, 1, 0));
+        for i in 0..2 {
+            assert_eq!(result.at(0, i), &original.at(0, i).neg());
+            assert_eq!(result.at(1, i), original.at(1, i));
+        }
+    }
 
     #[test]
     fn simultaneous_signs_cross_all_three_basis_boundaries() {
