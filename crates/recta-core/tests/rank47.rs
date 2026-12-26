@@ -755,3 +755,29 @@ fn distance_two_optimality() {
         assert!(open.is_empty());
     }
 }
+
+#[path = "../examples/support/escape.rs"]
+mod escape;
+
+#[test]
+fn rank_48_flip_components() {
+    use escape::*;
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../results");
+    let group = group();
+    let mut seeds = vec![];
+    for (name, nodes) in [
+        ("4x4x4_47_f2_158_166", 16123),
+        ("4x4x4_47_f2_157_166", 16123),
+        ("4x4x4_47_f2_153_174", 14595),
+    ] {
+        let seed = read(&root.join(name));
+        verify(&seed);
+        assert_eq!(hop(&seed, &group, 20000), (nodes, 0, 1, true));
+        seeds.push(seed);
+    }
+    assert!(equivalent(&seeds[0], &seeds[1], &group).is_some());
+    assert!(equivalent(&seeds[0], &seeds[2], &group).is_none());
+    let km = read(&Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/km47.scheme.txt"));
+    verify(&km);
+    assert_eq!(triangles(&km), [23, 22, 5]);
+}
