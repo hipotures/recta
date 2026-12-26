@@ -1,3 +1,6 @@
+//! --branches INPUT H NODES FIRST COUNT [PARENT] splits by first or second helper.
+//! --identity INPUT [H NODES] checks the three flattened circuits and optionally
+//! tests H helpers for the output transpose with a bounded rank relaxation.
 //! --residual INPUT EXACT_NODES RANK_NODES [GROUP] quotients the local survivors.
 //! --frontier NODES INPUT [EXACT_NODES] screens the full distance-four ball.
 //! --focus NODES INPUT EXACT_NODES rechecks only identity and distance one.
@@ -458,6 +461,67 @@ fn passes(seeds: &mut [Seed], depth: usize, cap: Option<usize>, projection_only:
 mod residual;
 fn main() {
     let args: Vec<_> = std::env::args().skip(1).collect();
+    if args.first().is_some_and(|x| x == "--branches") {
+        assert!((6..=7).contains(&args.len()));
+        let parent = args.get(6).map(|p| p.parse().unwrap());
+        let b = verify_bundle(Path::new(&args[1]), F2, Some((4, 4, 4))).unwrap();
+        assert_eq!((b.rank, b.brent_ok), (47, 4096));
+        let t = leg(&b, 2).0;
+        let pool = std::array::from_fn::<_, 16, _>(|i| 1u16 << i);
+        let [h, budget, first, count] =
+            std::array::from_fn(|i| args[i + 2].parse::<usize>().unwrap());
+        let (root, _) = project::branch(&pool, &t, h, 2, parent, usize::MAX);
+        assert!(!root.roots.is_empty());
+        println!(
+            "{}",
+            serde_json::json!({"roots":root.roots,"parent":parent,"budget":budget,"h":h})
+        );
+        for i in first..first.saturating_add(count).min(root.roots.len()) {
+            if Path::new(".a2/stop").exists() {
+                std::process::exit(75)
+            }
+            let (r, out) = project::branch(&pool, &t, h, budget, parent, i);
+            assert_eq!(root.roots, r.roots);
+            println!(
+                "{}",
+                serde_json::json!({"index":i,"root":r.roots[i],"nodes":r.nodes,
+                "cuts":r.cuts,"depth_limits":r.depth_limits,"outcome":format!("{out:?}")})
+            );
+        }
+        return;
+    }
+    if args[0] == "--identity" {
+        assert!(args.len() == 2 || args.len() == 4);
+        let b = verify_bundle(Path::new(&args[1]), F2, Some((4, 4, 4))).unwrap();
+        assert_eq!((b.rank, b.brent_ok), (47, 4096));
+        let pool = std::array::from_fn::<_, 16, _>(|i| 1u16 << i);
+        for i in 0..3 {
+            let (t, s, edge) = gl::stages(&b, i);
+            let mut have = pool.to_vec();
+            let mut helpers = vec![];
+            for x in edge.into_iter().chain(s) {
+                if have.contains(&x) {
+                    continue;
+                }
+                assert!(have.iter().any(|a| have.contains(&(x ^ a))));
+                if !t.contains(&x) {
+                    helpers.push(x)
+                }
+                have.push(x);
+            }
+            assert!(t.iter().all(|x| have.contains(x)));
+            let gates = have.len() - 16;
+            println!("leg={i} gates={gates} helpers={helpers:?} targets={t:?}");
+            if i == 2 && args.len() == 4 {
+                let h = args[2].parse().unwrap();
+                let budget = args[3].parse().unwrap();
+                let result = project::refine(&pool, &t, h, budget);
+                assert!(result != project::Outcome::Excluded || h < helpers.len());
+                println!("transpose h={h} budget={budget} {result:?}");
+            }
+        }
+        return;
+    }
     if args.first().is_some_and(|x| x == "--residual") {
         assert!(
             (4..=5).contains(&args.len()),

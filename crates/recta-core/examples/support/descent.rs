@@ -217,7 +217,25 @@ pub(crate) fn mix(args: Vec<String>) {
 fn execute(args: Vec<String>, mixing: bool) {
     let mut args = args;
     let mut states = Vec::new();
-    if mixing && args.first().is_some_and(|x| x == "path") {
+    let branching = mixing && matches!(args[0].as_str(), "branch" | "novel");
+    if branching {
+        let text = std::fs::read_to_string(args.remove(1)).unwrap();
+        let mut ix = Index::new();
+        for line in text.lines() {
+            let mut row: serde_json::Value = serde_json::from_str(line).unwrap();
+            if row["eligible"] != true {
+                continue;
+            }
+            let v: Scheme = serde_json::from_value(row["state"].take()).unwrap();
+            assert!((49..=54).contains(&v.len()));
+            verify(&v);
+            ix.toggle_all(&v);
+            assert!(ix.active != [0; 3] && ix.reduction(&v, u64::MAX >> (64 - v.len())).is_none());
+            ix.toggle_all(&v);
+            states.push(v);
+        }
+        assert!(!states.is_empty());
+    } else if mixing && matches!(args[0].as_str(), "path" | "trace") {
         let root = args.remove(1);
         for name in ["nearest.json", "AlphaTensor.json"] {
             let text = std::fs::read_to_string(Path::new(&root).join(name)).unwrap();
@@ -235,8 +253,8 @@ fn execute(args: Vec<String>, mixing: bool) {
         "plain" | "guided" | "twist" | "partial" | "elite" | "hybrid" if mixing => {
             product(true, false)
         }
-        "path" if mixing => states[0].clone(),
-        _ if mixing => panic!("expected plain, guided, twist, partial, elite, hybrid or path"),
+        "path" | "trace" | "branch" | "novel" if mixing => states[0].clone(),
+        _ if mixing => panic!("unknown mix mode"),
         "school" | "blocks" => product(true, true),
         "7x8" => product(false, true),
         "8x7" => product(true, false),
@@ -246,6 +264,9 @@ fn execute(args: Vec<String>, mixing: bool) {
     let [seed, first, trials, steps, patience] =
         std::array::from_fn(|i| args[i + 1].parse::<usize>().unwrap());
     assert!(steps > 0 && patience > 0 && trials > 0);
+    if args[0] == "trace" {
+        assert_eq!(trials, 1);
+    }
     let workers = std::env::var("RECTA_THREADS")
         .map(|s| {
             s.parse::<std::num::NonZeroUsize>()
@@ -266,15 +287,21 @@ fn execute(args: Vec<String>, mixing: bool) {
     let mut seen = BTreeMap::new();
     let mut hits = vec![0usize; 5];
     let mut next = first;
+    let mut origins = BTreeMap::<usize, [usize; 7]>::new();
     let compute = |trial: usize, index: &mut Index| {
         let mut stats = Counts::default();
         let mut metrics = mix::Metrics::default();
         let mut rng =
             Rng((seed as u64).wrapping_add((trial as u64).wrapping_mul(0xd1342543de82ef95)));
+        let source = if states.is_empty() {
+            0
+        } else {
+            rng.pick(states.len())
+        };
         let mut v = if states.is_empty() {
             start.clone()
         } else {
-            states[rng.pick(states.len())].clone()
+            states[source].clone()
         };
         let input = v.len();
         let mut left = steps;
@@ -305,13 +332,13 @@ fn execute(args: Vec<String>, mixing: bool) {
             index.trial(&mut v, &mut rng, left, patience, &mut stats)
         };
         verify(&v);
-        (input, min, v, stats, metrics)
+        (source, input, min, v, stats, metrics)
     };
     ordered(
         first..first.checked_add(trials).unwrap(),
         workers,
         compute,
-        |trial, (input, min, mut v, counts, sample)| {
+        |trial, (source, input, min, mut v, counts, sample)| {
             stats.flips += counts.flips;
             stats.reductions += counts.reductions;
             stats.lifts += counts.lifts;
@@ -319,6 +346,9 @@ fn execute(args: Vec<String>, mixing: bool) {
             metrics.merge(sample);
             *inputs.entry(input).or_default() += 1;
             *depths.entry(min).or_default() += 1;
+            if branching {
+                origins.entry(source).or_default()[0] += 1;
+            }
             if min <= 47 {
                 assert_eq!(min, 47, "shorter verified trace at trial {trial}: {v:?}");
                 v.sort_unstable();
@@ -348,10 +378,23 @@ fn execute(args: Vec<String>, mixing: bool) {
                     id
                 });
                 hits[id] += 1;
+                if branching {
+                    origins.entry(source).or_default()[(id + 1).min(6)] += 1;
+                }
+                if args[0] == "trace" {
+                    println!("{}", json!({"terminal":v,"class":id,"flips":stats.flips}));
+                }
             }
             next = trial + 1;
         },
     );
+    if branching {
+        println!("{}", json!({"origins":origins}));
+        for (gap, v) in metrics.archive.values() {
+            verify(v);
+            println!("{}", json!({"eligible":true,"gap":gap,"state":v}));
+        }
+    }
     if mixing {
         metrics.report(&args[0], &g);
     }

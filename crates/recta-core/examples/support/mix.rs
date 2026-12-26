@@ -73,13 +73,90 @@ pub(super) struct Metrics {
     peak: usize,
     cross_flips: usize,
     best_mixed: BTreeMap<usize, usize>,
+    pub(super) archive: BTreeMap<usize, (usize, Scheme)>,
 }
 
 type Elite = (usize, usize, [u32; 3], Scheme);
 
+// Sorted per-leg matrix rank spectra survive a change of coordinates.
+// Use the L1 distance only to choose restarts, never to prove inequivalence.
+type Spectrum = [[u8; 5]; 3];
+fn spectrum(v: &[Term]) -> Spectrum {
+    static RANK: std::sync::OnceLock<Vec<usize>> = std::sync::OnceLock::new();
+    let rank = RANK.get_or_init(|| {
+        (0..65536u64)
+            .map(|x| {
+                let mut b = [0; 4];
+                (0..4)
+                    .filter(|k| insert(&mut b, (x >> (4 * k)) & 15))
+                    .count()
+            })
+            .collect()
+    });
+    let mut s = [[0; 5]; 3];
+    for t in v {
+        for l in 0..3 {
+            s[l][rank[t[l] as usize]] += 1;
+        }
+    }
+    s.sort_unstable();
+    s
+}
+
+fn distance(a: &Spectrum, b: &Spectrum) -> usize {
+    a.iter()
+        .flatten()
+        .zip(b.iter().flatten())
+        .map(|(x, y)| x.abs_diff(*y) as usize)
+        .sum()
+}
+
+#[derive(Default)]
+struct Diverse(Vec<(Spectrum, Scheme)>);
+impl Diverse {
+    fn offer(&mut self, v: &Scheme) -> usize {
+        let key = spectrum(v);
+        let gap = self
+            .0
+            .iter()
+            .map(|(s, _)| distance(s, &key))
+            .min()
+            .unwrap_or(0);
+        if gap == 0 && !self.0.is_empty() {
+            return 0;
+        }
+        if self.0.len() < 12 {
+            self.0.push((key, v.clone()));
+        } else {
+            let (mut closest, mut victim) = (usize::MAX, 0);
+            for (i, (a, x)) in self.0.iter().enumerate() {
+                for (j, (b, y)) in self.0[..i].iter().enumerate() {
+                    let d = distance(a, b);
+                    if d < closest {
+                        closest = d;
+                        victim = if x.len() >= y.len() { i } else { j };
+                    }
+                }
+            }
+            if gap > closest {
+                self.0[victim] = (key, v.clone());
+            }
+        }
+        gap
+    }
+}
+
 impl Metrics {
+    fn save(&mut self, gap: usize, v: &Scheme) {
+        if gap > 0 && self.archive.get(&v.len()).is_none_or(|(g, _)| gap > *g) {
+            self.archive.insert(v.len(), (gap, v.clone()));
+        }
+    }
     // Merge in trial order so the sample at rank 49 remains reproducible.
     pub(super) fn merge(&mut self, other: Self) {
+        for (gap, v) in other.archive.values() {
+            self.save(*gap, v);
+        }
         for (rank, profiles) in other.profiles {
             self.profiles.entry(rank).or_default().extend(profiles);
         }
@@ -126,6 +203,9 @@ impl Metrics {
         }
         verify(v);
         let mut elites: Vec<Elite> = vec![];
+        let mut diverse = Diverse::default();
+        let tracing = mode == "trace";
+        let novel = mode == "novel";
         let mut best = v.clone();
         let mut prev = None;
         let mut age = 0;
@@ -133,9 +213,21 @@ impl Metrics {
         let mut changed = u64::MAX >> (64 - v.len());
         index.toggle_all(v);
         let mut spent = 0;
+        let mut checkpoint = true;
         while spent < steps {
             let step = spent;
             spent += 1;
+            if tracing && (step % 256 == 0 || checkpoint) {
+                verify(v);
+                let eligible = (49..=54).contains(&v.len())
+                    && index.active != [0; 3]
+                    && index.reduction(v, u64::MAX >> (64 - v.len())).is_none();
+                println!(
+                    "{}",
+                    json!({"step":step,"flips":stats.flips,"restarts":self.restarts,"rank":v.len(),"eligible":eligible,"state":v})
+                );
+                checkpoint = false;
+            }
             if let Some((mut dep, k)) = index.reduction(v, changed) {
                 index.toggle_all(v);
                 let x = v[dep.trailing_zeros() as usize][k];
@@ -147,6 +239,7 @@ impl Metrics {
                 stats.reductions += 1;
                 index.toggle_all(v);
                 if v.len() < best.len() {
+                    checkpoint = true;
                     best = v.clone();
                     stale = 0;
                     if best.len() == 49 {
@@ -165,7 +258,11 @@ impl Metrics {
                 if step % 128 == 0 || rigid {
                     let mixed = v.iter().filter(|&&t| block(t).is_none()).count();
                     self.peak = self.peak.max(mixed);
-                    if matches!(mode, "elite" | "hybrid" | "path")
+                    if novel && step % 512 == 0 && (49..=54).contains(&v.len()) && !rigid {
+                        let gap = diverse.offer(v);
+                        self.save(gap, v);
+                    }
+                    if matches!(mode, "elite" | "hybrid" | "path" | "trace" | "branch")
                         && (49..=53).contains(&v.len())
                         && !rigid
                     {
@@ -183,12 +280,19 @@ impl Metrics {
                     }
                 }
                 let room = best.len() + if guided { 5 } else { 3 };
-                if !elites.is_empty() && stale >= patience.saturating_mul(8) {
+                if (!elites.is_empty() || !diverse.0.is_empty())
+                    && stale >= patience.saturating_mul(8)
+                {
                     index.toggle_all(v);
-                    *v = elites[rng.pick(elites.len())].3.clone();
+                    *v = if novel {
+                        diverse.0[rng.pick(diverse.0.len())].1.clone()
+                    } else {
+                        elites[rng.pick(elites.len())].3.clone()
+                    };
                     index.toggle_all(v);
                     stale = 0;
                     self.restarts += 1;
+                    checkpoint = true;
                 } else if !rigid && (age < patience || v.len() >= room) {
                     let mut m = index.choose(v, prev, rng).unwrap();
                     let mut gain = score(v, m);
@@ -261,6 +365,45 @@ impl Metrics {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn trace_branch_reaches_km47() {
+        let rows = include_str!("../../../../results/round9/trace.jsonl");
+        let mut seeds = Vec::new();
+        for line in rows.lines() {
+            let mut r: serde_json::Value = serde_json::from_str(line).unwrap();
+            if r["eligible"] == true {
+                let v: Scheme = serde_json::from_value(r["state"].take()).unwrap();
+                verify(&v);
+                let mut ranks = profile(&v).map(|p| p.1.map(|n| n as u8));
+                ranks.sort_unstable();
+                assert_eq!(ranks, spectrum(&v));
+                seeds.push(v);
+            }
+        }
+        assert_eq!(seeds.len(), 114);
+        let mut rng = Rng(909u64.wrapping_add(370u64.wrapping_mul(0xd1342543de82ef95)));
+        let source = rng.pick(seeds.len());
+        assert_eq!(source, 64);
+        let mut v = seeds[source].clone();
+        let mut stats = Counts::default();
+        let mut metrics = Metrics::default();
+        let min = metrics.search(
+            "novel",
+            &mut Index::new(),
+            &mut v,
+            &mut rng,
+            (100000, 512),
+            &mut stats,
+        );
+        assert_eq!((min, stats.flips, metrics.restarts), (47, 43692, 9));
+        verify(&v);
+        let km = read(&Path::new(env!("CARGO_MANIFEST_DIR")).join("../../results/round6/KM47"));
+        assert!(equivalent(&v, &km, &group()).is_some());
+        for (_, scheme) in metrics.archive.values() {
+            verify(scheme);
+        }
+    }
+
     #[test]
     fn block_twists_and_restarts() {
         let mut rng = Rng(42);

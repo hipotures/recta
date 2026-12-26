@@ -3,6 +3,8 @@
 //! Pass --pairs to report every unordered pair (first input maps to second).
 //! Use --mirror INPUT OUTPUT to transport the left core to the right by a stabilizer.
 //! Use --mix path DIR SEED FIRST TRIALS STEPS PATIENCE with two public JSON paths.
+//! Use --mix trace DIR SEED FIRST 1 STEPS PATIENCE for reproducible checkpoints.
+//! Use --mix branch|novel TRACE SEED FIRST TRIALS STEPS PATIENCE to branch from them.
 //! Use --mix plain|guided|twist|partial|elite|hybrid SEED FIRST TRIALS STEPS PATIENCE.
 //! Use --descend START SEED FIRST TRIALS STEPS PATIENCE for high-rank starts.
 //! Set RECTA_THREADS=6 for six independent workers in --descend or --mix.

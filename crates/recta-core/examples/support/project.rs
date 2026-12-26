@@ -64,6 +64,17 @@ struct Search {
     exact: bool,
     structural: bool,
     refine: bool,
+    report: Option<Branch>,
+}
+
+#[derive(Default, Debug)]
+pub struct Branch {
+    parent: Option<usize>,
+    pub index: usize,
+    pub roots: Vec<u16>,
+    pub nodes: usize,
+    pub cuts: usize,
+    pub depth_limits: usize,
 }
 
 // Only pair sums need a profile. Slot zero is the default for unseen
@@ -177,6 +188,16 @@ impl Search {
     // feasible set, in descending gain order, passes the cutoff. Block
     // earlier siblings for the entire subtree to enumerate each set once.
     fn visit(&mut self, s: Span, h: usize) -> Outcome {
+        let out = self.expand(s, h);
+        if out == Outcome::Excluded
+            && let Some(r) = &mut self.report
+        {
+            r.cuts += 1;
+        }
+        out
+    }
+
+    fn expand(&mut self, s: Span, h: usize) -> Outcome {
         let need = self.k - s.rank;
         if need == 0 && (!self.exact || self.closes()) {
             return Outcome::Survives(self.d[self.original..].to_vec());
@@ -211,8 +232,26 @@ impl Search {
         } else {
             capacity(h)
         };
-        let min = need.saturating_sub(cap).div_ceil(h);
-        if self.structural && min == 0 && (!self.refine || self.d.len() > self.original) {
+        let depth = self.d.len() - self.original;
+        // The partition is by the earliest reachable outside value, even
+        // when a large-gain pivot might be available later in the circuit.
+        let parent = self.report.as_ref().and_then(|r| r.parent);
+        let split = self.report.is_some() && depth <= usize::from(parent.is_some());
+        let at_parent = depth == 0 && parent.is_some();
+        let min = if split {
+            0
+        } else {
+            need.saturating_sub(cap).div_ceil(h)
+        };
+        if self.structural && self.report.is_some() && depth >= 6 && min == 0 {
+            self.report.as_mut().unwrap().depth_limits += 1;
+            return Outcome::Limit;
+        }
+        if self.report.is_none()
+            && self.structural
+            && min == 0
+            && (!self.refine || self.d.len() > self.original)
+        {
             return Outcome::Limit;
         }
         let mut candidates = vec![];
@@ -236,6 +275,13 @@ impl Search {
             }
         }
         candidates.sort_unstable();
+        if split && !at_parent {
+            let r = self.report.as_mut().unwrap();
+            r.roots = candidates.iter().rev().map(|&(_, x)| x).collect();
+            if r.index >= r.roots.len() {
+                return Outcome::Limit;
+            }
+        }
         if self.structural && min > 0 {
             // Every omitted profile gains at most min-1. Bound the union
             // by the h largest marginal ranks and by the joint span of
@@ -261,12 +307,28 @@ impl Search {
                 if self.refine && self.partition(s, h, need) {
                     return Outcome::Excluded;
                 }
+                if self.report.is_some() {
+                    if self.pivot_bound(s, h, need, &candidates) {
+                        return Outcome::Excluded;
+                    }
+                    self.report.as_mut().unwrap().depth_limits += 1;
+                }
                 return Outcome::Limit;
             }
         }
         let mut result = Outcome::Excluded;
-        for &(_, x) in candidates.iter().rev() {
+        for (i, &(_, x)) in candidates.iter().rev().enumerate() {
             let a = &mut self.profiles[x as usize];
+            if split
+                && i != if at_parent {
+                    parent.unwrap()
+                } else {
+                    self.report.as_ref().unwrap().index
+                }
+            {
+                a.blocked = true;
+                continue;
+            }
             let next = a.extend(s);
             let label = a.anchor.unwrap();
             a.blocked = true;
@@ -304,7 +366,7 @@ impl Search {
                     self.profiles[y as usize].anchor = None;
                 }
             }
-            if result != Outcome::Excluded {
+            if split || result != Outcome::Excluded {
                 break;
             }
         }
@@ -312,6 +374,42 @@ impl Search {
             self.profiles[x as usize].blocked = false;
         }
         result
+    }
+
+    // At the peel cutoff a feasible completion has a maximum-gain
+    // anchored pivot x. No other value initially gains more than x.
+    // Adding x creates at most one new representation per value, and
+    // only at x+D. Count neighbors that can reach gain g(x)+1, without
+    // adjoining a seventh helper or enumerating any remaining tuples.
+    fn pivot_bound(&self, s: Span, h: usize, need: usize, candidates: &[(usize, u16)]) -> bool {
+        let rest = h - 1;
+        for &(g, x) in candidates.iter().rev() {
+            let base = h * g + rest * rest / 4;
+            if base >= need {
+                return false;
+            }
+            if base + rest < need {
+                break;
+            }
+            let px = &self.profiles[x as usize];
+            let sx = px.extend(s);
+            let mut can = 0;
+            for (&y, &label) in self.d.iter().zip(&self.labels) {
+                let p = &self.profiles[(x ^ y) as usize];
+                if p.blocked || p.differences.len() < g || p.extend(s).rank != s.rank + g {
+                    continue;
+                }
+                let mut after = p.extend(sx);
+                after.add(p.anchor.unwrap() ^ px.anchor.unwrap() ^ label);
+                if after.rank > sx.rank + g {
+                    can += 1;
+                    if base + can >= need {
+                        return false;
+                    }
+                }
+            }
+        }
+        true
     }
 }
 
@@ -347,6 +445,42 @@ fn solve(
     structural: bool,
     refine: bool,
 ) -> Outcome {
+    build(pool, targets, budget, exact, structural, refine).map_or(Outcome::Limit, |mut search| {
+        search.visit(Span::default(), h)
+    })
+}
+
+/// One necessary-condition test per canonical first reachable helper.
+/// A global exclusion requires all branches, including the final one.
+pub fn branch(
+    pool: &[u16],
+    targets: &[u16],
+    h: usize,
+    budget: usize,
+    parent: Option<usize>,
+    index: usize,
+) -> (Branch, Outcome) {
+    assert!((7..=63).contains(&h) && budget > 0);
+    let mut search = build(pool, targets, budget, false, true, true).expect("unsupported map");
+    search.report = Some(Branch {
+        parent,
+        index,
+        ..Branch::default()
+    });
+    let result = search.visit(Span::default(), h);
+    let mut report = search.report.unwrap();
+    report.nodes = budget - search.budget;
+    (report, result)
+}
+
+fn build(
+    pool: &[u16],
+    targets: &[u16],
+    budget: usize,
+    exact: bool,
+    structural: bool,
+    refine: bool,
+) -> Option<Search> {
     let mut d = pool.to_vec();
     d.sort_unstable();
     d.dedup();
@@ -357,7 +491,7 @@ fn solve(
         }
     }
     if d.contains(&0) || d.len() - pool > 63 {
-        return Outcome::Limit;
+        return None;
     }
     let size = 1usize << (16 - d.iter().copied().max().unwrap_or(0).leading_zeros());
     let mut pos = vec![u16::MAX; size];
@@ -400,7 +534,7 @@ fn solve(
         };
     }
     if k > 32 && !structural && !refine {
-        return Outcome::Limit;
+        return None;
     }
     let mut search = Search {
         original: d.len(),
@@ -418,6 +552,7 @@ fn solve(
         exact,
         structural,
         refine,
+        report: None,
     };
     for &x in &search.d {
         search.profiles[x as usize].blocked = true;
@@ -430,7 +565,7 @@ fn solve(
             );
         }
     }
-    search.visit(Span::default(), h)
+    Some(search)
 }
 
 #[cfg(test)]
@@ -571,6 +706,52 @@ mod structural_tests {
     use super::*;
     use std::collections::{BTreeMap, BTreeSet};
 
+    #[test]
+    fn pivot_capacity() {
+        // A tight six-vertex bipartite graph needs three improving neighbors.
+        // Plant six helpers, up to six direct gains and nine mixed gains.
+        let pool = std::array::from_fn::<_, 12, _>(|i| 1u16 << i);
+        let set = std::array::from_fn::<_, 6, _>(|i| pool[i] ^ pool[i + 6]);
+        for mask in 1usize..64 {
+            let mut t = Vec::new();
+            for i in 0..6 {
+                if mask >> i & 1 != 0 {
+                    t.push(set[i] ^ pool[3 * (i / 3) + (i + 1) % 3]);
+                }
+                if i < 3 {
+                    for &y in &set[3..] {
+                        t.push(set[i] ^ y);
+                    }
+                }
+            }
+            let mut search = build(&pool, &t, 1000, false, true, true).unwrap();
+            let s = Span::default();
+            let mut candidates = Vec::new();
+            for &x in &search.rich {
+                let g = search.profiles[x as usize].extend(s).rank;
+                if g > 0 {
+                    candidates.push((g, x));
+                }
+            }
+            candidates.sort_unstable();
+            let mut span = s;
+            for &x in &set {
+                let p = &search.profiles[x as usize];
+                let a = p.anchor.unwrap();
+                span = p.extend(span);
+                search.profiles[x as usize].blocked = true;
+                for j in 0..search.d.len() {
+                    search.pair(x ^ search.d[j], a ^ search.labels[j]);
+                }
+                search.d.push(x);
+                search.labels.push(a);
+            }
+            let base = build(&pool, &t, 1000, false, true, true).unwrap();
+            assert_eq!(span.rank, t.len());
+            assert!(!base.pivot_bound(s, 6, span.rank, &candidates));
+        }
+    }
+
     // Enumerate reachable sets in increasing gate count. Every subset
     // of each reachable set has an exact optimum when first encountered.
     #[test]
@@ -616,6 +797,9 @@ mod structural_tests {
                 for h in cost - t.len()..=7 {
                     assert_ne!(structural(&p, &t, h, 100), Outcome::Excluded);
                     assert_ne!(refine(&p, &t, h, 100), Outcome::Excluded);
+                    if h == 7 {
+                        check_branches(&p, &t, h, 100);
+                    }
                 }
             }
         }
@@ -666,8 +850,27 @@ mod structural_tests {
             }
             assert_ne!(structural(&p, &t, h, 200), Outcome::Excluded, "{i}");
             assert_ne!(refine(&p, &t, h, 200), Outcome::Excluded, "{i}");
+            check_branches(&p, &t, h, 200);
         }
     }
+}
+
+#[cfg(test)]
+pub fn check_branches(p: &[u16], t: &[u16], h: usize, budget: usize) {
+    let (a, r) = branch(p, t, h, budget, None, 0);
+    if a.roots.is_empty() {
+        assert_ne!(r, Outcome::Excluded);
+        return;
+    }
+    assert!((0..a.roots.len()).any(|i| {
+        if branch(p, t, h, budget, None, i).1 == Outcome::Excluded {
+            return false;
+        }
+        let (children, out) = branch(p, t, h, budget, Some(i), 0);
+        out != Outcome::Excluded
+            || (1..children.roots.len())
+                .any(|j| branch(p, t, h, budget, Some(i), j).1 != Outcome::Excluded)
+    }));
 }
 
 impl Search {
