@@ -1038,9 +1038,36 @@ fn binary_cut(
 ) -> Result<(Pair, Option<(String, String)>)> {
     let inputs = d.mask(&data.units);
     let required = d.mask(targets);
+    let (cost, rows, mut h, mut c) =
+        cut_masks(d, inputs, d.mask(basis), required, obj, exact, nodes)?;
+    if !exact {
+        return Ok((cost, None));
+    }
+    h = d.minimum(rows, required, h, nodes).context("lost core")?;
+    c = d.minimum(inputs, rows, c, nodes).context("lost basis")?;
+    let cost = (h.count_ones() as usize, c.count_ones() as usize);
+    let frame: Vec<_> = bits(rows).map(|i| d.forms[i]).collect();
+    Ok((
+        cost,
+        Some((
+            d.emit(&frame, targets, h, leg == 2),
+            d.emit(&data.units, &frame, c, leg == 2),
+        )),
+    ))
+}
+
+fn cut_masks(
+    d: &Dictionary,
+    inputs: Mask,
+    basis: Mask,
+    required: Mask,
+    obj: Objective,
+    exact: bool,
+    nodes: &mut usize,
+) -> Result<(Pair, Mask, Mask, Mask)> {
     let all = (1u128 << d.forms.len()) - 1;
     let mut best = None;
-    for start in [inputs, d.mask(basis)] {
+    for start in [inputs, basis] {
         if start.count_ones() != inputs.count_ones() {
             continue;
         }
@@ -1089,19 +1116,46 @@ fn binary_cut(
             c |= new & !inputs;
         }
     }
-    let (cost, rows, mut h, mut c) = best.context("missing square cut")?;
-    if !exact {
-        return Ok((cost, None));
+    best.context("missing square cut")
+}
+
+/// Exchange rows in a transported binary dictionary and flatten the two
+/// stages into a single XOR program for subsequent window optimization.
+/// Values are expressed in the original 16-dimensional coordinates.
+pub fn exchange_binary_frame(
+    inputs: &[u16; 16],
+    basis: &[u16; 16],
+    targets: &[u16],
+    signals: &[u16],
+) -> Result<Vec<(usize, usize)>> {
+    let mut values = signals.to_vec();
+    values.extend(inputs);
+    values.extend(basis);
+    values.extend(targets);
+    values.sort_unstable();
+    values.dedup();
+    ensure!(values[0] != 0, "zero signal");
+    let forms = values
+        .iter()
+        .map(|&x| std::array::from_fn(|i| i32::from(x >> i & 1)))
+        .collect();
+    let d = Dictionary::new(forms, RingKind::F2, 0)?;
+    let id = |x: &u16| values.binary_search(x).unwrap();
+    let mask = |xs: &[u16]| xs.iter().fold(0u128, |m, x| m | (1 << id(x)));
+    let u = mask(inputs);
+    let t = mask(targets);
+    let (_, _, h, c) = cut_masks(&d, u, mask(basis), t, Objective::Total, false, &mut 0)?;
+    let allowed = d
+        .shrink(u, t, h | c)
+        .context("unreachable combined program")?;
+    let mut wires = [0; 128];
+    for (i, x) in inputs.iter().enumerate() {
+        wires[id(x)] = i;
     }
-    h = d.minimum(rows, required, h, nodes).context("lost core")?;
-    c = d.minimum(inputs, rows, c, nodes).context("lost basis")?;
-    let cost = (h.count_ones() as usize, c.count_ones() as usize);
-    let frame: Vec<_> = bits(rows).map(|i| d.forms[i]).collect();
-    Ok((
-        cost,
-        Some((
-            d.emit(&frame, targets, h, leg == 2),
-            d.emit(&data.units, &frame, c, leg == 2),
-        )),
-    ))
+    let mut gates = Vec::new();
+    d.close(u, allowed, |i, j, k| {
+        wires[k] = gates.len() + 16;
+        gates.push((wires[i], wires[j.unwrap()]));
+    });
+    Ok(gates)
 }

@@ -513,6 +513,7 @@ fn certify(leg: usize, targets: &[u64], signals: &[u64]) {
 }
 
 #[test]
+#[ignore = "explicit replay of the Round 4 C5 certificate"]
 fn repeated_pair_dictionary_plus_three_arbitrary_helpers() {
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../results/4x4x4_47_f2_153_174");
     let b = verify_bundle(&path, F2, Some((4, 4, 4))).unwrap();
@@ -760,6 +761,7 @@ fn distance_two_optimality() {
 mod escape;
 
 #[test]
+#[ignore = "explicit replay of the Round 5 split certificates"]
 fn rank_48_flip_components() {
     use escape::*;
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../results");
@@ -780,4 +782,49 @@ fn rank_48_flip_components() {
     let km = read(&Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/km47.scheme.txt"));
     verify(&km);
     assert_eq!(triangles(&km), [23, 22, 5]);
+}
+
+#[test]
+fn catalog_classes_and_sandwich() {
+    use escape::*;
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../results");
+    let group = group();
+    let seeds = [
+        "4x4x4_47_f2_157_166",
+        "4x4x4_47_f2_158_166",
+        "round6/C4",
+        "4x4x4_47_f2_163_168",
+        "round6/KM47",
+        "round6/AT47",
+    ]
+    .map(|p| read(&root.join(p)));
+    for (i, s) in seeds.iter().enumerate() {
+        verify(s);
+        for (j, t) in seeds[..i].iter().enumerate() {
+            let expected = ((j, i) == (0, 1)).then_some((false, 0, [0xce3b, 0x8b7d, 0x97ab]));
+            assert_eq!(equivalent(t, s, &group), expected);
+        }
+    }
+    let km = read(&Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/km47.scheme.txt"));
+    assert!(equivalent(&seeds[4], &km, &group).is_some());
+}
+
+#[test]
+fn catalog_square_costs() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../results/round6");
+    for (name, core, total) in [
+        ("AT47", 159, 168),
+        ("KM47", 161, 169),
+        ("C4", 163, 171),
+        ("AT47-core", 157, 182),
+        ("KM47-core", 158, 172),
+        ("C4-core", 161, 181),
+    ] {
+        let b = verify_bundle(&root.join(name), F2, Some((4, 4, 4))).unwrap();
+        assert_eq!(
+            (b.rank, b.d, b.brent_ok, b.core_ops(), b.one_shot()),
+            (47, [16; 3], 4096, core, total)
+        );
+        assert_eq!(b.core_stats.unary_neg + b.cob_stats.unary_neg, 0);
+    }
 }

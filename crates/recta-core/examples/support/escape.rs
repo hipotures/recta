@@ -12,7 +12,7 @@ pub(super) fn read(path: &Path) -> Scheme {
     if path.is_dir() {
         let b = verify_bundle(path, F2, Some((4, 4, 4))).unwrap();
         let legs: [Vec<_>; 3] = std::array::from_fn(|i| gl::leg(&b, i).0);
-        return (0..47)
+        return (0..b.rank)
             .map(|i| std::array::from_fn(|l| legs[l][i]))
             .collect();
     }

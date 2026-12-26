@@ -47,11 +47,33 @@ struct Search {
     original: usize,
     k: usize,
     labels: Vec<u64>,
-    profiles: Vec<Profile>,
+    profiles: Profiles,
     anchored: Vec<u16>,
     rich: Vec<u16>,
     budget: usize,
     exact: bool,
+}
+
+// Only pair sums need a profile. Slot zero is the default for unseen
+// values. Zero itself cannot occur as a pair sum of distinct signals.
+struct Profiles {
+    slots: Vec<u16>,
+    entries: Vec<Profile>,
+}
+impl std::ops::Index<usize> for Profiles {
+    type Output = Profile;
+    fn index(&self, x: usize) -> &Profile {
+        &self.entries[self.slots[x] as usize]
+    }
+}
+impl std::ops::IndexMut<usize> for Profiles {
+    fn index_mut(&mut self, x: usize) -> &mut Profile {
+        if self.slots[x] == 0 {
+            self.slots[x] = self.entries.len().try_into().unwrap();
+            self.entries.push(Profile::default());
+        }
+        &mut self.entries[self.slots[x] as usize]
+    }
 }
 
 // After eliminating one anchor per anchored helper, the only other rows
@@ -142,6 +164,13 @@ impl Search {
             let label = a.anchor.unwrap();
             a.blocked = true;
             if h == 1 {
+                if self.exact && need == 0 {
+                    if self.budget == 0 {
+                        result = Outcome::Limit;
+                        break;
+                    }
+                    self.budget -= 1;
+                }
                 self.d.push(x);
                 if !self.exact || self.closes() {
                     result = Outcome::Survives(self.d[self.original..].to_vec());
@@ -199,16 +228,16 @@ pub fn project(pool: &[u16], targets: &[u16], h: usize, budget: usize, exact: bo
         return Outcome::Limit;
     }
     let size = 1usize << (16 - d.iter().copied().max().unwrap_or(0).leading_zeros());
-    let mut pos = vec![usize::MAX; size];
+    let mut pos = vec![u16::MAX; size];
     let mut labels = vec![0; pool];
     labels.extend((0..d.len() - pool).map(|i| 1u64 << i));
     for (i, &x) in d.iter().enumerate() {
-        pos[x as usize] = i;
+        pos[x as usize] = i as u16;
     }
     let mut base = [0u64; 63];
     for (i, &x) in d.iter().enumerate() {
         for (j, &y) in d[..i].iter().enumerate() {
-            let z = pos[(x ^ y) as usize];
+            let z = pos[(x ^ y) as usize] as usize;
             if z >= j {
                 continue;
             }
@@ -247,7 +276,10 @@ pub fn project(pool: &[u16], targets: &[u16], h: usize, budget: usize, exact: bo
         k,
         d,
         labels,
-        profiles: (0..size).map(|_| Profile::default()).collect(),
+        profiles: Profiles {
+            slots: vec![0; size],
+            entries: vec![Profile::default()],
+        },
         anchored: vec![],
         rich: vec![],
         budget,

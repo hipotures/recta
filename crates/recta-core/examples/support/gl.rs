@@ -33,9 +33,17 @@ pub fn frames() -> Vec<(Frame, Frame, usize)> {
     queue
 }
 pub fn leg(b: &recta_core::bundle::BundleVerifyReport, i: usize) -> (Vec<u16>, Vec<u16>) {
-    assert_eq!((b.brent_ok, b.rank), (4096, 47));
+    let (t, s, _) = stages(b, i);
+    (t, s)
+}
+pub fn stages(
+    b: &recta_core::bundle::BundleVerifyReport,
+    i: usize,
+) -> (Vec<u16>, Vec<u16>, Vec<u16>) {
+    assert_eq!(b.brent_ok, 4096);
     let mut xs = (0..16).map(|j| 1u16 << j).collect::<Vec<_>>();
     let mut signals = vec![];
+    let mut boundary = vec![];
     for k in [i + 3, i] {
         let l = &b.legs[k];
         let c = Circuit::from_slp_text(
@@ -51,15 +59,17 @@ pub fn leg(b: &recta_core::bundle::BundleVerifyReport, i: usize) -> (Vec<u16>, V
         }
         if i == k {
             signals = xs.clone();
+        } else {
+            boundary = xs.clone();
         }
         xs = c.outputs.iter().map(|x| xs[x.unwrap()]).collect();
     }
     if i == 2 && b.c_order == recta_core::format::COrder::RowMajor {
-        for x in xs.iter_mut().chain(&mut signals) {
+        for x in xs.iter_mut().chain(&mut signals).chain(&mut boundary) {
             *x = (0..16).fold(0, |v, k| v | ((*x >> k & 1) << (4 * (k % 4) + k / 4)));
         }
     }
-    (xs, signals)
+    (xs, signals, boundary)
 }
 fn outer(a: u16, b: u16) -> u16 {
     (0..4).fold(0, |v, i| v | ((a >> i & 1) * b << (4 * i)))

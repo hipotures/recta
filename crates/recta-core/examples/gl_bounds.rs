@@ -1,4 +1,5 @@
 //! Cache whole-leg lower bounds across coupled transvection paths.
+//! Run gl_bounds --catalog DEPTH NODES INPUT... for bounded catalog synthesis.
 //! Run gl_bounds INPUT DEPTH on either verified rank-47 total-166 seed.
 //! Use gl_bounds --round5 DEPTH INPUT... for the sorted frontier replay.
 //! Open triples are inconclusive. The output transposition adds 31 XORs.
@@ -104,6 +105,9 @@ fn bound(
     }
 }
 fn excludes(p: [u16; 16], t: &[u16], q: usize) -> bool {
+    matches!(reduce(p, t, q), PreReduceResult::FastUnsat { .. })
+}
+fn reduce(p: [u16; 16], t: &[u16], q: usize) -> PreReduceResult {
     let t: Vec<_> = t.iter().copied().map(u64::from).collect();
     let w = Window {
         kept_mask: vec![],
@@ -111,15 +115,13 @@ fn excludes(p: [u16; 16], t: &[u16], q: usize) -> bool {
         q_rem: q,
         t_rem: t.iter().filter(|&&x| !p.contains(&(x as u16))).count(),
     };
-    matches!(
-        pre_reduce_window_f2(&w, &[], &p.map(u64::from), 16, &t),
-        PreReduceResult::FastUnsat { .. }
-    )
+    pre_reduce_window_f2(&w, &[], &p.map(u64::from), 16, &t)
 }
 #[path = "support/project.rs"]
 mod project;
 
 struct Seed {
+    signals: Vec<(Vec<u16>, Vec<u16>)>,
     targets: Vec<Vec<u16>>,
     data: Vec<Bound>,
     upper: Vec<usize>,
@@ -236,6 +238,7 @@ fn round4(path: &str, depth: usize) -> Seed {
         println!("h<={limit} tried={count} unsat={unsat}");
     }
     Seed {
+        signals: vec![],
         data,
         upper,
         open,
@@ -247,7 +250,7 @@ fn ids([i, j, k]: [usize; 3], n: usize) -> [usize; 3] {
     [i * n + j, (n + j) * n + k, (2 * n + k) * n + i]
 }
 
-fn sweep(seeds: &mut [Seed], depth: usize) {
+fn sweep(seeds: &mut [Seed], depth: usize, cap: Option<usize>) {
     use project::{Outcome, project};
     let fs: Vec<_> = frames().into_iter().take_while(|x| x.2 <= depth).collect();
     let n = fs.len();
@@ -279,14 +282,19 @@ fn sweep(seeds: &mut [Seed], depth: usize) {
     }
     // Never use a rank survivor as an upper bound. Only exact closure
     // establishes feasibility. Charge each frame to the first decisive pass.
-    for (h, exact, limit) in [
+    let mut passes = vec![
         (4, false, 100_000),
         (5, false, 200_000),
         (4, true, 100_000),
         (5, true, 200_000),
         (6, false, 2_500_000),
         (6, true, 2_500_000),
-    ] {
+    ];
+    if let Some(cap) = cap {
+        passes = (1..=6).map(|h| (h, false, cap)).collect();
+        passes.extend((3..=6).map(|h| (h, true, cap)));
+    }
+    for (h, exact, limit) in passes {
         let mut tried = std::collections::BTreeSet::new();
         let mut stats = vec![[0usize; 6]; seeds.len()];
         todo.retain(|&(_, _, index, f)| {
@@ -314,7 +322,19 @@ fn sweep(seeds: &mut [Seed], depth: usize) {
                 let l = id / n / n;
                 let p = units(fs[id / n % n].0, fs[id % n].1);
                 stat[2] += 1;
-                match project(&p, &s.targets[l], q - b.base, limit, exact) {
+                let outcome = if cap.is_some() && q - b.base <= 2 {
+                    match reduce(p, &s.targets[l], q) {
+                        PreReduceResult::FastUnsat { .. } => Outcome::Excluded,
+                        PreReduceResult::FastSat { full_gates, .. } => {
+                            s.upper[id] = full_gates.len();
+                            continue;
+                        }
+                        _ => Outcome::Limit,
+                    }
+                } else {
+                    project(&p, &s.targets[l], q - b.base, limit, exact)
+                };
+                match outcome {
                     Outcome::Excluded => {
                         stat[3] += 1;
                         sum += q + 1 - b.cost;
@@ -345,17 +365,66 @@ fn sweep(seeds: &mut [Seed], depth: usize) {
         if todo.is_empty() {
             break;
         }
+        if cap.is_some() && h == 6 && !exact {
+            let parent = parents(&fs);
+            let mut tried = std::collections::BTreeSet::new();
+            let mut saved = 0;
+            for &(_, _, index, f) in &todo {
+                let s = &mut seeds[index];
+                for (l, id) in ids(f, n).into_iter().enumerate() {
+                    if tried.insert((index, id)) {
+                        let (cost, improved) = synthesize(s, l, id / n % n, id % n, &fs, &parent);
+                        assert!(cost >= s.data[id].cost);
+                        s.upper[id] = s.upper[id].min(cost);
+                        saved += usize::from(improved);
+                    }
+                }
+            }
+            println!(
+                "synthesis frames={} exchange_legs={} lns_savings={saved}",
+                todo.len(),
+                tried.len()
+            );
+        }
     }
-    for (i, s) in seeds.iter().enumerate() {
-        for &f in &s.open {
-            if f.iter().map(|&x| fs[x].2).sum::<usize>() == 2 {
-                let by = ids(f, n).map(|id| s.data[id].cost);
-                println!(
-                    "seed={i} distance-two {f:?} bounds={by:?} total={}",
-                    by.iter().sum::<usize>() + 31
-                );
+    if cap.is_none() {
+        for (i, s) in seeds.iter().enumerate() {
+            for &f in &s.open {
+                if f.iter().map(|&x| fs[x].2).sum::<usize>() == 2 {
+                    let by = ids(f, n).map(|id| s.data[id].cost);
+                    println!(
+                        "seed={i} distance-two {f:?} bounds={by:?} total={}",
+                        by.iter().sum::<usize>() + 31
+                    );
+                }
             }
         }
+    }
+    if cap.is_some() {
+        for (index, s) in seeds.iter().enumerate() {
+            let mut by = vec![0; depth + 1];
+            let mut best = None;
+            let mut bounds = std::collections::BTreeMap::new();
+            for &(_, _, i, f) in &todo {
+                if i != index {
+                    continue;
+                }
+                let legs = ids(f, n);
+                let lb = 31 + legs.iter().map(|&id| s.data[id].cost).sum::<usize>();
+                let ub = 31 + legs.iter().map(|&id| s.upper[id]).sum::<usize>();
+                assert!(lb <= ub);
+                if lb >= 166 {
+                    continue;
+                }
+                *bounds.entry(lb).or_insert(0) += 1;
+                by[f.iter().map(|&j| fs[j].2).sum::<usize>()] += 1;
+                if best.is_none_or(|x| (ub, f) < x) {
+                    best = Some((ub, f));
+                }
+            }
+            println!("seed={index} remaining={by:?} lower={bounds:?} best_attempt={best:?}");
+        }
+        return;
     }
     for (q, _, index, f) in todo {
         let s = &seeds[index];
@@ -366,13 +435,179 @@ fn sweep(seeds: &mut [Seed], depth: usize) {
 
 fn main() {
     let args: Vec<_> = std::env::args().skip(1).collect();
-    if args.first().is_some_and(|x| x == "--round5") {
+    if args.first().is_some_and(|x| x == "--catalog") {
+        let depth = args[1].parse().unwrap();
+        let cap = args[2].parse().unwrap();
+        let mut seeds: Vec<_> = args[3..].iter().map(|p| catalog(p, depth)).collect();
+        sweep(&mut seeds, depth, Some(cap));
+    } else if args.first().is_some_and(|x| x == "--round5") {
         assert!(args.len() >= 3, "expected --round5 DEPTH INPUT...");
         let depth = args[1].parse().unwrap();
         let mut seeds: Vec<_> = args[2..].iter().map(|p| round4(p, depth)).collect();
-        sweep(&mut seeds, depth);
+        sweep(&mut seeds, depth, None);
     } else {
         assert_eq!(args.len(), 2, "expected INPUT DEPTH");
         round4(&args[0], args[1].parse().unwrap());
     }
+}
+
+// Construct each required leg once. At depth five visit only the selected
+// interval of the outer shell in lexicographic frame order.
+fn catalog(path: &str, depth: usize) -> Seed {
+    let b = verify_bundle(Path::new(path), F2, Some((4, 4, 4))).unwrap();
+    assert_eq!(
+        (b.rank, b.d, b.core_stats.unary_neg + b.cob_stats.unary_neg),
+        (47, [16; 3], 0)
+    );
+    assert!(depth <= 5);
+    let fs: Vec<_> = frames().into_iter().take_while(|x| x.2 <= depth).collect();
+    let n = fs.len();
+    let targets: Vec<_> = (0..3).map(|i| leg(&b, i).0).collect();
+    let mut data = vec![Bound::default(); 3 * n * n];
+    let mut index = vec![u64::MAX; 65536];
+    let mut gains = vec![0; 65536];
+    let mut touched = vec![];
+    let mut by = vec![0; depth + 1];
+    let mut cached = 0;
+    let mut open = vec![];
+    for (i, &(_, _, d)) in fs.iter().enumerate() {
+        for (j, &(_, _, e)) in fs.iter().enumerate() {
+            if d + e > depth {
+                break;
+            }
+            for (k, &(_, _, f)) in fs.iter().enumerate() {
+                let dist = d + e + f;
+                if dist > depth {
+                    break;
+                }
+                by[dist] += 1;
+                let mut sum = 31;
+                for (l, id) in ids([i, j, k], n).into_iter().enumerate() {
+                    if data[id].base == 0 {
+                        let p = units(fs[id / n % n].0, fs[id % n].1);
+                        data[id] = bound(&targets[l], &p, &mut index, &mut touched, &mut gains);
+                        cached += 1;
+                    }
+                    sum += data[id].cost;
+                }
+                if sum < 166 {
+                    open.push([i, j, k]);
+                }
+            }
+        }
+    }
+    let upper = vec![usize::MAX; data.len()];
+    let hits = 3 * by.iter().sum::<usize>() - cached;
+    println!(
+        "{path} core={:?} basis={:?} total={} Brent=4096/4096 negations=0 frames={by:?} cached={cached} hits={hits} open={}",
+        b.core_split,
+        b.cob_split,
+        b.one_shot(),
+        open.len()
+    );
+    let signals = (0..3)
+        .map(|l| {
+            let (_, core, boundary) = gl::stages(&b, l);
+            (core, boundary)
+        })
+        .collect();
+    Seed {
+        data,
+        upper,
+        targets,
+        open,
+        signals,
+    }
+}
+
+// A shortest path to each input frame supplies the intermediate unit
+// forms needed to replay the original DAG in the new coordinates.
+fn parents(fs: &[(gl::Frame, gl::Frame, usize)]) -> Vec<usize> {
+    let ids: std::collections::BTreeMap<_, _> =
+        fs.iter().enumerate().map(|(i, f)| (f.0, i)).collect();
+    fs.iter()
+        .map(|&(a, _, d)| {
+            if d == 0 {
+                return 0;
+            }
+            for i in 0..4 {
+                for j in 0..4 {
+                    if i == j {
+                        continue;
+                    }
+                    let mut x = a;
+                    x[i] ^= x[j];
+                    x.sort_unstable();
+                    if let Some(&k) = ids.get(&x)
+                        && fs[k].2 + 1 == d
+                    {
+                        return k;
+                    }
+                }
+            }
+            unreachable!()
+        })
+        .collect()
+}
+
+// Request a one-gate improvement after freezing a prefix. Removing the
+// last two helpers gives the exact one-helper SAT-LNS pre-solver a
+// bounded window even on legs where the whole problem needs >6 helpers.
+fn synthesize(
+    s: &Seed,
+    l: usize,
+    mut i: usize,
+    mut j: usize,
+    fs: &[(gl::Frame, gl::Frame, usize)],
+    parent: &[usize],
+) -> (usize, bool) {
+    let (core, boundary) = &s.signals[l];
+    let u = units(fs[i].0, fs[j].1);
+    let mut allowed = core.clone();
+    allowed.extend(boundary);
+    while i + j > 0 {
+        if i != 0 {
+            i = parent[i];
+        } else {
+            j = parent[j];
+        }
+        allowed.extend(units(fs[i].0, fs[j].1));
+    }
+    let gates = recta_core::basis_exchange::exchange_binary_frame(
+        &u,
+        core[..16].try_into().unwrap(),
+        &s.targets[l],
+        &allowed,
+    )
+    .unwrap();
+    let mut vals = u.map(u64::from).to_vec();
+    for &(a, b) in &gates {
+        vals.push(vals[a] ^ vals[b]);
+    }
+    let t: Vec<_> = s.targets[l].iter().copied().map(u64::from).collect();
+    assert!(t.iter().all(|x| vals.contains(x)));
+    let Some(k) = (0..gates.len())
+        .rev()
+        .filter(|&j| !t.contains(&vals[j + 16]))
+        .nth(1)
+    else {
+        return (gates.len(), false);
+    };
+    let w = Window {
+        kept_mask: vec![],
+        kept_old_ids: (0..k).collect(),
+        q_rem: gates.len() - 1 - k,
+        t_rem: t.iter().filter(|x| !vals[..k + 16].contains(x)).count(),
+    };
+    if let PreReduceResult::FastSat { full_gates, .. } =
+        pre_reduce_window_f2(&w, &gates, &vals, 16, &t)
+    {
+        vals.truncate(16);
+        for &(a, b) in &full_gates {
+            vals.push(vals[a] ^ vals[b]);
+        }
+        assert!(t.iter().all(|x| vals.contains(x)));
+        return (full_gates.len(), true);
+    }
+    (gates.len(), false)
 }
