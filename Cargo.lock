@@ -116,6 +116,7 @@ dependencies = [
  "anyhow",
  "libc",
  "nodus",
+ "serde_json",
 ]
 
 [[package]]
