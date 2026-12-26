@@ -188,6 +188,9 @@ impl Search {
             return Outcome::Limit;
         }
         self.budget -= 1;
+        if self.refine && self.budget % 65536 == 0 && std::path::Path::new(".a2/stop").exists() {
+            return Outcome::Limit;
+        }
         // An independent family of two-helper edges is triangle-free.
         // For h <= 6, even including three-helper rows, the bound is
         // capacity(h). See the exhaustive combinatorial test below.
