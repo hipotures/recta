@@ -1622,6 +1622,31 @@ mod frontier;
 mod projection;
 use frontier::Frontier;
 pub use frontier::FrontierStats;
+/// Try to exclude four helpers by projecting every possible three-helper
+/// suffix. A false result is inconclusive. The pool may be dependent.
+pub fn reject_four_by_rank(pool: &[u16], targets: &[u16]) -> bool {
+    if pool.contains(&0) || targets.contains(&0) {
+        return false;
+    }
+    let mut p: Vec<_> = pool.iter().copied().map(u64::from).collect();
+    let mut t: Vec<_> = targets.iter().copied().map(u64::from)
+        .filter(|x| !p.contains(x)).collect();
+    t.sort_unstable();
+    t.dedup();
+    let mut q = t.len() + 4;
+    peel_p2_targets(&mut p, &mut t, &mut q, &mut vec![]);
+    if t.is_empty() || t.len() > 63 {
+        return false;
+    }
+    let p: Vec<_> = p.into_iter().map(|x| x as u16).collect();
+    let t: Vec<_> = t.into_iter().map(|x| x as u16).collect();
+    let mut projection = projection::Projection::default();
+    let (_, _, first) = build_p2_bitsets_u16(&p);
+    first.into_iter().all(|h| {
+        let (next, rest, _) = peel_after_u16(&p, &t, &[h]);
+        projection.rejects(&next, &rest)
+    })
+}
 
 /// At a peeling fixed point the first useful gate produces a new helper.
 /// Its value completely determines the suffix problem, regardless of which
@@ -1884,6 +1909,10 @@ fn pre_reduce_with_cap(
     {
         let pool_u16: Vec<u16> = cur_pool.iter().map(|&v| v as u16).collect();
         let targets_u16: Vec<u16> = cur_targets.iter().map(|&v| v as u16).collect();
+        if frontier.projection.rejects(&pool_u16, &targets_u16) {
+            frontier.stats.rank_rejects += 1;
+            return PreReduceResult::FastUnsat { peeled_gates: base_peeled };
+        }
         if let Some((syn_gates, syn_peeled)) = solve_three_helper_u16(&pool_u16, &targets_u16) {
             let mut full_gates = kept_remapped(&old_to_pool);
             full_gates.extend(peeled);

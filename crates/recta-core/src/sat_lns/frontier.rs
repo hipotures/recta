@@ -43,7 +43,7 @@ type Gates = Vec<(usize, usize)>;
 #[derive(Default)]
 pub(super) struct Frontier {
     pub stats: FrontierStats,
-    projection: super::projection::Projection,
+    pub(super) projection: super::projection::Projection,
     four: HashMap<(Vec<u16>, Vec<u16>), Option<Gates>>,
     cache: HashMap<(Vec<u16>, Vec<u16>), Option<Gates>>,
 }
