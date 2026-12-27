@@ -235,6 +235,8 @@ pub(crate) fn planes(args: Vec<String>) {
 pub(crate) fn mix(args: Vec<String>) {
     execute(args, true)
 }
+#[path = "tangent.rs"]
+pub(crate) mod tangent;
 fn execute(args: Vec<String>, mixing: bool) {
     let mut args = args;
     let mut states = Vec::new();
