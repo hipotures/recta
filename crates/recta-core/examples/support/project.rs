@@ -51,6 +51,8 @@ impl Profile {
 }
 #[path = "cycles.rs"]
 mod cycles;
+#[path = "stars.rs"]
+mod stars;
 struct Search {
     d: Vec<u16>,
     pool: usize,
@@ -69,6 +71,7 @@ struct Search {
 
 #[derive(Default, Debug)]
 pub struct Branch {
+    terminal: bool,
     parent: Option<usize>,
     pub index: usize,
     pub roots: Vec<u16>,
@@ -304,6 +307,10 @@ impl Search {
                 return Outcome::Excluded;
             }
             if self.d.len() - self.original >= 6 {
+                if h == 6 && self.report.as_ref().is_some_and(|r| r.terminal) && self.stars(s, need)
+                {
+                    return Outcome::Excluded;
+                }
                 if self.refine && self.partition(s, h, need) {
                     return Outcome::Excluded;
                 }
@@ -459,10 +466,12 @@ pub fn branch(
     budget: usize,
     parent: Option<usize>,
     index: usize,
+    terminal: bool,
 ) -> (Branch, Outcome) {
     assert!((7..=63).contains(&h) && budget > 0);
     let mut search = build(pool, targets, budget, false, true, true).expect("unsupported map");
     search.report = Some(Branch {
+        terminal,
         parent,
         index,
         ..Branch::default()
@@ -749,6 +758,7 @@ mod structural_tests {
             let base = build(&pool, &t, 1000, false, true, true).unwrap();
             assert_eq!(span.rank, t.len());
             assert!(!base.pivot_bound(s, 6, span.rank, &candidates));
+            assert!(!base.stars(s, span.rank));
         }
     }
 
@@ -857,19 +867,19 @@ mod structural_tests {
 
 #[cfg(test)]
 pub fn check_branches(p: &[u16], t: &[u16], h: usize, budget: usize) {
-    let (a, r) = branch(p, t, h, budget, None, 0);
+    let (a, r) = branch(p, t, h, budget, None, 0, true);
     if a.roots.is_empty() {
         assert_ne!(r, Outcome::Excluded);
         return;
     }
     assert!((0..a.roots.len()).any(|i| {
-        if branch(p, t, h, budget, None, i).1 == Outcome::Excluded {
+        if branch(p, t, h, budget, None, i, true).1 == Outcome::Excluded {
             return false;
         }
-        let (children, out) = branch(p, t, h, budget, Some(i), 0);
+        let (children, out) = branch(p, t, h, budget, Some(i), 0, true);
         out != Outcome::Excluded
             || (1..children.roots.len())
-                .any(|j| branch(p, t, h, budget, Some(i), j).1 != Outcome::Excluded)
+                .any(|j| branch(p, t, h, budget, Some(i), j, true).1 != Outcome::Excluded)
     }));
 }
 

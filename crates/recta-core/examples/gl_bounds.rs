@@ -1,4 +1,5 @@
 //! --branches INPUT H NODES FIRST COUNT [PARENT] splits by first or second helper.
+//! --terminal takes the same arguments and enables the six-slot star bound.
 //! --identity INPUT [H NODES] checks the three flattened circuits and optionally
 //! tests H helpers for the output transpose with a bounded rank relaxation.
 //! --residual INPUT EXACT_NODES RANK_NODES [GROUP] quotients the local survivors.
@@ -461,7 +462,11 @@ fn passes(seeds: &mut [Seed], depth: usize, cap: Option<usize>, projection_only:
 mod residual;
 fn main() {
     let args: Vec<_> = std::env::args().skip(1).collect();
-    if args.first().is_some_and(|x| x == "--branches") {
+    if args
+        .first()
+        .is_some_and(|x| x == "--branches" || x == "--terminal")
+    {
+        let terminal = args[0] == "--terminal";
         assert!((6..=7).contains(&args.len()));
         let parent = args.get(6).map(|p| p.parse().unwrap());
         let b = verify_bundle(Path::new(&args[1]), F2, Some((4, 4, 4))).unwrap();
@@ -470,7 +475,7 @@ fn main() {
         let pool = std::array::from_fn::<_, 16, _>(|i| 1u16 << i);
         let [h, budget, first, count] =
             std::array::from_fn(|i| args[i + 2].parse::<usize>().unwrap());
-        let (root, _) = project::branch(&pool, &t, h, 2, parent, usize::MAX);
+        let (root, _) = project::branch(&pool, &t, h, 2, parent, usize::MAX, terminal);
         assert!(!root.roots.is_empty());
         println!(
             "{}",
@@ -480,7 +485,7 @@ fn main() {
             if Path::new(".a2/stop").exists() {
                 std::process::exit(75)
             }
-            let (r, out) = project::branch(&pool, &t, h, budget, parent, i);
+            let (r, out) = project::branch(&pool, &t, h, budget, parent, i, terminal);
             assert_eq!(root.roots, r.roots);
             println!(
                 "{}",
