@@ -54,3 +54,16 @@ done
 ```
 
 The walker now hands out trials dynamically within windows of 64 trials per worker and publishes results in trial order. The running campaign used the earlier fixed assignment. For a single four-worker replay of the plane-replacement pilot the elapsed time fell from 0.941 s to 0.738 s with matching output. This short measurement under shared load does not predict sixteen-worker throughput.
+
+## Paired 16-worker benchmark
+
+Run `1399952e-4a4a-4f85-9612-97c7089732bb` compared the actual Round 10 and Round 11 walker binaries at `eded211` and `7fce29d`. The [eight paired measurements](benchmark.tsv) alternate execution order. Each invocation used 16 workers, the Round 9 trace and `--mix MODE results/round9/trace.jsonl 1010 START 1000 100000 512`. The table records MODE and START. Both programs produced byte-identical stdout in every pair. These trials count only towards validation.
+
+| Assignment | Elapsed seconds | CPU seconds | Mean occupied logical CPUs | Share of 16 | Walks/s |
+|---|---:|---:|---:|---:|---:|
+| Fixed | 5.383 | 44.02 | 8.18 | 51.1% | 1,486 |
+| Dynamic | 3.836 | 59.23 | 15.44 | 96.5% | 2,086 |
+
+The parent measured elapsed time around each complete child invocation and took differences of the waited-for child user and system ticks in Linux `/proc/self/stat`. Divide ticks by 100 for CPU seconds on this host. Mean occupancy is aggregate CPU seconds divided by aggregate elapsed seconds. Dynamic assignment finished sooner in all eight pairs. It reduced elapsed time by 28.7% and increased throughput by 40.3%, using 34.6% more CPU time for the same work. These are short trace batches and do not measure an entire campaign.
+
+The locked offline release check at `7fce29d` passed 136 tests with zero failures, zero ignored and zero warnings. One test, `rank_48_flip_components`, was filtered to avoid the prohibited single-split experiment. Cargo.lock matched the baseline.

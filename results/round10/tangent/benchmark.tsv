@@ -1,0 +1,17 @@
+pair	mode	start	version	wall_seconds	child_cpu_ticks	ticks_per_second
+0	novel	1024	static	0.671858257	600	100
+0	novel	1024	dynamic	0.42861643	658	100
+1	novel	2024	dynamic	0.62692152	978	100
+1	novel	2024	static	0.669204396	599	100
+2	rewire	3024	static	0.652023944	509	100
+2	rewire	3024	dynamic	0.518198773	798	100
+3	rewire	4024	dynamic	0.404212404	620	100
+3	rewire	4024	static	0.678570144	499	100
+4	novel	5024	static	0.698431466	590	100
+4	novel	5024	dynamic	0.476808206	741	100
+5	novel	6024	dynamic	0.476242197	731	100
+5	novel	6024	static	0.713625483	591	100
+6	rewire	7024	static	0.657470266	510	100
+6	rewire	7024	dynamic	0.410056844	634	100
+7	rewire	8024	dynamic	0.494842764	763	100
+7	rewire	8024	static	0.641537071	504	100
