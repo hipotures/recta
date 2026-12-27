@@ -1,6 +1,8 @@
 //! Tangent space of the binary Brent system, and finite one-leg changes.
 use super::super::super::escape::mul;
 use super::*;
+#[path = "quadratic.rs"]
+pub(crate) mod quadratic;
 
 // A row in the space of changes carries three 16-bit masks per term.
 type Change = [u64; 64];
@@ -122,9 +124,11 @@ fn familiar(v: &Scheme) -> (Span, usize) {
 
 // Intersect a linear space with the constraints that two legs per
 // term are fixed. All mixed and cubic parts of Brent then vanish.
-fn restrict(mut basis: Vec<Change>, slots: &[usize]) -> Vec<Change> {
-    for (i, &l) in slots.iter().enumerate() {
-        let mask = !pack(l, u16::MAX);
+fn restrict(basis: Vec<Change>, slots: &[usize]) -> Vec<Change> {
+    constrain(basis, slots.iter().map(|&l| !pack(l, u16::MAX)))
+}
+fn constrain(mut basis: Vec<Change>, masks: impl Iterator<Item = u64>) -> Vec<Change> {
+    for (i, mask) in masks.enumerate() {
         let mut rows = [None; 48];
         basis.retain_mut(|d| {
             while d[i] & mask != 0 {
