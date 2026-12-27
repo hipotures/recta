@@ -162,9 +162,9 @@ struct Counts {
     stalls: u64,
 }
 
-// Each worker owns its index. Bounded channels prevent a slow trial from
-// accumulating an unbounded backlog. Only a contiguous prefix is committed
-// on interruption, so the first missing trial is always the resume offset.
+// Claim trials on demand. A long trial can delay publication but does not
+// stall other workers. Bound the reorder buffer by processing one window
+// at a time. On interruption publish only the completed contiguous prefix.
 fn ordered<T: Send>(
     range: std::ops::Range<usize>,
     workers: usize,
@@ -183,27 +183,45 @@ fn ordered<T: Send>(
         }
         return;
     }
-    std::thread::scope(|scope| {
-        let mut lanes = Vec::with_capacity(workers);
-        let compute = &compute;
-        for lane in 0..workers {
-            let (tx, rx) = std::sync::mpsc::sync_channel(1);
-            lanes.push(rx);
-            let trials = range.clone().skip(lane).step_by(workers);
-            scope.spawn(move || {
-                let mut index = Index::new();
-                for trial in trials {
-                    if stopped() || tx.send(compute(trial, &mut index)).is_err() {
-                        break;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let mut next = range.start;
+    let mut indices: Vec<_> = (0..workers).map(|_| Index::new()).collect();
+    while next < range.end && !stopped() {
+        let start = next;
+        let len = (range.end - start).min(workers.saturating_mul(64));
+        let cursor = AtomicUsize::new(0);
+        std::thread::scope(|scope| {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let (compute, cursor) = (&compute, &cursor);
+            for index in indices.iter_mut().take(len) {
+                let tx = tx.clone();
+                scope.spawn(move || {
+                    loop {
+                        let offset = cursor.fetch_add(1, Ordering::Relaxed);
+                        if offset >= len || stopped() {
+                            break;
+                        }
+                        let trial = start + offset;
+                        if tx.send((trial, compute(trial, index))).is_err() {
+                            break;
+                        }
                     }
+                });
+            }
+            drop(tx);
+            let mut pending = BTreeMap::new();
+            for (trial, result) in rx {
+                pending.insert(trial, result);
+                while let Some(data) = pending.remove(&next) {
+                    record(next, data);
+                    next += 1;
                 }
-            });
+            }
+        });
+        if next != start + len {
+            break;
         }
-        for (trial, rx) in range.zip(lanes.iter().cycle()) {
-            let Ok(result) = rx.recv() else { break };
-            record(trial, result);
-        }
-    });
+    }
 }
 
 pub(crate) fn run(args: Vec<String>) {
@@ -437,6 +455,21 @@ mod tests {
         let reference = replay(1);
         assert_eq!(reference.len(), 19);
         assert_eq!(reference, replay(6));
+    }
+    #[test]
+    fn ordered_descent_multiple_windows() {
+        let mut log = vec![];
+        let range = usize::MAX - 391..usize::MAX;
+        ordered(
+            range.clone(),
+            3,
+            |i, _| i,
+            |i, j| {
+                assert_eq!(i, j);
+                log.push(i);
+            },
+        );
+        assert!(log.into_iter().eq(range));
     }
     #[test]
     fn descent_replay() {
