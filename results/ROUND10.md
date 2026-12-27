@@ -27,3 +27,45 @@ cp -r results target/release/examples/{gl_bounds,rank47_escape,round10} "$run/"
 ```
 
 The headless command in that directory is `./round10 --full`. Use `./round10 --proof` for the C5 stage alone. Submit through Agent Angel with the CPU profile and a session memo. Resume in the same directory with unchanged binaries and inputs. Completed files in `outputs/` are checkpoints. Use a separate directory for `--fixture`. The isolated Visualis layout check accepted one definition and four measurements. The fixture, telemetry-disabled run and resume agreed on all experiment outputs.
+
+## Result — all five distance-four balls closed
+
+The minimum total cost **over the union of the five catalog balls is 166 XORs**. Round 10 excluded all 242 residual cases. The C5 identity requires at least 13 helpers on the transpose, hence at least 34 + 13 = 47 gates. The [two input bounds](ROUND9.md) give 44 + 44 + 47 + 31 = 166. The other 459,574 indexed triples were closed by [Round 8](ROUND8.md). Across all 5 × 91,915 indexed triples, [C3](4x4x4_47_f2_157_166/) attains the lower bound. This result leaves the C5 identity itself in **166–168** and gives no bound on other classes, frames outside the balls or the minimum core cost. The separate C5 core record remains 153 at total 174. The 47 products are excluded from these XOR counts.
+
+The [case log](round10/c5.jsonl) is ordered by parent and child index. For parents 0 through 4 the indices and masks match the depth cutoffs in the [previous partition](round9/campaign.json). The ordered child lists matched the original logs. Parent 5 (mask 3) replaces the single earlier budget cutoff with its full child list. The resulting partition contains 156 unsplit roots and 1,281 second-helper cases. Round 9 closed 1,195 cases and Round 10 closed the other 242. The number of open C5 frames went from 1,136 after Round 6 to 19, then 1, then 0.
+
+| Parent | Cases excluded | Nodes | Largest case |
+|---|---:|---:|---:|
+| 0 | 6 | 10,575,390 | 2,221,291 |
+| 1 | 10 | 10,523,263 | 2,052,903 |
+| 2 | 10 | 8,649,242 | 1,976,181 |
+| 3 | 3 | 5,152,095 | 1,903,404 |
+| 4 | 2 | 3,083,677 | 1,757,122 |
+| 5 | 211 | 14,756,522 | 1,170,134 |
+| **Total** | **242** | **52,740,189** | **2,221,291** |
+
+Every case replayed byte for byte and had zero depth cutoffs. Node counts exclude replays. The case log records the results of a computational proof. Checking the exclusions requires replaying the search. In a fresh staged directory, run the proof-only mode and compare `outputs/c5.jsonl` with `results/round10/c5.jsonl`.
+
+## Discovery results
+
+Run `6e782197-cce6-43a8-96fd-6c80cc912f72` completed in 714 seconds with 6,396 CPU seconds across the entire job, averaging 8.96 occupied logical CPUs. This was the fixed-assignment runner at `eded211`. Visualis reported zero pending, rejected or stale files. The [campaign totals](round10/campaign.json) exclude the pilot, fixture, replays and [independent Jacobian experiment](round10/tangent/README.md).
+
+| Starts and strategy | Walks | Flips | Rank 47 | C3 | C4 | C5 | KM47 | AT47 |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| Trace, novelty 512 | 300,000 | 12,319,592,300 | 244,685 | 0 | 144,668 | 0 | 137 | 99,880 |
+| Trace, plane shifts 512 | 300,000 | 9,673,685,079 | 267,945 | 0 | 176,855 | 0 | 308 | 90,782 |
+| Trace, plane shifts 128 | 300,000 | 18,999,180,313 | 162,428 | 0 | 112,042 | 0 | 32 | 50,354 |
+| Planes, plane shifts 32 | 100,000 | 131,623,826 | 99,873 | 33,041 | 0 | 33,422 | 33,410 | 0 |
+| **Total** | **1,000,000** | **41,124,081,518** | **774,931** | **33,041** | **433,565** | **33,422** | **33,887** | **241,016** |
+
+All hits passed 4,096 Brent equations and matched catalog classes. There was no new class or witness. On matched starts, plane shifts at patience 512 increased returns from 81.56% to 89.32% and KM47 hits from 137 to 308. Patience 128 gave 54.14% returns. Every successful walk from the plane-derived starts returned to its source class. A high return rate alone does not establish diversity.
+
+The locked release check at `eded211` passed **133 tests**, zero failed, zero ignored, one filtered and zero warnings. The command was `cargo test --release --locked --offline -- --skip rank_48_flip_components`. The filtered test would repeat the prohibited single-split experiment. Cargo.lock matched the baseline.
+
+The [Rust reconciler](round10/summarize.rs) checks case coverage, individual logs, trial ranges, paired source counts, rank histograms and class counts for all 1,000 batches. Two passes reproduced the report byte for byte. To check a completed run, set `run` to its directory and `serde_rlib` to the release serde_json library. The recorded build used `target/release/deps/libserde_json-f409634d8697189f.rlib`.
+
+```bash
+rustc --edition 2024 -O -C panic=abort -L dependency=target/release/deps \
+  --extern serde_json="$serde_rlib" results/round10/summarize.rs -o "$run/summary"
+(cd "$run" && ./summary) | cmp - results/round10/campaign.json
+```
