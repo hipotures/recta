@@ -6,6 +6,8 @@ use std::time::Instant;
 
 #[derive(Default)]
 pub struct Stats {
+    pub planes: u64,
+    pub bridges: u64,
     pub walks: u64,
     pub flips: u64,
     pub hits: [u64; 6],
@@ -22,7 +24,7 @@ pub struct Stats {
     pub target: u64,
 }
 
-fn definition(id: &str) -> Result<Value> {
+fn definition(id: &str, round: usize, workers: &str) -> Result<Value> {
     let mut dims = vec![json!({"id":"time","type":"time","domain":"temporal"})];
     for key in [
         "walks", "goal", "flips", "hits", "unknown", "restarts", "rigid", "nodes", "cuts",
@@ -82,8 +84,8 @@ fn definition(id: &str) -> Result<Value> {
             "option":{"xAxis":{"type":"category"},"yAxis":{"type":"value","name":"walks","min":0,"minInterval":1},
                 "series":[{"type":"bar","datasetIndex":0,"name":"Walks","encode":{"x":"category","y":"count"}}]}}));
     }
-    let mut def = json!({"protocol_version":1,"experiment_id":id,"version":1,"title":"Recta · Round 9",
-        "description":"Six workers. Rates use newly completed batches per wall second including replay and C5 time. ETA covers remaining walks only. Records come from separate C5 bundles. CPU and memory are sampled by the host.",
+    let mut def = json!({"protocol_version":1,"experiment_id":id,"version":1,"title":format!("Recta · Round {round}"),
+        "description":format!("{workers} workers. Rates use newly completed batches per wall second including replay and C5 time. ETA covers remaining walks only. Records come from separate C5 bundles. CPU and memory are sampled by the host."),
         "datasets":datasets,"widgets":widgets,"layout":[
             {"title":"Discovery","panels":[
                 {"title":"Cumulative","columns":4,"widgets":["walks","goal","hits","unknown"]},
@@ -95,11 +97,24 @@ fn definition(id: &str) -> Result<Value> {
                 {"title":"Verified costs","columns":3,"widgets":["bound","total","core"]},
                 {"title":"First and second helper cases","columns":3,"widgets":["branches","closed","limits"]},
                 {"title":"Rank projection","columns":2,"widgets":["nodes","cuts"]}]}]});
+    if round == 10 {
+        for (field, title) in [
+            ("planes", "Plane rewrites"),
+            ("bridges", "Rewrites with a fresh external match"),
+        ] {
+            def["datasets"][0]["dimensions"].as_array_mut().unwrap().push(json!({"id":field,"type":"integer","domain":"discrete","min":0,"max":null,"quantization":1}));
+            def["widgets"].as_array_mut().unwrap().push(json!({"id":field,"title":title,"kind":"kpi","datasets":["progress"],"field":field,"reduce":"last"}));
+        }
+        def["layout"][0]["panels"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"title":"Three-term moves","columns":2,"widgets":["planes","bridges"]}));
+    }
     let session = std::env::var("A2_SESSION").ok();
     tel::apply_session(
         &mut def,
         session.as_deref(),
-        Some("Recta Round 9"),
+        Some(&format!("Recta Round {round}")),
         "recta",
         "Recta",
     )?;
@@ -107,15 +122,16 @@ fn definition(id: &str) -> Result<Value> {
 }
 
 pub struct Monitor {
+    round: usize,
     sink: Option<VisualisSink>,
     last: Instant,
     prev: [u64; 3],
 }
 impl Monitor {
-    pub fn open() -> Result<Self> {
+    pub fn open(round: usize, workers: &str) -> Result<Self> {
         let sink = if let Some(spool) = tel::configured_spool() {
             let id = std::env::var("A2_RUN_ID").unwrap_or_else(|_| tel::fresh_uuid_hex());
-            let def = definition(&id)?;
+            let def = definition(&id, round, workers)?;
             tel::register_a2_experiment(&id)?;
             println!("Visualis experiment {id}");
             Some(VisualisSink::open(&spool, def)?)
@@ -123,6 +139,7 @@ impl Monitor {
             None
         };
         Ok(Self {
+            round,
             sink,
             last: Instant::now(),
             prev: [0; 3],
@@ -153,6 +170,10 @@ impl Monitor {
             "bound":s.bound,"total":168,"core":153,"rate":rate(s.flips-self.prev[1]),"speed":speed,"eta":eta}],
             "classes":histogram(&["C3","C4","C5","KM47","AT47","Review"],&s.hits),
             "minima":histogram(&["47","48","49","50","51","52","53","54","55","56"],&s.ranks)});
+        if self.round == 10 {
+            data["progress"][0]["planes"] = json!(s.planes);
+            data["progress"][0]["bridges"] = json!(s.bridges);
+        }
         sink.send_datasets(std::mem::take(data.as_object_mut().unwrap()), status);
         self.prev = [s.walks, s.flips, s.profiles];
         self.last = Instant::now();
