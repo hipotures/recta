@@ -211,13 +211,16 @@ pub(crate) fn run(args: Vec<String>) {
 }
 #[path = "mix.rs"]
 mod mix;
+pub(crate) fn planes(args: Vec<String>) {
+    mix::rewire::starts(args);
+}
 pub(crate) fn mix(args: Vec<String>) {
     execute(args, true)
 }
 fn execute(args: Vec<String>, mixing: bool) {
     let mut args = args;
     let mut states = Vec::new();
-    let branching = mixing && matches!(args[0].as_str(), "branch" | "novel");
+    let branching = mixing && matches!(args[0].as_str(), "branch" | "novel" | "rewire");
     if branching {
         let text = std::fs::read_to_string(args.remove(1)).unwrap();
         let mut ix = Index::new();
@@ -253,7 +256,7 @@ fn execute(args: Vec<String>, mixing: bool) {
         "plain" | "guided" | "twist" | "partial" | "elite" | "hybrid" if mixing => {
             product(true, false)
         }
-        "path" | "trace" | "branch" | "novel" if mixing => states[0].clone(),
+        "path" | "trace" | "branch" | "novel" | "rewire" if mixing => states[0].clone(),
         _ if mixing => panic!("unknown mix mode"),
         "school" | "blocks" => product(true, true),
         "7x8" => product(false, true),

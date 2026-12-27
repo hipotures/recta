@@ -4,7 +4,8 @@
 //! Use --mirror INPUT OUTPUT to transport the left core to the right by a stabilizer.
 //! Use --mix path DIR SEED FIRST TRIALS STEPS PATIENCE with two public JSON paths.
 //! Use --mix trace DIR SEED FIRST 1 STEPS PATIENCE for reproducible checkpoints.
-//! Use --mix branch|novel TRACE SEED FIRST TRIALS STEPS PATIENCE to branch from them.
+//! Use --mix branch|novel|rewire TRACE SEED FIRST TRIALS STEPS PATIENCE to branch from them.
+//! Use --planes SEED COUNT RANK INPUT... for RANK 50 or 52 checkpoints per rank-47 source.
 //! Use --mix plain|guided|twist|partial|elite|hybrid SEED FIRST TRIALS STEPS PATIENCE.
 //! Use --descend START SEED FIRST TRIALS STEPS PATIENCE for high-rank starts.
 //! Set RECTA_THREADS=6 for six independent workers in --descend or --mix.
@@ -23,6 +24,9 @@ mod walk;
 fn main() {
     let mut reps: Vec<(String, Scheme)> = vec![];
     let mut args = std::env::args().skip(1).peekable();
+    if args.next_if(|x| x == "--planes").is_some() {
+        return walk::descent::planes(args.collect());
+    }
     if args.next_if(|x| x == "--mix").is_some() {
         return walk::descent::mix(args.collect());
     }

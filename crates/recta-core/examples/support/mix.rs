@@ -2,6 +2,8 @@
 //! population restarts within a trial. No state crosses a trial boundary.
 use super::super::super::escape::mul;
 use super::*;
+#[path = "rewire.rs"]
+pub(super) mod rewire;
 
 // A row transvection repeated on the two diagonal 2x2 blocks is
 // self-inverse. Multiply one leg on the left and its predecessor on
@@ -74,6 +76,8 @@ pub(super) struct Metrics {
     cross_flips: usize,
     best_mixed: BTreeMap<usize, usize>,
     pub(super) archive: BTreeMap<usize, (usize, Scheme)>,
+    plane_moves: [u64; 3],
+    plane_bridges: u64,
 }
 
 type Elite = (usize, usize, [u32; 3], Scheme);
@@ -172,6 +176,10 @@ impl Metrics {
         self.restarts += other.restarts;
         self.peak = self.peak.max(other.peak);
         self.cross_flips += other.cross_flips;
+        for (sum, n) in self.plane_moves.iter_mut().zip(other.plane_moves) {
+            *sum += n;
+        }
+        self.plane_bridges += other.plane_bridges;
     }
 
     pub(super) fn report(&self, mode: &str, g: &[(u16, u16)]) {
@@ -180,12 +188,14 @@ impl Metrics {
             .first49
             .as_ref()
             .map(|v| equivalent(v, &strassen(), g).is_some());
-        println!(
-            "{}",
-            json!({"mode":mode,"profiles_at_min":diversity,"rigid_first49":self.rigid49,
+        let mut report = json!({"mode":mode,"profiles_at_min":diversity,"rigid_first49":self.rigid49,
             "mixed_first49":self.mixed49,"sample49_equals_square":same,"elite_restarts":self.restarts,
-            "peak_mixed":self.peak,"mix_increasing_flips":self.cross_flips,"max_mixed_at_min":self.best_mixed})
-        );
+            "peak_mixed":self.peak,"mix_increasing_flips":self.cross_flips,"max_mixed_at_min":self.best_mixed});
+        if mode == "rewire" {
+            report["plane_moves_by_cost"] = json!(self.plane_moves);
+            report["plane_moves_with_fresh_match"] = json!(self.plane_bridges);
+        }
+        println!("{report}");
     }
 
     pub(super) fn search(
@@ -205,7 +215,8 @@ impl Metrics {
         let mut elites: Vec<Elite> = vec![];
         let mut diverse = Diverse::default();
         let tracing = mode == "trace";
-        let novel = mode == "novel";
+        let rewire = mode == "rewire";
+        let novel = mode == "novel" || rewire;
         let mut best = v.clone();
         let mut prev = None;
         let mut age = 0;
@@ -293,6 +304,23 @@ impl Metrics {
                     stale = 0;
                     self.restarts += 1;
                     checkpoint = true;
+                } else if rewire
+                    && (step == 0 || rigid || age >= patience)
+                    && let Some(m) = rewire::choose(
+                        v,
+                        index,
+                        rng,
+                        room.saturating_sub(v.len()).min(steps - step),
+                    )
+                {
+                    index.toggle_all(v);
+                    m.apply(v);
+                    index.toggle_all(v);
+                    self.plane_moves[m.cost - 1] += 1;
+                    self.plane_bridges += u64::from(m.fresh > 0);
+                    // Charge the same step and rank budget as m.cost unit lifts.
+                    stats.lifts += m.cost as u64;
+                    spent += m.cost - 1;
                 } else if !rigid && (age < patience || v.len() >= room) {
                     let mut m = index.choose(v, prev, rng).unwrap();
                     let mut gain = score(v, m);
