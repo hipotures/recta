@@ -112,6 +112,7 @@ fn main() {
         pools.insert(2, vec![cross]);
     }
     let mut totals = BTreeMap::<String, BTreeMap<String, u64>>::new();
+    let mut outcomes: Vec<_> = pools.iter().map(|p| vec![[0u64; 7]; p.len()]).collect();
     let mut paired = vec![];
     for batch in 0..1000 {
         let slot = batch % 10;
@@ -164,6 +165,9 @@ fn main() {
             let i = key.parse::<usize>().unwrap();
             let a: [u64; 7] = serde_json::from_value(v.clone()).unwrap();
             assert!(a[1..].iter().sum::<u64>() <= a[0] && a[6] == 0);
+            for (dest, count) in outcomes[pool][i].iter_mut().zip(a) {
+                *dest += count;
+            }
             visits[i] = a[0];
             let rank = pools[pool][i]["state"].as_array().unwrap().len();
             *ranks.entry(rank).or_insert(0u64) += a[0];
@@ -245,6 +249,30 @@ fn main() {
     let mut report = json!({"walks":totals,"total":all});
     if !tangent {
         report["proof"] = proof();
+    } else {
+        let mut states = BTreeSet::new();
+        for (p, name) in ["trace", "second", "cross", "planes"]
+            .into_iter()
+            .enumerate()
+        {
+            let mut diversity = [0u64; 6];
+            let mut ranks = BTreeMap::new();
+            for (start, hits) in pools[p].iter().zip(&outcomes[p]) {
+                assert!(hits[0] > 0);
+                let mut terms: Vec<[u16; 3]> =
+                    serde_json::from_value(start["state"].clone()).unwrap();
+                terms.sort_unstable();
+                let count = ranks.entry(terms.len()).or_insert([0u64; 3]);
+                count[0] += 1;
+                count[1] += hits[0];
+                count[2] += hits[4];
+                states.insert(terms);
+                diversity[hits[1..6].iter().filter(|&&c| c > 0).count()] += 1;
+            }
+            report["sources"][name] =
+                json!({"by_number_of_classes_reached":diversity,"starts_walks_KM47_by_rank":ranks});
+        }
+        report["distinct_start_multisets"] = json!(states.len());
     }
     println!("{report}");
 }
