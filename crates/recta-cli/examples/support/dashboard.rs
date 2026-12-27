@@ -97,7 +97,28 @@ fn definition(id: &str, round: usize, workers: &str) -> Result<Value> {
                 {"title":"Verified costs","columns":3,"widgets":["bound","total","core"]},
                 {"title":"First and second helper cases","columns":3,"widgets":["branches","closed","limits"]},
                 {"title":"Rank projection","columns":2,"widgets":["nodes","cuts"]}]}]});
-    if round == 10 {
+    if round == 11 {
+        def["description"] = json!(format!(
+            "{workers} workers searching for a sixth rank-47 class from exact changes of the Brent system. Rates include start preparation. Uncatalogued hits require review."
+        ));
+        def["layout"].as_array_mut().unwrap().truncate(1);
+        def["widgets"].as_array_mut().unwrap().retain(|w| {
+            !matches!(
+                w["id"].as_str(),
+                Some(
+                    "bound"
+                        | "total"
+                        | "core"
+                        | "branches"
+                        | "closed"
+                        | "limits"
+                        | "nodes"
+                        | "cuts"
+                )
+            )
+        });
+    }
+    if matches!(round, 10 | 11) {
         for (field, title) in [
             ("planes", "Plane rewrites"),
             ("bridges", "Rewrites with a fresh external match"),
@@ -170,7 +191,7 @@ impl Monitor {
             "bound":s.bound,"total":168,"core":153,"rate":rate(s.flips-self.prev[1]),"speed":speed,"eta":eta}],
             "classes":histogram(&["C3","C4","C5","KM47","AT47","Review"],&s.hits),
             "minima":histogram(&["47","48","49","50","51","52","53","54","55","56"],&s.ranks)});
-        if self.round == 10 {
+        if matches!(self.round, 10 | 11) {
             data["progress"][0]["planes"] = json!(s.planes);
             data["progress"][0]["bridges"] = json!(s.bridges);
         }

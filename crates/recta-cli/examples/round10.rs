@@ -1,6 +1,7 @@
 //! Check the Round 9 frontier and compare independent flip-graph restart policies.
 //! Use --proof for the 242 proof cases alone, --full for both stages, and
 //! --fixture in a separate directory for an isolated telemetry check.
+//! --tangent and --tangent-fixture run the independent Round 11 search.
 use anyhow::{Context, Result, bail, ensure};
 use recta_telemetry::a2_stop_requested as stopped;
 use serde_json::{Value, json};
@@ -16,6 +17,7 @@ const PREVIOUS: &str = include_str!("../../../results/round9/campaign.json");
 const IDENTITY: &str = include_str!("../../../results/round9/identity.txt");
 const TRACE: &str = "results/round9/trace.jsonl";
 const PLANES: &str = "results/round10/planes.jsonl";
+const CROSS: &str = "results/round10/tangent/cross.jsonl";
 
 #[derive(Copy, Clone)]
 struct Case {
@@ -156,17 +158,62 @@ fn proof(stats: &mut Stats, monitor: &mut Monitor, fixture: bool) -> Result<()> 
     Ok(())
 }
 
-fn walk(batch: usize, stats: &mut Stats) -> Result<()> {
+fn tangent_starts() -> Result<()> {
+    for (name, path, seed, tries, count) in [
+        ("trace", TRACE, "1111", "16", 391),
+        ("planes", PLANES, "1111", "16", 776),
+        ("second", "outputs/trace.jsonl", "1123", "8", 936),
+    ] {
+        let rows = checkpoint(
+            name,
+            "./rank47_escape",
+            &["--tangent", seed, tries, path],
+            true,
+        )?;
+        ensure!(
+            rows.iter().all(|r| r.get("trace_terms").is_none()),
+            "inspect direct return in {name}"
+        );
+        let starts: Vec<_> = rows.iter().filter(|r| r["eligible"] == true).collect();
+        ensure!(starts.len() == count, "changed {name} pool");
+        if name == "trace" {
+            let cross: Value = serde_json::from_str(&fs::read_to_string(CROSS)?)?;
+            ensure!(*starts[162] == cross, "changed rank-53 input");
+        }
+    }
+    Ok(())
+}
+
+fn walk(batch: usize, stats: &mut Stats, tangent: bool) -> Result<()> {
     // Three paired comparisons per ten batches, plus a separate test of
     // rank-breaking starts from C3, C5 and KM47.
     let slot = batch % 10;
-    let (mode, path, patience) = match slot {
-        9 => ("rewire", PLANES, 32),
-        _ if slot % 3 == 0 => ("novel", TRACE, 512),
-        _ if slot % 3 == 1 => ("rewire", TRACE, 512),
-        _ => ("rewire", TRACE, 128),
+    let (mode, path, patience, seed, start) = if tangent {
+        // Three matched strategies on each of three pools, followed
+        // by a smaller sample from the plane-derived starts.
+        let path = match slot / 3 {
+            0 => "outputs/trace.jsonl",
+            1 => "outputs/second.jsonl",
+            2 => CROSS,
+            _ => "outputs/planes.jsonl",
+        };
+        let (mode, patience) = match slot {
+            9 => ("rewire", 32),
+            0 | 3 | 6 => ("novel", 512),
+            1 | 4 | 7 => ("rewire", 512),
+            _ => ("rewire", 128),
+        };
+        (mode, path, patience, 1127, 1000 * (batch / 10))
+    } else {
+        let (mode, path, patience) = match slot {
+            9 => ("rewire", PLANES, 32),
+            _ if slot % 3 == 0 => ("novel", TRACE, 512),
+            _ if slot % 3 == 1 => ("rewire", TRACE, 512),
+            _ => ("rewire", TRACE, 128),
+        };
+        let start = 1024 + 1000 * (4 * (batch / 10) + slot / 3);
+        (mode, path, patience, 1010, start)
     };
-    let start = 1024 + 1000 * (4 * (batch / 10) + slot / 3);
     let name = format!("walk-{batch:04}");
     let rows = checkpoint(
         &name,
@@ -175,7 +222,7 @@ fn walk(batch: usize, stats: &mut Stats) -> Result<()> {
             "--mix",
             mode,
             path,
-            "1010",
+            &seed.to_string(),
             &start.to_string(),
             "1000",
             "100000",
@@ -183,7 +230,7 @@ fn walk(batch: usize, stats: &mut Stats) -> Result<()> {
         ],
         false,
     )?;
-    record_walk(&rows, mode, start, 1010, patience, stats)?;
+    record_walk(&rows, mode, start, seed, patience, stats)?;
     if mode == "rewire" {
         let m = &rows[rows.len() - 2];
         for count in m["plane_moves_by_cost"].as_array().context("plane moves")? {
@@ -198,9 +245,10 @@ fn walk(batch: usize, stats: &mut Stats) -> Result<()> {
     Ok(())
 }
 
-fn run(stats: &mut Stats, monitor: &mut Monitor, fixture: bool) -> Result<()> {
+fn run(stats: &mut Stats, monitor: &mut Monitor, fixture: bool, tangent: bool) -> Result<()> {
     fs::create_dir_all("outputs")?;
-    let manifest = format!("round10-v1 fixture={fixture}\n");
+    let round = if tangent { 11 } else { 10 };
+    let manifest = format!("round{round}-v1 fixture={fixture}\n");
     let file = "outputs/plan.txt";
     if Path::new(file).exists() {
         ensure!(
@@ -214,20 +262,24 @@ fn run(stats: &mut Stats, monitor: &mut Monitor, fixture: bool) -> Result<()> {
         );
         fs::write(file, manifest)?;
     }
-    proof(stats, monitor, fixture)?;
-    if stats.target == 0 {
-        return Ok(());
-    }
-    for (path, name) in [(TRACE, "trace"), (PLANES, "planes")] {
-        let copy = format!("outputs/{name}.jsonl");
-        if !Path::new(&copy).exists() {
-            fs::copy(path, &copy)?;
+    if tangent {
+        tangent_starts()?;
+    } else {
+        proof(stats, monitor, fixture)?;
+        if stats.target == 0 {
+            return Ok(());
         }
-        ensure!(fs::read(path)? == fs::read(copy)?, "changed seed file");
+        for (path, name) in [(TRACE, "trace"), (PLANES, "planes")] {
+            let copy = format!("outputs/{name}.jsonl");
+            if !Path::new(&copy).exists() {
+                fs::copy(path, &copy)?;
+            }
+            ensure!(fs::read(path)? == fs::read(copy)?, "changed seed file");
+        }
     }
     for i in 0..(stats.target / 1000) as usize {
         ensure!(!stopped(), "stop requested");
-        walk(i, stats)?;
+        walk(i, stats, tangent)?;
         monitor.publish(stats, "running", false);
         if stats.hits[5] > 0 {
             println!("Review candidate in walk-{i:04}");
@@ -237,20 +289,22 @@ fn run(stats: &mut Stats, monitor: &mut Monitor, fixture: bool) -> Result<()> {
     Ok(())
 }
 fn execute() -> Result<()> {
-    let target = match std::env::args().nth(1).as_deref() {
-        Some("--proof") => 0,
-        Some("--full") => 1_000_000,
-        Some("--fixture") => 2000,
-        _ => bail!("expected --proof, --full or --fixture"),
+    let (target, tangent) = match std::env::args().nth(1).as_deref() {
+        Some("--proof") => (0, false),
+        Some("--full") => (1_000_000, false),
+        Some("--fixture") => (2000, false),
+        Some("--tangent") => (1_000_000, true),
+        Some("--tangent-fixture") => (2000, true),
+        _ => bail!("expected --proof, --full, --fixture, --tangent or --tangent-fixture"),
     };
     let mut stats = Stats {
         target,
         bound: 165,
         ..Stats::default()
     };
-    let mut m = Monitor::open(10, WORKERS)?;
+    let mut m = Monitor::open(if tangent { 11 } else { 10 }, WORKERS)?;
     m.publish(&stats, "running", true);
-    let result = run(&mut stats, &mut m, target == 2000);
+    let result = run(&mut stats, &mut m, target == 2000, tangent);
     m.publish(
         &stats,
         if stopped() {
